@@ -250,6 +250,74 @@
       "suggestedRemediation": [
         "Supply a valid Kubernetes client to meshsync.New"
       ]
+    },
+    {
+      "code": "meshsync-1017",
+      "moniker": "ErrBuildDiscovererCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1017",
+      "severity": "alert",
+      "shortDescription": "Unable to build the discoverer",
+      "probableCause": [
+        "The platform client could not be initialized"
+      ],
+      "suggestedRemediation": [
+        "Check that the platform is reachable and its credentials are valid"
+      ]
+    },
+    {
+      "code": "meshsync-1018",
+      "moniker": "ErrUnsupportedResourceCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1018",
+      "severity": "alert",
+      "shortDescription": "Resource cannot be written to the output",
+      "probableCause": [
+        "The output writers only accept Kubernetes resources"
+      ],
+      "suggestedRemediation": [
+        "Use the kubernetes discovery platform"
+      ]
+    },
+    {
+      "code": "meshsync-1019",
+      "moniker": "ErrDiscoverNotSupportedCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1019",
+      "severity": "alert",
+      "shortDescription": "Standalone discovery pass is not supported",
+      "probableCause": [
+        "The platform's watch mechanism performs the initial inventory itself"
+      ],
+      "suggestedRemediation": [
+        "Call Watch instead of Discover"
+      ]
+    },
+    {
+      "code": "meshsync-1020",
+      "moniker": "ErrUnknownPlatformCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1020",
+      "severity": "alert",
+      "shortDescription": "Unknown discovery platform",
+      "probableCause": [
+        "The requested platform is not supported by this MeshSync build"
+      ],
+      "suggestedRemediation": [
+        "Use one of the supported discovery platforms, for example kubernetes"
+      ]
     }
   ],
   "schemaVersion": 2
