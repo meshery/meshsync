@@ -42,7 +42,7 @@ func (ch ReSyncChannel) ReSyncInformer() {
 	ch <- struct{}{}
 }
 
-func (ch ReSyncChannel) ReSyncInformerWithStop(stop StopChannel) bool {
+func (ch ReSyncChannel) ReSyncInformerWithStop(stop <-chan struct{}) bool {
 	if stop == nil {
 		select {
 		case ch <- struct{}{}:

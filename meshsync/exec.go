@@ -28,7 +28,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/utils"
-	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
 	corev1 "k8s.io/api/core/v1"
@@ -138,7 +137,7 @@ func (h *Handler) streamChannelPool() {
 	loop:
 		for {
 			select {
-			case <-h.channelPool[channels.Stop].(channels.StopChannel):
+			case <-h.stopSignal():
 				break loop
 			case <-ticker.C:
 				publish()
@@ -309,7 +308,7 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 		case <-sessionCh:
 			h.Log.Debugf("Closing session %s", id)
 			return
-		case <-h.channelPool[channels.Stop].(channels.StopChannel):
+		case <-h.stopSignal():
 			h.Log.Debugf("Stopping session %s on global stop", id)
 			return
 		case <-done:
