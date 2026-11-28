@@ -167,3 +167,38 @@ func TestWatchEmitsUnchangedKubernetesPayload(t *testing.T) {
 	d.Shutdown()
 	d.Shutdown()
 }
+
+// TestWatchHonoursDistinctStopChannel pins the Discoverer.Watch contract: Watch
+// stops when the stopCh it was given closes, even when that is not the channel
+// pool's Stop channel, and it never closes the pool channel itself (its owner
+// still closes it, so a double close would panic).
+func TestWatchHonoursDistinctStopChannel(t *testing.T) {
+	d, poolStop := newTestDiscoverer(t, newPod("web"))
+	rec := &recordingEmit{}
+	callerStop := make(chan struct{})
+
+	watchDone := make(chan error, 1)
+	go func() { watchDone <- d.Watch(context.Background(), callerStop, rec.emit) }()
+
+	require.Eventually(t, func() bool {
+		res, _ := rec.snapshot()
+		return len(res) == 1
+	}, 5*time.Second, 10*time.Millisecond, "initial list must emit the existing pod")
+
+	close(callerStop)
+	select {
+	case err := <-watchDone:
+		require.NoError(t, err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("Watch did not return after its own stop channel closed")
+	}
+
+	select {
+	case <-poolStop:
+		t.Fatal("Watch closed the channel pool's Stop channel")
+	default:
+	}
+	// The pool channel's owner can still close it exactly once.
+	close(poolStop)
+	d.Shutdown()
+}

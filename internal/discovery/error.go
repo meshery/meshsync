@@ -5,10 +5,10 @@ import (
 )
 
 const (
-	ErrUnknownPlatformCode      = "1016"
 	ErrBuildDiscovererCode      = "1017"
 	ErrUnsupportedResourceCode  = "1018"
 	ErrDiscoverNotSupportedCode = "1019"
+	ErrUnknownPlatformCode      = "1020"
 )
 
 func ErrUnknownPlatform(platform string) error {

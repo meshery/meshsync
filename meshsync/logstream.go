@@ -7,7 +7,6 @@ import (
 	"io"
 
 	"github.com/meshery/meshkit/broker"
-	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
 	v1 "k8s.io/api/core/v1"
@@ -122,7 +121,7 @@ func (h *Handler) awaitLogStreamStop(id string, resp io.ReadCloser, done <-chan 
 	case <-ch:
 		h.Log.Debugf("Closing %s", id)
 		resp.Close()
-	case <-h.channelPool[channels.Stop].(channels.StopChannel):
+	case <-h.stopSignal():
 		h.Log.Debugf("Stopping session %s on global stop", id)
 		resp.Close()
 	case <-done:

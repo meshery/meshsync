@@ -94,10 +94,16 @@ func (d *Discoverer) Discover(_ context.Context, _ discovery.EmitFunc) error {
 // Watch runs Kubernetes discovery and blocks until it stops.
 //
 // It starts the CRD watch and the broker request listeners when enabled, then
-// runs meshsync.Handler.Run. The Handler stops when the channel pool's Stop
-// channel closes, so stopCh must be that same channel; ctx is not used.
-func (d *Discoverer) Watch(_ context.Context, _ <-chan struct{}, emit discovery.EmitFunc) error {
+// runs meshsync.Handler.Run. Discovery, the CRD watch, the request listeners
+// and any exec/log-stream sessions all stop when stopCh closes or when the
+// channel pool's Stop channel closes, whichever comes first. Watch never closes
+// the pool's Stop channel, so its owner can still close it without a double
+// close. ctx is not used.
+func (d *Discoverer) Watch(_ context.Context, stopCh <-chan struct{}, emit discovery.EmitFunc) error {
 	d.handler.SetEmitFunc(emit)
+	// Register stopCh before any Handler goroutine starts, so every loop sees
+	// the combined stop signal.
+	d.handler.SetStopChannel(stopCh)
 
 	if d.watchCRDs {
 		go d.handler.WatchCRDs()
@@ -112,8 +118,8 @@ func (d *Discoverer) Watch(_ context.Context, _ <-chan struct{}, emit discovery.
 	return nil
 }
 
-// Shutdown is a no-op. Kubernetes teardown is driven by closing the channel
-// pool's Stop channel: Handler.Run stops the discovery pipeline and shuts the
-// informer factory down itself. Calling ShutdownInformer from here while Run is
+// Shutdown is a no-op. Kubernetes teardown is driven by closing Watch's stopCh
+// or the channel pool's Stop channel: Handler.Run stops the discovery pipeline
+// and shuts the informer factory down itself. Calling ShutdownInformer from here while Run is
 // still tearing down would contend on the Handler's lifecycle lock.
 func (d *Discoverer) Shutdown() {}

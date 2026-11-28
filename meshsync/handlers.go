@@ -89,7 +89,8 @@ func (h *Handler) updateInformer() error {
 // must not be invoked concurrently on the same Handler: debounce and discovery
 // lifecycle state live on the struct.
 func (h *Handler) Run() {
-	stopCh, resyncCh := h.getSystemChannels()
+	_, resyncCh := h.getSystemChannels()
+	stopCh := h.stopSignal()
 
 	debounceDur := h.DebounceDuration
 	if debounceDur <= 0 {
@@ -155,7 +156,7 @@ loop:
 // restartDiscovery drains the previous discovery pipeline and starts a fresh
 // one. It reports true when Stop was observed, telling the caller to break its
 // loop.
-func (h *Handler) restartDiscovery(stopCh channels.StopChannel) bool {
+func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 	// Signal previous discovery pipeline to stop
 	h.lifecycleMu.Lock()
 	if h.stopped {
@@ -246,7 +247,7 @@ func (h *Handler) ListenToRequests() {
 loop:
 	for {
 		select {
-		case <-h.channelPool[channels.Stop].(channels.StopChannel):
+		case <-h.stopSignal():
 			break loop
 		case request := <-reqChan:
 			h.handleRequest(request, listenerConfigs)
@@ -349,9 +350,9 @@ func (h *Handler) handleInformerStoreRequest(request *broker.Message) {
 
 func (h *Handler) handleResyncRequest() {
 	h.Log.Debug("Resyncing")
-	stopCh, resyncCh := h.getSystemChannels()
+	_, resyncCh := h.getSystemChannels()
 	if resyncCh != nil {
-		if !resyncCh.ReSyncInformerWithStop(stopCh) {
+		if !resyncCh.ReSyncInformerWithStop(h.stopSignal()) {
 			h.Log.Debug("Dropping resync request: stop signal received")
 		}
 	}
@@ -462,7 +463,7 @@ loop:
 		// Wait before the next iteration, but wake immediately on a stop signal
 		// to ensure a fast shutdown.
 		select {
-		case <-h.channelPool[channels.Stop].(channels.StopChannel):
+		case <-h.stopSignal():
 			break loop
 		case <-time.After(delay):
 		}
@@ -496,7 +497,7 @@ func (h *Handler) watchCRDsIteration() error {
 
 	for {
 		select {
-		case <-h.channelPool[channels.Stop].(channels.StopChannel):
+		case <-h.stopSignal():
 			return nil
 		case event, ok := <-crdWatcher.ResultChan():
 			if !ok {
@@ -560,9 +561,9 @@ func (h *Handler) handleCRDEvent(event watch.Event) {
 	}
 
 	h.Log.Debug("Resyncing informer from watch crd")
-	stopCh, resyncCh := h.getSystemChannels()
+	_, resyncCh := h.getSystemChannels()
 	if resyncCh != nil {
-		if !resyncCh.ReSyncInformerWithStop(stopCh) {
+		if !resyncCh.ReSyncInformerWithStop(h.stopSignal()) {
 			h.Log.Debug("Dropping CRD resync: stop signal received")
 		}
 	}
