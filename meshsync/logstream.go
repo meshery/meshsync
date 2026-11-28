@@ -52,17 +52,7 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 	// read error, or a stop request).
 	defer h.deleteSession(id)
 
-	resp, err := h.kubeClient.KubeClient.CoreV1().Pods(req.Namespace).GetLogs(req.Name, &v1.PodLogOptions{
-		Container:  req.Container,
-		Follow:     req.Follow,
-		Previous:   req.Previous,
-		Timestamps: true,
-		TailLines:  &req.TailLines,
-		//SinceSeconds:
-		//SinceTime:
-		//LimitBytes:,
-		//InsecureSkipTLSVerifyBackend: true,
-	}).Stream(context.TODO())
+	resp, err := h.kubeClient.KubeClient.CoreV1().Pods(req.Namespace).GetLogs(req.Name, podLogOptions(req)).Stream(context.TODO())
 	if err != nil {
 		h.Log.Error(ErrLogStream(err))
 		return
@@ -113,6 +103,27 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 // closing when the stream has already ended on its own (done is closed by
 // streamLogs). channelPool holds only the fixed system channels and is
 // read-only after init, so reading channels.Stop from it needs no lock.
+// podLogOptions builds the Kubernetes log options for a log request. TailLines
+// is only set when the request asks for a positive number of lines: an unset
+// taillines decodes as 0, and tailLines=0 makes Kubernetes return no history.
+func podLogOptions(req model.LogRequest) *v1.PodLogOptions {
+	opts := &v1.PodLogOptions{
+		Container:  req.Container,
+		Follow:     req.Follow,
+		Previous:   req.Previous,
+		Timestamps: true,
+		//SinceSeconds:
+		//SinceTime:
+		//LimitBytes:,
+		//InsecureSkipTLSVerifyBackend: true,
+	}
+	if req.TailLines > 0 {
+		tailLines := req.TailLines
+		opts.TailLines = &tailLines
+	}
+	return opts
+}
+
 func (h *Handler) awaitLogStreamStop(id string, resp io.ReadCloser, done <-chan struct{}) {
 	ch, ok := h.getSession(id)
 	if !ok {
