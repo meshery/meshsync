@@ -2,6 +2,9 @@ package meshsync
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -10,7 +13,18 @@ import (
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/broker/channel"
 	"github.com/meshery/meshkit/logger"
+	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
+	"github.com/meshery/meshsync/internal/channels"
+	"github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/pkg/model"
 	"go.uber.org/goleak"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/util/httpstream"
+	"k8s.io/apimachinery/pkg/util/httpstream/spdy"
+	"k8s.io/apimachinery/pkg/util/remotecommand"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
+	"k8s.io/kubectl/pkg/util/term"
 )
 
 // recordingBroker wraps a real broker.Handler, recording the subjects passed to
@@ -127,4 +141,193 @@ func TestUnsubscribeSessionInputLogsErrorWithoutPanic(t *testing.T) {
 	if got := rec.subjects(); len(got) != 1 {
 		t.Fatalf("expected exactly one Unsubscribe call, got %v", got)
 	}
+}
+
+// TestStreamSessionSurvivesTerminalResizeQueue drives a real exec session
+// against an in-process SPDY server so that client-go's own resize goroutine
+// calls TerminalSizeQueue.Next(). The session's stdout is an io.PipeWriter, not
+// a terminal, so there is no size to monitor; that must not panic, and output
+// must still reach the broker. A panic on the resize goroutine cannot be
+// recovered by the test, so a regression here aborts the whole test binary.
+func TestStreamSessionSurvivesTerminalResizeQueue(t *testing.T) {
+	const output = "exec-output"
+
+	release := make(chan struct{})
+	serverDone := make(chan struct{})
+	h := newExecTestHarness(t, newExecSPDYHandler(t, output, release, serverDone))
+	// Release the handler even if the test fails early. Registered after the
+	// harness so that, cleanups being LIFO, it runs before the server is closed.
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseServer)
+
+	req := model.ExecRequest{ID: "req-resize", Namespace: "default", Name: "web-0", Container: "app"}
+	id := fmt.Sprintf("exec.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
+
+	msgCh := make(chan *broker.Message, 32)
+	if err := h.Broker.SubscribeWithChannel(id, "", msgCh); err != nil {
+		t.Fatalf("SubscribeWithChannel: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Broker.Unsubscribe(id) })
+
+	if err := h.processExecRequest(model.ExecRequests{"1": req}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+
+	select {
+	case msg := <-msgCh:
+		if msg.ObjectType != broker.ExecOutputObject || msg.Object != output {
+			t.Fatalf("got message %v %q, want %v %q", msg.ObjectType, msg.Object, broker.ExecOutputObject, output)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for exec output")
+	}
+
+	stop := req
+	stop.Stop = true
+	if err := h.processExecRequest(model.ExecRequests{"stop": stop}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("stop session: %v", err)
+	}
+	waitForSessionAbsent(t, h, id)
+
+	releaseServer()
+	select {
+	case <-serverDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("exec server handler did not return")
+	}
+}
+
+// newExecTestHarness returns a Handler whose Kubernetes client talks to an
+// in-process server running apiServer.
+func newExecTestHarness(t *testing.T, apiServer http.Handler) *Handler {
+	t.Helper()
+
+	srv := httptest.NewServer(apiServer)
+	t.Cleanup(srv.Close)
+
+	restConfig := rest.Config{Host: srv.URL}
+	clientset, err := kubernetes.NewForConfig(&restConfig)
+	if err != nil {
+		t.Fatalf("kubernetes.NewForConfig: %v", err)
+	}
+
+	stopCh := channels.NewStopChannel()
+	t.Cleanup(func() { close(stopCh) })
+
+	return &Handler{
+		Log:        newTestLogger(t),
+		Broker:     channel.NewChannelBrokerHandler(),
+		kubeClient: &mesherykube.Client{KubeClient: clientset, RestConfig: restConfig},
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: stopCh,
+		},
+	}
+}
+
+// newExecSPDYHandler stands in for the API server's pods/exec endpoint: it
+// upgrades to SPDY, accepts the four streams of a TTY session (error, stdin,
+// stdout, resize), writes output on stdout and holds the connection open until
+// release is closed or the client hangs up.
+func newExecSPDYHandler(t *testing.T, output string, release <-chan struct{}, done chan<- struct{}) http.Handler {
+	t.Helper()
+
+	type accepted struct {
+		stream    httpstream.Stream
+		replySent <-chan struct{}
+	}
+
+	var doneOnce sync.Once
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer doneOnce.Do(func() { close(done) })
+
+		if _, err := httpstream.Handshake(r, w, []string{remotecommand.StreamProtocolV4Name}); err != nil {
+			t.Errorf("Handshake: %v", err)
+			return
+		}
+
+		streams := make(chan accepted, 4)
+		conn := spdy.NewResponseUpgrader().UpgradeResponse(w, r, func(s httpstream.Stream, replySent <-chan struct{}) error {
+			streams <- accepted{stream: s, replySent: replySent}
+			return nil
+		})
+		if conn == nil {
+			t.Error("SPDY upgrade failed")
+			return
+		}
+		defer func() { _ = conn.Close() }()
+
+		byType := make(map[string]accepted, 4)
+		for len(byType) < 4 {
+			select {
+			case s := <-streams:
+				byType[s.stream.Headers().Get(corev1.StreamType)] = s
+			case <-time.After(3 * time.Second):
+				t.Errorf("timed out waiting for exec streams, got %d of 4", len(byType))
+				return
+			}
+		}
+
+		stdout, ok := byType[corev1.StreamTypeStdout]
+		if !ok {
+			t.Error("client did not open a stdout stream")
+			return
+		}
+		<-stdout.replySent
+		if _, err := stdout.stream.Write([]byte(output)); err != nil {
+			// The client may already be gone; the test body reports that.
+			return
+		}
+
+		select {
+		case <-release:
+		case <-conn.CloseChan():
+		}
+	})
+}
+
+// stubTerminalSizeQueue yields its sizes in order, then nil.
+type stubTerminalSizeQueue struct {
+	sizes []term.TerminalSize
+}
+
+func (q *stubTerminalSizeQueue) Next() *term.TerminalSize {
+	if len(q.sizes) == 0 {
+		return nil
+	}
+	size := q.sizes[0]
+	q.sizes = q.sizes[1:]
+	return &size
+}
+
+func TestTerminalSizeQueueAdapter(t *testing.T) {
+	t.Run("nil queue yields a nil interface", func(t *testing.T) {
+		// Compare the interface itself: a typed nil pointer would get past
+		// client-go's nil check.
+		if got := newTerminalSizeQueueAdapter(nil); got != nil {
+			t.Fatalf("newTerminalSizeQueueAdapter(nil) = %#v, want nil", got)
+		}
+	})
+
+	t.Run("adapts sizes from the queue", func(t *testing.T) {
+		adapter := newTerminalSizeQueueAdapter(&stubTerminalSizeQueue{
+			sizes: []term.TerminalSize{{Width: 80, Height: 24}},
+		})
+		if adapter == nil {
+			t.Fatal("newTerminalSizeQueueAdapter returned nil for a non-nil queue")
+		}
+		got := adapter.Next()
+		if got == nil || got.Width != 80 || got.Height != 24 {
+			t.Fatalf("Next() = %+v, want width 80 height 24", got)
+		}
+		if got := adapter.Next(); got != nil {
+			t.Fatalf("Next() on a drained queue = %+v, want nil", got)
+		}
+	})
+
+	t.Run("adapter without a queue returns nil", func(t *testing.T) {
+		if got := (&terminalSizeQueueAdapter{}).Next(); got != nil {
+			t.Fatalf("Next() = %+v, want nil", got)
+		}
+	})
 }
