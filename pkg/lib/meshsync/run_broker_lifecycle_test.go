@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -15,8 +16,11 @@ import (
 
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/broker/channel"
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/logger"
 	"github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/discovery"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -149,6 +153,43 @@ func runUntilCancelled(t *testing.T, opts ...OptionsSetter) {
 // itself is closed when Run returns, so its (infinite) reconnect loop does not
 // outlive Run.
 func TestRunClosesOwnedBrokerOnExit(t *testing.T) {
+	nats, pingOpt := setupOwnedBroker(t)
+
+	runUntilCancelled(t, pingOpt)
+
+	requireClientGone(t, nats)
+}
+
+// TestRunClosesOwnedBrokerOnEarlyError checks that the owned NATS connection
+// is also closed when Run fails after creating it: here registry.Build fails
+// for a platform that passes the AllowedPlatforms check but has no factory.
+func TestRunClosesOwnedBrokerOnEarlyError(t *testing.T) {
+	const unregistered = "unregistered-test-platform"
+	saved := AllowedPlatforms
+	AllowedPlatforms = append(slices.Clone(saved), unregistered)
+	t.Cleanup(func() { AllowedPlatforms = saved })
+
+	nats, pingOpt := setupOwnedBroker(t)
+	log, err := logger.New("meshsync-test", logger.Options{})
+	require.NoError(t, err)
+
+	err = Run(log,
+		pingOpt,
+		WithPlatform(unregistered),
+		WithOutputMode(config.OutputModeBroker),
+		WithKubeConfig(newFakeKubeAPI(t)),
+	)
+
+	require.Error(t, err)
+	assert.Equal(t, discovery.ErrUnknownPlatformCode, meshkiterrors.GetCode(err))
+	requireClientGone(t, nats)
+}
+
+// setupOwnedBroker starts a fake NATS server and a fake monitoring endpoint,
+// points BROKER_URL at the server, and returns the ping-endpoint option, so
+// Run creates (and owns) a real NATS connection to the fake server.
+func setupOwnedBroker(t *testing.T) (*liveFakeNatsServer, OptionsSetter) {
+	t.Helper()
 	nats := startLiveFakeNatsServer(t)
 	ping := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -157,9 +198,11 @@ func TestRunClosesOwnedBrokerOnExit(t *testing.T) {
 	_, pingPort, err := net.SplitHostPort(strings.TrimPrefix(ping.URL, "http://"))
 	require.NoError(t, err)
 	t.Setenv("BROKER_URL", "nats://"+nats.ln.Addr().String())
+	return nats, WithPingEndpoint(":" + pingPort + "/connz")
+}
 
-	runUntilCancelled(t, WithPingEndpoint(":"+pingPort+"/connz"))
-
+func requireClientGone(t *testing.T, nats *liveFakeNatsServer) {
+	t.Helper()
 	select {
 	case <-nats.clientGone:
 	case <-time.After(2 * time.Second):

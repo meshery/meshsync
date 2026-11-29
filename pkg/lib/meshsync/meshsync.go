@@ -120,14 +120,10 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 
 	outputProcessor := output.NewProcessor()
 	var br broker.Handler
-	// ownedBroker is true only when Run created br itself; a caller-supplied
-	// options.BrokerHandler belongs to the caller and is never closed here.
-	ownedBroker := false
 	if options.OutputMode == config.OutputModeBroker {
 		// take from options; if nil, instantiate;
 		// this allows to provide custom implementation of broker.Handler interface
 		br = options.BrokerHandler
-		ownedBroker = br == nil
 		if br == nil {
 			brokerHandler, errNatsNew := createNatsBrokerHandler(
 				log,
@@ -135,10 +131,14 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 				cfg.GetKey(config.BrokerURL),
 			)
 			if errNatsNew != nil {
-				// Run returns here, before the close on exit, so there is
-				// nothing to release and ownedBroker needs no reset.
 				return errNatsNew
 			}
+			// Run owns this connection, so release it (and its infinite
+			// reconnect loop) when Run returns: on normal exit this runs after
+			// close(stopCh) and discoverer.Shutdown(), and it also covers early
+			// error returns such as registry.Build failing. A caller-supplied
+			// options.BrokerHandler is never closed here.
+			defer brokerHandler.CloseConnection()
 			br = brokerHandler
 		}
 		// the broker handler exists (nats.New succeeded or a custom
@@ -291,11 +291,6 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 	// as there are many goroutines which wait for channels.Stop to be closed to stop their execution
 	close(stopCh)
 	discoverer.Shutdown()
-	// Release the NATS connection Run opened (and its reconnect loop, which is
-	// infinite) so library callers do not leak it after Run returns.
-	if ownedBroker && br != nil {
-		br.CloseConnection()
-	}
 	log.Info("meshsync: shutting down")
 
 	return nil
