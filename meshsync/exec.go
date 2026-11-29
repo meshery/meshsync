@@ -53,8 +53,22 @@ type terminalSizeQueueAdapter struct {
 	queue term.TerminalSizeQueue
 }
 
+// newTerminalSizeQueueAdapter adapts queue for client-go. term.TTY.MonitorSize
+// returns a nil queue when its output is not a terminal; that has to stay an
+// untyped nil, because client-go only skips resize handling when the interface
+// itself is nil.
+func newTerminalSizeQueueAdapter(queue term.TerminalSizeQueue) remotecommand.TerminalSizeQueue {
+	if queue == nil {
+		return nil
+	}
+	return &terminalSizeQueueAdapter{queue: queue}
+}
+
 // Next implements remotecommand.TerminalSizeQueue by converting term.TerminalSize to remotecommand.TerminalSize
 func (a *terminalSizeQueueAdapter) Next() *remotecommand.TerminalSize {
+	if a == nil || a.queue == nil {
+		return nil
+	}
 	termSize := a.queue.Next()
 	if termSize == nil {
 		return nil
@@ -205,7 +219,7 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 		In:     stdin,
 		Raw:    true,
 	}
-	sizeQueue := &terminalSizeQueueAdapter{queue: t.MonitorSize(t.GetSize())}
+	sizeQueue := newTerminalSizeQueueAdapter(t.MonitorSize(t.GetSize()))
 
 	// TTY request GoRoutine
 	go func() {
