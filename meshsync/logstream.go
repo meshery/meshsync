@@ -26,7 +26,7 @@ func (h *Handler) processLogRequest(obj interface{}, cfg config.ListenerConfig) 
 	}
 
 	for _, req := range reqs {
-		id := fmt.Sprintf("logs.%s.%s.%s", req.Namespace, req.Name, req.Container)
+		id := logSessionID(req)
 		if bool(req.Stop) {
 			// Stop request: signal the running stream, if any, to close.
 			// Non-blocking: the stream may already be closing and no longer
@@ -103,6 +103,13 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 // closing when the stream has already ended on its own (done is closed by
 // streamLogs). channelPool holds only the fixed system channels and is
 // read-only after init, so reading channels.Stop from it needs no lock.
+// logSessionID returns the per-request session key for a log stream, matching
+// exec.go's per-request keying so concurrent viewers of the same container run
+// and stop independently.
+func logSessionID(req model.LogRequest) string {
+	return fmt.Sprintf("logs.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
+}
+
 // podLogOptions builds the Kubernetes log options for a log request. TailLines
 // is only set when the request asks for a positive number of lines: an unset
 // taillines decodes as 0, and tailLines=0 makes Kubernetes return no history.
