@@ -136,8 +136,8 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 			br = brokerHandler
 		}
 		// the broker handler exists (nats.New succeeded or a custom
-		// handler was provided): report ready on /readyz
-		health.markReady()
+		// handler was provided): report ready on /readyz while it is connected
+		health.markReady(br.IsConnected)
 
 		var brokerWriter output.Writer = output.NewBrokerWriter(br)
 		// Opt-in content deduplication (OFF by default). The dedup cache persists
@@ -376,14 +376,28 @@ func createNatsBrokerHandler(log logger.Handler, pingEndpoint string, brokerURL 
 	); err != nil {
 		return nil, err
 	}
-	return nats.New(nats.Options{
+	return nats.New(natsBrokerOptions(brokerURL))
+}
+
+// natsBrokerOptions returns the NATS client options MeshSync connects with.
+//
+// MaxReconnect is negative (infinite): with a finite budget the client closes
+// the connection for good once a broker outage outlasts it (60 x 2s was about
+// two minutes), leaving MeshSync running but publishing nothing until it is
+// restarted by hand.
+//
+// RetryOnFailedConnect is deliberately left false: connectivityTest has already
+// confirmed the broker is reachable, and a failing initial connect must still
+// make Run return an error instead of starting with a dead connection.
+func natsBrokerOptions(brokerURL string) nats.Options {
+	return nats.Options{
 		URLS:           []string{brokerURL},
 		ConnectionName: "meshsync",
 		Username:       "",
 		Password:       "",
 		ReconnectWait:  2 * time.Second,
-		MaxReconnect:   60,
-	})
+		MaxReconnect:   -1,
+	}
 }
 
 func determineUseCRDFlag(

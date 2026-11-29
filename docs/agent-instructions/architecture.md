@@ -81,6 +81,11 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 - These per-session channels live in a **`sync.Mutex`-guarded `sessions` map** on the Handler (`meshsync/sessions.go`), deliberately separate from `channelPool`, which holds only the fixed system channels (`Stop`/`OS`/`ReSync`) and is read-only after construction. Keeping them apart avoids the concurrent map read/write panic that occurred when session goroutines mutated the same map other goroutines ranged.
 - An exec session subscribes to its own `input.<id>` subject (client keystrokes) via `SubscribeWithChannel`. On teardown - stream EOF/error, an explicit stop request, or the global `Stop` - `terminate()` runs once (guarded by a `sync.Once`) and calls `broker.Handler.Unsubscribe("input.<id>")`, which releases the subscription and the broker's delivery goroutine. Before MeshKit exposed `Unsubscribe` (v1.0.22), the subscription could not be torn down and each session parked a drain goroutine that never exited, leaking a goroutine and a subscription per session.
 
+## Broker Connection and Health
+
+- `pkg/lib/meshsync.createNatsBrokerHandler` first runs `connectivityTest` (HTTP ping of the broker monitoring endpoint, retried for up to 5 minutes), then connects with `natsBrokerOptions`. `MaxReconnect` is `-1` (infinite, `ReconnectWait` 2s): a finite budget (previously 60, about 2 minutes) let the NATS client close the connection for good during a longer outage, leaving MeshSync running but publishing nothing. `RetryOnFailedConnect` stays `false` so a failing *initial* connect still makes `Run` return an error.
+- `pkg/lib/meshsync/health.go` serves `/healthz` (always 200: process is alive) and `/readyz`. `/readyz` is 503 until the broker handler exists (`markReady`), then follows `broker.Handler.IsConnected()`: 503 with `broker disconnected` while NATS is reconnecting, 200 once it is back. Liveness deliberately ignores broker state so an outage does not restart the pod and fight the reconnect loop. In file output mode `markReady` is never called, so `/readyz` stays 503.
+
 ## Deployment Topology
 
 - Meshery Operator's `MeshSync` controller (`meshery/meshery-operator`, `pkg/meshsync/meshsync.go`) renders this binary as a `Deployment` and injects `BROKER_URL` pointing at the Broker's derived NATS endpoint. See that repo's architecture doc for the reconcile side.
