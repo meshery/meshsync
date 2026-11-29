@@ -155,6 +155,11 @@ func TestStreamSessionSurvivesTerminalResizeQueue(t *testing.T) {
 	release := make(chan struct{})
 	serverDone := make(chan struct{})
 	h := newExecTestHarness(t, newExecSPDYHandler(t, output, release, serverDone))
+	// Release the handler even if the test fails early. Registered after the
+	// harness so that, cleanups being LIFO, it runs before the server is closed.
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseServer)
 
 	req := model.ExecRequest{ID: "req-resize", Namespace: "default", Name: "web-0", Container: "app"}
 	id := fmt.Sprintf("exec.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
@@ -185,7 +190,7 @@ func TestStreamSessionSurvivesTerminalResizeQueue(t *testing.T) {
 	}
 	waitForSessionAbsent(t, h, id)
 
-	close(release)
+	releaseServer()
 	select {
 	case <-serverDone:
 	case <-time.After(3 * time.Second):
