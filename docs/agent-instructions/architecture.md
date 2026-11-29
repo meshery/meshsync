@@ -84,6 +84,7 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 ## Broker Connection and Health
 
 - `pkg/lib/meshsync.createNatsBrokerHandler` first runs `connectivityTest` (HTTP ping of the broker monitoring endpoint, retried for up to 5 minutes), then connects with `natsBrokerOptions`. `MaxReconnect` is `-1` (infinite, `ReconnectWait` 2s): a finite budget (previously 60, about 2 minutes) let the NATS client close the connection for good during a longer outage, leaving MeshSync running but publishing nothing. `RetryOnFailedConnect` stays `false` so a failing *initial* connect still makes `Run` return an error.
+- Broker ownership: `Run` closes the broker on exit (after `close(stopCh)` and `discoverer.Shutdown()`) only when it created it itself (`ownedBroker`); with infinite reconnect, an unclosed connection would keep retrying after `Run` returns. A caller-supplied `WithBrokerHandler` broker is never closed by `Run` - the caller owns its lifecycle.
 - `pkg/lib/meshsync/health.go` serves `/healthz` (always 200: process is alive) and `/readyz`. `/readyz` is 503 until the broker handler exists (`markReady`), then follows `broker.Handler.IsConnected()`: 503 with `broker disconnected` while NATS is reconnecting, 200 once it is back. Liveness deliberately ignores broker state so an outage does not restart the pod and fight the reconnect loop. In file output mode `markReady` is never called, so `/readyz` stays 503.
 
 ## Deployment Topology

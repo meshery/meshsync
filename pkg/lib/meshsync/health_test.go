@@ -60,3 +60,18 @@ func TestHealthServerReadinessFollowsConnectionCheck(t *testing.T) {
 	connected.Store(true)
 	assertStatus("/readyz", http.StatusOK)
 }
+
+// TestHealthServerMarkReadyNilClearsCheck verifies that markReady(nil) drops a
+// previously stored connection check, so /readyz no longer consults it.
+func TestHealthServerMarkReadyNilClearsCheck(t *testing.T) {
+	h := newHealthServer()
+	srv := httptest.NewServer(h.handler())
+	defer srv.Close()
+	assertStatus := newAssertStatus(t, srv.URL)
+
+	h.markReady(func() bool { return false })
+	assertStatus("/readyz", http.StatusServiceUnavailable)
+
+	h.markReady(nil)
+	assertStatus("/readyz", http.StatusOK)
+}

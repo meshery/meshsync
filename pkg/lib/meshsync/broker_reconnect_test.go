@@ -85,6 +85,9 @@ func TestNatsBrokerOptionsSurviveLongOutage(t *testing.T) {
 	srv := startFakeNatsServer(t)
 	o := natsBrokerOptions(srv.url())
 
+	if o.MaxReconnect != -1 {
+		t.Errorf("MaxReconnect = %d, want -1 (infinite) so a long broker outage does not close the connection permanently", o.MaxReconnect)
+	}
 	if o.RetryOnFailedConnect {
 		t.Errorf("RetryOnFailedConnect must stay false so a broken initial connect fails Run visibly")
 	}

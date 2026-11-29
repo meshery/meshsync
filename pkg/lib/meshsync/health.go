@@ -29,11 +29,14 @@ func newHealthServer() *healthServer {
 }
 
 // markReady flips the readiness flag so that /readyz starts returning 200.
-// isConnected, if non-nil, is consulted on every /readyz request afterwards.
+// isConnected, if non-nil, is consulted on every /readyz request afterwards;
+// a nil isConnected clears any previously stored check.
 // It is stored before the flag flips so a reader that sees ready also sees it.
 func (h *healthServer) markReady(isConnected func() bool) {
 	if isConnected != nil {
 		h.check.Store(&isConnected)
+	} else {
+		h.check.Store(nil)
 	}
 	h.ready.Store(true)
 }
