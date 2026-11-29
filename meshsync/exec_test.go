@@ -237,8 +237,9 @@ func newExecSPDYHandler(t *testing.T, output string, release <-chan struct{}, do
 		replySent <-chan struct{}
 	}
 
+	var doneOnce sync.Once
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer close(done)
+		defer doneOnce.Do(func() { close(done) })
 
 		if _, err := httpstream.Handshake(r, w, []string{remotecommand.StreamProtocolV4Name}); err != nil {
 			t.Errorf("Handshake: %v", err)
