@@ -77,7 +77,7 @@ func TestLogSessionIDIncludesRequestID(t *testing.T) {
 
 func TestProcessLogRequestConcurrentViewersAndIsolatedStop(t *testing.T) {
 	releaseSecondLine := make(chan struct{})
-	h, msgCh, _ := newLogStreamTestHarness(t, releaseSecondLine)
+	h, msgCh, _, _ := newLogStreamTestHarness(t, releaseSecondLine)
 	cfg := config.ListenerConfig{PublishTo: testLogSubject}
 
 	viewer1 := model.LogRequest{ID: testViewer1ID, Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer, Follow: true}
@@ -121,18 +121,28 @@ func TestProcessLogRequestConcurrentViewersAndIsolatedStop(t *testing.T) {
 
 func TestProcessLogRequestDeduplicatesSameRequestID(t *testing.T) {
 	releaseSecondLine := make(chan struct{})
-	h, msgCh, streamCount := newLogStreamTestHarness(t, releaseSecondLine)
+	h, msgCh, streamCount, streamReqs := newLogStreamTestHarness(t, releaseSecondLine)
 	cfg := config.ListenerConfig{PublishTo: testLogSubject}
 
 	viewer := model.LogRequest{ID: "same-viewer", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer, Follow: true}
 	if err := h.processLogRequest(model.LogRequests{"1": viewer}, cfg); err != nil {
 		t.Fatalf("first start: %v", err)
 	}
+	select {
+	case <-streamReqs:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for initial log stream request")
+	}
 	waitForLogIDs(t, msgCh, map[string]string{"same-viewer": testFirstLine})
 
 	// A duplicate start with the same req.ID must not open a second stream.
 	if err := h.processLogRequest(model.LogRequests{"dup": viewer}, cfg); err != nil {
 		t.Fatalf("duplicate start: %v", err)
+	}
+	select {
+	case <-streamReqs:
+		t.Fatal("duplicate start unexpectedly opened a second log stream")
+	case <-time.After(150 * time.Millisecond):
 	}
 	if got := streamCount.Load(); got != 1 {
 		t.Fatalf("stream requests = %d, want 1", got)
@@ -146,12 +156,17 @@ func TestProcessLogRequestDeduplicatesSameRequestID(t *testing.T) {
 	waitForSessionAbsent(t, h, logSessionID(viewer))
 }
 
-func newLogStreamTestHarness(t *testing.T, releaseSecondLine <-chan struct{}) (*Handler, chan *broker.Message, *atomic.Int32) {
+func newLogStreamTestHarness(t *testing.T, releaseSecondLine <-chan struct{}) (*Handler, chan *broker.Message, *atomic.Int32, <-chan struct{}) {
 	t.Helper()
 
 	var streamCount atomic.Int32
+	streamReqs := make(chan struct{}, 8)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		streamCount.Add(1)
+		select {
+		case streamReqs <- struct{}{}:
+		default:
+		}
 		w.Header().Set("Content-Type", "text/plain")
 		flusher, _ := w.(http.Flusher)
 		_, _ = fmt.Fprint(w, testFirstLine)
@@ -193,7 +208,7 @@ func newLogStreamTestHarness(t *testing.T, releaseSecondLine <-chan struct{}) (*
 			channels.Stop: stopCh,
 		},
 	}
-	return h, msgCh, &streamCount
+	return h, msgCh, &streamCount, streamReqs
 }
 
 func waitForLogIDs(t *testing.T, msgCh <-chan *broker.Message, want map[string]string) {
