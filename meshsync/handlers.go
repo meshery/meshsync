@@ -249,7 +249,11 @@ loop:
 		select {
 		case <-h.stopSignal():
 			break loop
-		case request := <-reqChan:
+		case request, ok := <-reqChan:
+			if !ok {
+				h.Log.Info("Request channel closed; stopping ListenToRequests")
+				break loop
+			}
 			h.handleRequest(request, listenerConfigs)
 		}
 	}
@@ -283,7 +287,7 @@ func (h *Handler) handleRequest(
 	request *broker.Message,
 	listenerConfigs map[string]config.ListenerConfig,
 ) {
-	if request.Request == nil {
+	if request == nil || request.Request == nil {
 		h.Log.Error(ErrInvalidRequest)
 		return
 	}
