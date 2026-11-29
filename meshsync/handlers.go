@@ -251,6 +251,7 @@ loop:
 			break loop
 		case request, ok := <-reqChan:
 			if !ok {
+				h.Log.Info("Request channel closed; stopping ListenToRequests")
 				break loop
 			}
 			h.handleRequest(request, listenerConfigs)
