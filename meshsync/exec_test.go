@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -332,45 +333,145 @@ func TestTerminalSizeQueueAdapter(t *testing.T) {
 	})
 }
 
-func TestProcessActiveExecRequest_ImmediatePublishAndDeduplicatedStream(t *testing.T) {
-	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+type publishToggleBroker struct {
+	broker.Handler
+	failPublish atomic.Bool
+}
 
-	br := channel.NewChannelBrokerHandler()
+var _ broker.Handler = (*publishToggleBroker)(nil)
+
+func (b *publishToggleBroker) Publish(subject string, message *broker.Message) error {
+	if b.failPublish.Load() {
+		return context.Canceled
+	}
+	return b.Handler.Publish(subject, message)
+}
+
+type activeExecHarness struct {
+	handler     *Handler
+	broker      *publishToggleBroker
+	msgCh       chan *broker.Message
+	tickCh      chan time.Time
+	started     chan struct{}
+	tickerCalls atomic.Int32
+}
+
+func newActiveExecHarness(t *testing.T) (*activeExecHarness, func()) {
+	t.Helper()
+
+	br := &publishToggleBroker{Handler: channel.NewChannelBrokerHandler()}
+	msgCh := make(chan *broker.Message, 10)
+	if err := br.SubscribeWithChannel("active_sessions.exec", "", msgCh); err != nil {
+		t.Fatalf("SubscribeWithChannel: %v", err)
+	}
+
 	stopCh := channels.NewStopChannel()
-	h := &Handler{
+	ah := &activeExecHarness{
+		broker:  br,
+		msgCh:   msgCh,
+		tickCh:  make(chan time.Time),
+		started: make(chan struct{}, 1),
+	}
+	ah.handler = &Handler{
 		Log:    newTestLogger(t),
 		Broker: br,
 		channelPool: map[string]channels.GenericChannel{
 			channels.Stop: stopCh,
 		},
+		streamPoolTicker: func() (<-chan time.Time, func()) {
+			ah.tickerCalls.Add(1)
+			select {
+			case ah.started <- struct{}{}:
+			default:
+			}
+			return ah.tickCh, func() {}
+		},
 	}
 
-	msgCh := make(chan *broker.Message, 10)
-	err := br.SubscribeWithChannel("active_sessions.exec", "", msgCh)
-	if err != nil {
-		t.Fatalf("SubscribeWithChannel: %v", err)
-	}
-	defer func() {
+	return ah, func() {
+		close(stopCh)
 		_ = br.Unsubscribe("active_sessions.exec")
-	}()
-
-	err = h.processActiveExecRequest()
-	if err != nil {
-		t.Fatalf("processActiveExecRequest error: %v", err)
 	}
+}
 
+func awaitActiveExecMessage(t *testing.T, msgCh <-chan *broker.Message, desc string) {
+	t.Helper()
 	select {
 	case msg := <-msgCh:
 		if msg.ObjectType != broker.ActiveExecObject {
-			t.Errorf("expected ObjectType %s, got %s", broker.ActiveExecObject, msg.ObjectType)
+			t.Errorf("%s: expected ObjectType %s, got %s", desc, broker.ActiveExecObject, msg.ObjectType)
 		}
 	case <-time.After(500 * time.Millisecond):
-		t.Fatal("expected immediate publication on active_sessions.exec, but timed out waiting for 10s ticker")
+		t.Fatalf("timed out waiting for %s", desc)
 	}
+}
+
+func awaitSignal(t *testing.T, ch <-chan struct{}, desc string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("timed out waiting for %s", desc)
+	}
+}
+
+func sendTick(t *testing.T, tickCh chan<- time.Time) {
+	t.Helper()
+	select {
+	case tickCh <- time.Now():
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("timed out delivering periodic tick")
+	}
+}
+
+func TestProcessActiveExecRequest_ImmediatePublishAndDeduplicatedStream(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	ah, cleanup := newActiveExecHarness(t)
+	defer cleanup()
+
+	if err := ah.handler.processActiveExecRequest(); err != nil {
+		t.Fatalf("processActiveExecRequest error: %v", err)
+	}
+	awaitActiveExecMessage(t, ah.msgCh, "immediate publication")
+	awaitSignal(t, ah.started, "streamChannelPool start")
 
 	for i := 0; i < 5; i++ {
-		_ = h.processActiveExecRequest()
+		if err := ah.handler.processActiveExecRequest(); err != nil {
+			t.Fatalf("repeat processActiveExecRequest[%d] error: %v", i, err)
+		}
+		awaitActiveExecMessage(t, ah.msgCh, "repeat immediate publication")
 	}
 
-	close(stopCh)
+	if got := ah.tickerCalls.Load(); got != 1 {
+		t.Fatalf("expected streamChannelPool ticker to be created once, got %d", got)
+	}
+
+	sendTick(t, ah.tickCh)
+	awaitActiveExecMessage(t, ah.msgCh, "periodic publication after tick")
+
+	select {
+	case extra := <-ah.msgCh:
+		t.Fatalf("unexpected duplicate periodic publication: %+v", extra)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestProcessActiveExecRequest_StartsPeriodicStreamOnPublishError(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	ah, cleanup := newActiveExecHarness(t)
+	defer cleanup()
+
+	ah.broker.failPublish.Store(true)
+	if err := ah.handler.processActiveExecRequest(); err == nil {
+		t.Fatal("expected immediate publish error, got nil")
+	}
+
+	awaitSignal(t, ah.started, "periodic stream start after failed publish")
+	if got := ah.tickerCalls.Load(); got != 1 {
+		t.Fatalf("expected 1 periodic stream loop, got %d", got)
+	}
+
+	ah.broker.failPublish.Store(false)
+	sendTick(t, ah.tickCh)
+	awaitActiveExecMessage(t, ah.msgCh, "recovered periodic publication")
 }

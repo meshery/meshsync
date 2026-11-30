@@ -56,10 +56,11 @@ type Handler struct {
 
 	// extraStop is the optional stop signal set by SetStopChannel; stopCh is
 	// the resolved signal every loop selects on, built once by stopSignal.
-	extraStop      <-chan struct{}
-	stopOnce       sync.Once
-	stopCh         <-chan struct{}
-	streamPoolOnce sync.Once
+	extraStop        <-chan struct{}
+	stopOnce         sync.Once
+	stopCh           <-chan struct{}
+	streamPoolOnce   sync.Once
+	streamPoolTicker func() (<-chan time.Time, func())
 }
 
 func GetListOptionsFunc(config config.Handler) (func(*v1.ListOptions), error) {

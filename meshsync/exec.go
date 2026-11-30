@@ -116,15 +116,13 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 }
 
 func (h *Handler) processActiveExecRequest() error {
-	if err := h.publishActiveChannels(); err != nil {
-		return err
-	}
-
+	// Start the periodic stream before immediate publication so a transient
+	// broker error does not leave periodic updates unstarted.
 	h.streamPoolOnce.Do(func() {
 		go h.streamChannelPool()
 	})
 
-	return nil
+	return h.publishActiveChannels()
 }
 
 func (h *Handler) publishActiveChannels() error {
@@ -149,15 +147,27 @@ func (h *Handler) getActiveChannels() []*string {
 }
 
 func (h *Handler) streamChannelPool() {
-	ticker := time.NewTicker(10 * time.Second)
-	defer ticker.Stop()
+	var (
+		ticks <-chan time.Time
+		stop  func()
+	)
+	if h.streamPoolTicker != nil {
+		ticks, stop = h.streamPoolTicker()
+	} else {
+		ticker := time.NewTicker(10 * time.Second)
+		ticks = ticker.C
+		stop = ticker.Stop
+	}
+	if stop != nil {
+		defer stop()
+	}
 
 	for {
 		select {
 		case <-h.stopSignal():
 			h.Log.Debug("Stopping streamChannelPool")
 			return
-		case <-ticker.C:
+		case <-ticks:
 			if err := h.publishActiveChannels(); err != nil {
 				h.Log.Error(err)
 			}
