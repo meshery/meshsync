@@ -78,6 +78,10 @@ func New(
 	pool map[string]channels.GenericChannel,
 	outputFiltration internalconfig.OutputFiltrationContainer,
 ) (*Handler, error) {
+	if kubeClient == nil {
+		return nil, ErrNilClient()
+	}
+
 	listOptionsFunc, err := GetListOptionsFunc(config)
 	if err != nil {
 		return nil, err

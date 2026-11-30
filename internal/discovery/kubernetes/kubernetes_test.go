@@ -316,3 +316,16 @@ func TestWatchWaitsForRequestListenerUnsubscribeBeforeReturning(t *testing.T) {
 		t.Fatal("Watch did not return after Unsubscribe completed")
 	}
 }
+
+func TestNewWithNilKubeClientReturnsErrNilClient(t *testing.T) {
+	log, err := logger.New("meshsync-test", logger.Options{})
+	require.NoError(t, err)
+
+	d, err := New(Options{
+		Log:        log,
+		KubeClient: nil,
+	})
+	require.Nil(t, d)
+	require.Error(t, err)
+	assert.Equal(t, "1016", meshkiterrors.GetCode(err))
+}
