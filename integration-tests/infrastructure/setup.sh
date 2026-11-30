@@ -53,7 +53,7 @@ setup() {
   echo "Applying $CUSTOM_NAMESPACE resources..."
   kubectl --namespace $CUSTOM_NAMESPACE apply -f $SCRIPT_DIR/test-deployment.yaml
 
-  echo "Outputing cluster resources..."
+  echo "Outputting cluster resources..."
   kubectl --namespace default get deployment
   kubectl --namespace default get rs
   kubectl --namespace default get po
