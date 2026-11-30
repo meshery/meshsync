@@ -59,10 +59,10 @@
       "severity": "alert",
       "shortDescription": "Error getting config object",
       "probableCause": [
-        "Config doesnt exist"
+        "Config does not exist"
       ],
       "suggestedRemediation": [
-        "Check application config is configured correct or restart the server"
+        "Check that the application config is configured correctly, or restart the server"
       ]
     },
     {
@@ -93,7 +93,7 @@
       "severity": "alert",
       "shortDescription": "Error initializing informer",
       "probableCause": [
-        "Resource is invalid or doesnt exist"
+        "Resource is invalid or does not exist"
       ],
       "suggestedRemediation": [
         "Make sure to input the existing valid resource"
