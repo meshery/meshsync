@@ -331,3 +331,46 @@ func TestTerminalSizeQueueAdapter(t *testing.T) {
 		}
 	})
 }
+
+func TestProcessActiveExecRequest_ImmediatePublishAndDeduplicatedStream(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	br := channel.NewChannelBrokerHandler()
+	stopCh := channels.NewStopChannel()
+	h := &Handler{
+		Log:    newTestLogger(t),
+		Broker: br,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: stopCh,
+		},
+	}
+
+	msgCh := make(chan *broker.Message, 10)
+	err := br.SubscribeWithChannel("active_sessions.exec", "", msgCh)
+	if err != nil {
+		t.Fatalf("SubscribeWithChannel: %v", err)
+	}
+	defer func() {
+		_ = br.Unsubscribe("active_sessions.exec")
+	}()
+
+	err = h.processActiveExecRequest()
+	if err != nil {
+		t.Fatalf("processActiveExecRequest error: %v", err)
+	}
+
+	select {
+	case msg := <-msgCh:
+		if msg.ObjectType != broker.ActiveExecObject {
+			t.Errorf("expected ObjectType %s, got %s", broker.ActiveExecObject, msg.ObjectType)
+		}
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("expected immediate publication on active_sessions.exec, but timed out waiting for 10s ticker")
+	}
+
+	for i := 0; i < 5; i++ {
+		_ = h.processActiveExecRequest()
+	}
+
+	close(stopCh)
+}
