@@ -12,8 +12,8 @@ MeshSync uses MeshKit's structured error framework exclusively - never `fmt.Erro
           ErrGetObjectCode, errors.Alert,
           []string{"Error getting config object"},
           []string{err.Error()},
-          []string{"Config doesnt exist"},
-          []string{"Check application config is configured correct or restart the server"},
+          []string{"Config does not exist"},
+          []string{"Check that the application config is configured correctly, or restart the server"},
       )
   }
   ```
