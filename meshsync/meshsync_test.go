@@ -5,6 +5,8 @@ import (
 
 	"github.com/meshery/meshkit/errors"
 	internalconfig "github.com/meshery/meshsync/internal/config"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestNewWithNilKubeClientReturnsErrNilClient(t *testing.T) {
@@ -17,13 +19,7 @@ func TestNewWithNilKubeClientReturnsErrNilClient(t *testing.T) {
 		nil,
 		internalconfig.OutputFiltrationContainer{},
 	)
-	if h != nil {
-		t.Fatalf("New() handler = %v, want nil", h)
-	}
-	if err == nil {
-		t.Fatal("New() error = nil, want ErrNilClient")
-	}
-	if code := errors.GetCode(err); code != ErrNilClientCode {
-		t.Fatalf("New() error code = %q, want %q", code, ErrNilClientCode)
-	}
+	require.Nil(t, h)
+	require.Error(t, err)
+	assert.Equal(t, ErrNilClientCode, errors.GetCode(err))
 }

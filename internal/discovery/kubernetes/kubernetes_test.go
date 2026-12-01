@@ -15,6 +15,7 @@ import (
 	"github.com/meshery/meshsync/internal/channels"
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
+	"github.com/meshery/meshsync/meshsync"
 	"github.com/meshery/meshsync/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -327,5 +328,5 @@ func TestNewWithNilKubeClientReturnsErrNilClient(t *testing.T) {
 	})
 	require.Nil(t, d)
 	require.Error(t, err)
-	assert.Equal(t, "1016", meshkiterrors.GetCode(err))
+	assert.Equal(t, meshsync.ErrNilClientCode, meshkiterrors.GetCode(err))
 }
