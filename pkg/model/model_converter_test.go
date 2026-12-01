@@ -291,6 +291,53 @@ func TestParseList_NullSpecAndStatusDoesNotPanic(t *testing.T) {
 	}
 }
 
+// TestParseList_NullOrMissingMetadataDoesNotPanic verifies that resources with
+// a JSON null or omitted metadata block do not cause a nil pointer panic in
+// ParseList.
+func TestParseList_NullOrMissingMetadataDoesNotPanic(t *testing.T) {
+	cases := []struct {
+		name string
+		obj  map[string]interface{}
+	}{
+		{
+			name: "null metadata",
+			obj: map[string]interface{}{
+				"apiVersion": "example.com/v1",
+				"kind":       "Widget",
+				"metadata":   nil,
+			},
+		},
+		{
+			name: "missing metadata",
+			obj: map[string]interface{}{
+				"apiVersion": "example.com/v1",
+				"kind":       "Widget",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var result KubernetesResource
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("ParseList panicked on %s: %v", tc.name, r)
+					}
+				}()
+				result = ParseList(newUnstructured(tc.obj), broker.Add, "cluster-1")
+			}()
+
+			if result.KubernetesResourceMeta != nil {
+				t.Errorf("expected KubernetesResourceMeta to stay nil for %s, got %+v", tc.name, result.KubernetesResourceMeta)
+			}
+			if IsObject(result) {
+				t.Errorf("expected IsObject(result) to be false for %s", tc.name)
+			}
+		})
+	}
+}
+
 // TestParseList_NonNullSpecAndStatusStillPopulated asserts the nil guards do
 // not change behavior for regular objects: an object-valued spec/status is
 // still captured into the Spec/Status attributes.

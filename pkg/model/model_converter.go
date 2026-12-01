@@ -97,49 +97,51 @@ func ParseList(
 	_ = json.Unmarshal(data, &result)
 
 	processorInstance := GetProcessorInstance(result.Kind)
-	// ObjectMeta internal models
-	labels := make([]*KubernetesKeyValue, 0)
-	_ = jsonparser.ObjectEach(data, func(key []byte, value []byte, dataType jsonparser.ValueType, offset int) error {
-		labels = append(labels, &KubernetesKeyValue{
-			Kind:  KindLabel,
-			Key:   string(key),
-			Value: jsonStringValue(value, dataType),
-		})
+	if result.KubernetesResourceMeta != nil {
+		// ObjectMeta internal models
+		labels := make([]*KubernetesKeyValue, 0)
+		_ = jsonparser.ObjectEach(data, func(key []byte, value []byte, dataType jsonparser.ValueType, offset int) error {
+			labels = append(labels, &KubernetesKeyValue{
+				Kind:  KindLabel,
+				Key:   string(key),
+				Value: jsonStringValue(value, dataType),
+			})
 
-		if string(key) == orchestration.ResourceSourceDesignIdLabelKey {
-			id, _ := uuid.FromBytes(value)
-			result.PatternResource = &id
+			if string(key) == orchestration.ResourceSourceDesignIdLabelKey {
+				id, _ := uuid.FromBytes(value)
+				result.PatternResource = &id
+			}
+
+			return nil
+		}, "metadata", "labels")
+		result.KubernetesResourceMeta.Labels = labels
+
+		annotations := make([]*KubernetesKeyValue, 0)
+		_ = jsonparser.ObjectEach(data, func(key []byte, value []byte, dataType jsonparser.ValueType, offset int) error {
+			annotations = append(annotations, &KubernetesKeyValue{
+				Kind:  KindAnnotation,
+				Key:   string(key),
+				Value: jsonStringValue(value, dataType),
+			})
+			return nil
+		}, "metadata", "annotations")
+		result.KubernetesResourceMeta.Annotations = annotations
+
+		if finalizers, _, _, err := jsonparser.Get(data, "metadata", "finalizers"); err == nil {
+			result.KubernetesResourceMeta.Finalizers = string(finalizers)
 		}
 
-		return nil
-	}, "metadata", "labels")
-	result.KubernetesResourceMeta.Labels = labels
+		// metadata.managedFields is intentionally NOT captured. It is large,
+		// high-churn server-side-apply bookkeeping that is never persisted
+		// (the ManagedFields struct field is gorm:"-"), yet it was previously
+		// serialized and published over the broker on every event, inflating
+		// every message. The ManagedFields struct field is left in place
+		// (unpopulated) because KubernetesResourceObjectMeta is a shared contract
+		// consumed by meshery-server; removing the field would be a breaking change.
 
-	annotations := make([]*KubernetesKeyValue, 0)
-	_ = jsonparser.ObjectEach(data, func(key []byte, value []byte, dataType jsonparser.ValueType, offset int) error {
-		annotations = append(annotations, &KubernetesKeyValue{
-			Kind:  KindAnnotation,
-			Key:   string(key),
-			Value: jsonStringValue(value, dataType),
-		})
-		return nil
-	}, "metadata", "annotations")
-	result.KubernetesResourceMeta.Annotations = annotations
-
-	if finalizers, _, _, err := jsonparser.Get(data, "metadata", "finalizers"); err == nil {
-		result.KubernetesResourceMeta.Finalizers = string(finalizers)
-	}
-
-	// metadata.managedFields is intentionally NOT captured. It is large,
-	// high-churn server-side-apply bookkeeping that is never persisted
-	// (the ManagedFields struct field is gorm:"-"), yet it was previously
-	// serialized and published over the broker on every event, inflating
-	// every message. The ManagedFields struct field is left in place
-	// (unpopulated) because KubernetesResourceObjectMeta is a shared contract
-	// consumed by meshery-server; removing the field would be a breaking change.
-
-	if ownerReferences, _, _, err := jsonparser.Get(data, "metadata", "ownerReferences"); err == nil {
-		result.KubernetesResourceMeta.OwnerReferences = string(ownerReferences)
+		if ownerReferences, _, _, err := jsonparser.Get(data, "metadata", "ownerReferences"); err == nil {
+			result.KubernetesResourceMeta.OwnerReferences = string(ownerReferences)
+		}
 	}
 
 	// A JSON null leaves pointer fields nil while jsonparser.Get still reports
