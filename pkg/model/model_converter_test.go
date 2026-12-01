@@ -405,6 +405,29 @@ func TestParseList_UUIDLabelString(t *testing.T) {
 	}
 }
 
+// TestParseList_InvalidUUIDLabelString asserts that a malformed UUID string in the
+// design.meshery.io/id label leaves PatternResource as nil rather than silently
+// assigning a zero UUID.
+func TestParseList_InvalidUUIDLabelString(t *testing.T) {
+	obj := newUnstructured(map[string]interface{}{
+		"apiVersion": "example.com/v1",
+		"kind":       "Widget",
+		"metadata": map[string]interface{}{
+			"name":      "w",
+			"namespace": "default",
+			"labels": map[string]interface{}{
+				orchestration.ResourceSourceDesignIdLabelKey: "not-a-uuid",
+			},
+		},
+	})
+
+	result := ParseList(obj, broker.Add, "cluster-1")
+
+	if result.PatternResource != nil {
+		t.Errorf("PatternResource = %s, expected nil for invalid UUID label", result.PatternResource.String())
+	}
+}
+
 // assertJSONEqual compares a JSON string against an expected key/value map,
 // tolerating key-ordering differences that json.Marshal does not guarantee.
 func assertJSONEqual(t *testing.T, got string, want map[string]string) {
