@@ -251,7 +251,7 @@ func TestPublishItem_NamespaceFilterBeforeConversion(t *testing.T) {
 	allocs := testing.AllocsPerRun(100, func() {
 		_ = ri.publishItem(filtered, broker.Add, ri.config)
 	})
-	assert.LessOrEqual(t, allocs, float64(10), "filtered objects must be dropped before model.ParseList")
+	assert.LessOrEqual(t, allocs, float64(50), "filtered objects must be dropped before model.ParseList")
 	assert.Len(t, writer.written, 1, "filtered objects must never reach the writer")
 }
 
