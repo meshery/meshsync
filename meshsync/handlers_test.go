@@ -1,17 +1,22 @@
 package meshsync
 
 import (
+	"errors"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/meshery/meshkit/broker"
+	"github.com/meshery/meshkit/broker/channel"
 	configprovider "github.com/meshery/meshkit/config/provider"
 	"github.com/meshery/meshkit/logger"
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
+	"go.uber.org/goleak"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -725,5 +730,140 @@ func TestListStoreObjectsFiltersOutputNamespaces(t *testing.T) {
 	}
 	if !reflect.DeepEqual(namespaces, []string{"allowed"}) {
 		t.Fatalf("snapshot namespaces = %v, want [allowed]", namespaces)
+	}
+}
+
+const testRequestSubject = "meshery.meshsync.request.test"
+
+func newRequestListenerTestHandler(t *testing.T, br broker.Handler) (*Handler, channels.StopChannel) {
+	t.Helper()
+	cfg, err := configprovider.NewInMem(configprovider.Options{})
+	if err != nil {
+		t.Fatalf("NewInMem: %v", err)
+	}
+	if err := cfg.SetObject(config.ListenersKey, map[string]config.ListenerConfig{
+		config.RequestStream: {
+			ConnectionName: "meshsync-request-test",
+			SubscribeTo:    testRequestSubject,
+		},
+	}); err != nil {
+		t.Fatalf("SetObject listeners: %v", err)
+	}
+	stopCh := channels.NewStopChannel()
+	return &Handler{
+		Config: cfg,
+		Log:    newTestLogger(t),
+		Broker: br,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: stopCh,
+		},
+	}, stopCh
+}
+
+func waitForSubscription(t *testing.T, chBroker *channel.ChannelBrokerHandler) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !chBroker.IsEmpty() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for ListenToRequests to subscribe")
+}
+
+func waitForDone(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ListenToRequests to exit")
+	}
+}
+
+func TestListenToRequestsUnsubscribesOnStop(t *testing.T) {
+	chBroker := channel.NewChannelBrokerHandler()
+	rec := &recordingBroker{Handler: chBroker}
+	h, stopCh := newRequestListenerTestHandler(t, rec)
+
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ListenToRequests()
+	}()
+
+	waitForSubscription(t, chBroker)
+
+	close(stopCh)
+	waitForDone(t, done)
+
+	if !slices.Contains(rec.subjects(), testRequestSubject) {
+		t.Fatalf("unsubscribed subjects = %v, want %q", rec.subjects(), testRequestSubject)
+	}
+	if !chBroker.IsEmpty() {
+		t.Fatalf("broker still holds subscriptions after ListenToRequests exit: %v", chBroker.ConnectedEndpoints())
+	}
+}
+
+func TestListenToRequestsRepeatedRestartsOnSharedBroker(t *testing.T) {
+	chBroker := channel.NewChannelBrokerHandler()
+	rec := &recordingBroker{Handler: chBroker}
+
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	for cycle := range 3 {
+		h, stopCh := newRequestListenerTestHandler(t, rec)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.ListenToRequests()
+		}()
+
+		waitForSubscription(t, chBroker)
+
+		// Publish an in-flight message right as shutdown fires to verify the
+		// buffered reqChan prevents the broker's forwarding goroutine from
+		// blocking before Unsubscribe takes effect.
+		_ = chBroker.Publish(testRequestSubject, &broker.Message{})
+		close(stopCh)
+		waitForDone(t, done)
+
+		if !chBroker.IsEmpty() {
+			t.Fatalf("cycle %d: broker still holds subscriptions: %v", cycle, chBroker.ConnectedEndpoints())
+		}
+	}
+
+	if got := len(rec.subjects()); got != 3 {
+		t.Fatalf("Unsubscribe called %d times across 3 cycles, want 3", got)
+	}
+}
+
+func TestListenToRequestsUnsubscribeErrorLogsAndExits(t *testing.T) {
+	chBroker := channel.NewChannelBrokerHandler()
+	rec := &recordingBroker{
+		Handler:  chBroker,
+		failWith: errors.New("broker unavailable"),
+	}
+	h, stopCh := newRequestListenerTestHandler(t, rec)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ListenToRequests()
+	}()
+
+	waitForSubscription(t, chBroker)
+
+	close(stopCh)
+	waitForDone(t, done)
+
+	// Clean up the underlying channel broker subscription since failWith
+	// prevented recordingBroker from delegating Unsubscribe.
+	_ = chBroker.Unsubscribe(testRequestSubject)
+
+	if !slices.Contains(rec.subjects(), testRequestSubject) {
+		t.Fatalf("Unsubscribe was not attempted for %q: got %v", testRequestSubject, rec.subjects())
 	}
 }

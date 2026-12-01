@@ -6,6 +6,7 @@ package kubernetes
 
 import (
 	"context"
+	"sync"
 
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/config"
@@ -45,6 +46,10 @@ type Discoverer struct {
 	handler          *meshsync.Handler
 	watchCRDs        bool
 	listenToRequests bool
+
+	listenerMu     sync.Mutex
+	listenerDone   chan struct{}
+	shutdownCalled bool
 }
 
 var _ discovery.Discoverer = (*Discoverer)(nil)
@@ -108,18 +113,42 @@ func (d *Discoverer) Watch(_ context.Context, stopCh <-chan struct{}, emit disco
 	if d.watchCRDs {
 		go d.handler.WatchCRDs()
 	}
+	var listenerDone chan struct{}
 	if d.listenToRequests {
 		// The listeners serve exec, log and informer-store requests over the
-		// broker, so they only run when the output mode is broker.
-		go d.handler.ListenToRequests()
+		// broker, so they only run when the output mode is broker. Guard startup
+		// against Shutdown so a canceled Run cannot start a late listener, and
+		// track listenerDone so both Watch and Shutdown wait for its deferred
+		// Unsubscribe before returning.
+		d.listenerMu.Lock()
+		if !d.shutdownCalled {
+			listenerDone = make(chan struct{})
+			d.listenerDone = listenerDone
+			go func() {
+				defer close(listenerDone)
+				d.handler.ListenToRequests()
+			}()
+		}
+		d.listenerMu.Unlock()
 	}
 
 	d.handler.Run()
+	if listenerDone != nil {
+		<-listenerDone
+	}
 	return nil
 }
 
-// Shutdown is a no-op. Kubernetes teardown is driven by closing Watch's stopCh
-// or the channel pool's Stop channel: Handler.Run stops the discovery pipeline
-// and shuts the informer factory down itself. Calling ShutdownInformer from here while Run is
-// still tearing down would contend on the Handler's lifecycle lock.
-func (d *Discoverer) Shutdown() {}
+// Shutdown waits for ListenToRequests (if started) to run its deferred
+// Unsubscribe and exit, and prevents a late Watch from starting a new listener.
+// Informer teardown remains driven by closing stopCh in Handler.Run so Shutdown
+// never contends on the Handler's lifecycle lock. Safe to call repeatedly.
+func (d *Discoverer) Shutdown() {
+	d.listenerMu.Lock()
+	d.shutdownCalled = true
+	done := d.listenerDone
+	d.listenerMu.Unlock()
+	if done != nil {
+		<-done
+	}
+}

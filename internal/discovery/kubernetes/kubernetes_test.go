@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/meshery/meshkit/broker"
+	"github.com/meshery/meshkit/broker/channel"
 	configprovider "github.com/meshery/meshkit/config/provider"
 	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/logger"
@@ -201,4 +202,117 @@ func TestWatchHonoursDistinctStopChannel(t *testing.T) {
 	// The pool channel's owner can still close it exactly once.
 	close(poolStop)
 	d.Shutdown()
+}
+
+type blockingUnsubscribeBroker struct {
+	broker.Handler
+	once    sync.Once
+	started chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingUnsubscribeBroker) Unsubscribe(subject string) error {
+	b.once.Do(func() {
+		close(b.started)
+		<-b.release
+	})
+	return b.Handler.Unsubscribe(subject)
+}
+
+func TestWatchWaitsForRequestListenerUnsubscribeBeforeReturning(t *testing.T) {
+	chBroker := channel.NewChannelBrokerHandler()
+	gate := &blockingUnsubscribeBroker{
+		Handler: chBroker,
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+
+	log, err := logger.New("meshsync-test", logger.Options{})
+	require.NoError(t, err)
+
+	cfg, err := configprovider.NewInMem(configprovider.Options{})
+	require.NoError(t, err)
+	require.NoError(t, cfg.SetObject(internalconfig.ResourcesKey, map[string]internalconfig.PipelineConfigs{
+		internalconfig.GlobalResourceKey: {{
+			Name:      "pods.v1.",
+			PublishTo: "meshery.meshsync.core",
+			Events:    []string{string(broker.Add)},
+		}},
+	}))
+	require.NoError(t, cfg.SetObject(internalconfig.ListenersKey, map[string]internalconfig.ListenerConfig{
+		internalconfig.RequestStream: {
+			ConnectionName: "meshsync-request-test",
+			SubscribeTo:    "meshery.meshsync.request.watch-test",
+		},
+	}))
+
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{podsGVR: "PodList"},
+		newPod("web"),
+	)
+
+	stopCh := channels.NewStopChannel()
+	d, err := New(Options{
+		Config:           cfg,
+		KubeClient:       &mesherykube.Client{DynamicKubeClient: dynamicClient},
+		Log:              log,
+		Broker:           gate,
+		ListenToRequests: true,
+		ChannelPool: map[string]channels.GenericChannel{
+			channels.Stop:   stopCh,
+			channels.ReSync: channels.NewReSyncChannel(),
+		},
+	})
+	require.NoError(t, err)
+
+	rec := &recordingEmit{}
+	watchDone := make(chan error, 1)
+	go func() { watchDone <- d.Watch(context.Background(), stopCh, rec.emit) }()
+
+	require.Eventually(t, func() bool {
+		return !chBroker.IsEmpty()
+	}, 5*time.Second, 10*time.Millisecond, "ListenToRequests must subscribe on broker")
+
+	close(stopCh)
+
+	select {
+	case <-gate.started:
+	case <-time.After(20 * time.Second):
+		t.Fatal("ListenToRequests did not invoke Unsubscribe after stopCh closed")
+	}
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		d.Shutdown()
+		close(shutdownDone)
+	}()
+
+	// Both Shutdown and Watch must stay blocked until ListenToRequests finishes
+	// Unsubscribe so a subsequent Run cannot subscribe on a shared broker before
+	// the old listener cleans up.
+	select {
+	case <-shutdownDone:
+		t.Fatal("Shutdown returned before ListenToRequests finished Unsubscribe")
+	case err := <-watchDone:
+		t.Fatalf("Watch returned (err=%v) before ListenToRequests finished Unsubscribe", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(gate.release)
+
+	select {
+	case <-shutdownDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Shutdown did not return after Unsubscribe completed")
+	}
+
+	assert.True(t, chBroker.IsEmpty(), "broker must have no active subscriptions once Shutdown returns")
+
+	select {
+	case err := <-watchDone:
+		require.NoError(t, err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("Watch did not return after Unsubscribe completed")
+	}
 }

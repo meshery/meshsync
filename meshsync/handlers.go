@@ -234,14 +234,22 @@ func (h *Handler) ShutdownInformer() {
 	}
 }
 
+// requestChannelBuffer bounds how many broker requests can queue on reqChan so
+// a delivery already in flight at shutdown lands in the buffer instead of
+// blocking the broker's forwarding goroutine on an unread channel before
+// Unsubscribe takes effect (matching execInputChannelBuffer in exec.go).
+const requestChannelBuffer = 256
+
 func (h *Handler) ListenToRequests() {
 	listenerConfigs, err := h.loadListenerConfigs()
 	if err != nil {
 		h.Log.Error(err)
 	}
-	reqChan, err := h.initRequestListener(listenerConfigs)
+	reqChan, subject, err := h.initRequestListener(listenerConfigs)
 	if err != nil {
 		h.Log.Error(ErrSubscribeRequest(err))
+	} else {
+		defer h.unsubscribeRequestListener(subject)
 	}
 
 loop:
@@ -270,17 +278,33 @@ func (h *Handler) loadListenerConfigs() (map[string]config.ListenerConfig, error
 
 func (h *Handler) initRequestListener(
 	listenerConfigs map[string]config.ListenerConfig,
-) (chan *broker.Message, error) {
-
-	reqChan := make(chan *broker.Message)
+) (chan *broker.Message, string, error) {
+	reqChan := make(chan *broker.Message, requestChannelBuffer)
 	cfg := listenerConfigs[config.RequestStream]
+	if h.Broker == nil {
+		return reqChan, "", fmt.Errorf("broker handler is nil")
+	}
 
 	h.Log.Debugf("Listening for requests in: %s", cfg.SubscribeTo)
-	return reqChan, h.Broker.SubscribeWithChannel(
+	return reqChan, cfg.SubscribeTo, h.Broker.SubscribeWithChannel(
 		cfg.SubscribeTo,
 		cfg.ConnectionName,
 		reqChan,
 	)
+}
+
+// unsubscribeRequestListener tears down the request-stream subscription on
+// shutdown so the broker stops delivering to reqChan and releases its
+// forwarding goroutine. Without this, repeated restarts on a shared broker
+// (such as embedded MeshSync in Meshery Server) leak subscriptions and
+// goroutines.
+func (h *Handler) unsubscribeRequestListener(subject string) {
+	if h.Broker == nil {
+		return
+	}
+	if err := h.Broker.Unsubscribe(subject); err != nil {
+		h.Log.Error(ErrSubscribeRequest(err))
+	}
 }
 
 func (h *Handler) handleRequest(

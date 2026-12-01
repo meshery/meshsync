@@ -2,6 +2,7 @@
 package meshsync
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -267,25 +268,12 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 		}
 	}()
 
-	chTimeout := make(chan struct{})
-	if options.StopAfterDuration > -1 {
-		go func(ch chan struct{}) {
-			<-time.After(options.StopAfterDuration)
-			log.Debugf("meshsync: stopping after %s", options.StopAfterDuration)
-			close(chTimeout)
-		}(chTimeout)
-	}
-
 	log.Info("meshsync: run started")
 	// Handle graceful shutdown
-	signal.Notify(chPool[channels.OS].(channels.OSChannel), syscall.SIGTERM, os.Interrupt)
+	osCh := chPool[channels.OS].(channels.OSChannel)
+	signal.Notify(osCh, syscall.SIGTERM, os.Interrupt)
 
-	select {
-	case <-chTimeout:
-	case <-chPool[channels.OS].(channels.OSChannel):
-	case <-options.Context.Done():
-		log.Debug("meshsync: cancellation signal received from client code")
-	}
+	waitForShutdown(options.Context, osCh, options.StopAfterDuration, log)
 
 	// close stop channel
 	// as there are many goroutines which wait for channels.Stop to be closed to stop their execution
@@ -294,6 +282,31 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 	log.Info("meshsync: shutting down")
 
 	return nil
+}
+
+// waitForShutdown blocks until stopAfter elapses (when > -1), an OS signal
+// arrives on osCh, or ctx is canceled. Using time.NewTimer with defer Stop
+// avoids leaking a timer or helper goroutine when shutdown is triggered early.
+func waitForShutdown(
+	ctx context.Context,
+	osCh <-chan os.Signal,
+	stopAfter time.Duration,
+	log logger.Handler,
+) {
+	var timeoutCh <-chan time.Time
+	if stopAfter > -1 {
+		stopTimer := time.NewTimer(stopAfter)
+		defer stopTimer.Stop()
+		timeoutCh = stopTimer.C
+	}
+
+	select {
+	case <-timeoutCh:
+		log.Debugf("meshsync: stopping after %s", stopAfter)
+	case <-osCh:
+	case <-ctx.Done():
+		log.Debug("meshsync: cancellation signal received from client code")
+	}
 }
 
 // brokerContentDedupEnabled reports whether the operator opted into broker
