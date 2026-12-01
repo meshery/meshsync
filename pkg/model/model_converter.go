@@ -108,8 +108,12 @@ func ParseList(
 			})
 
 			if string(key) == orchestration.ResourceSourceDesignIdLabelKey {
-				id, _ := uuid.FromBytes(value)
-				result.PatternResource = &id
+				id, err := uuid.Parse(string(value))
+				if err != nil {
+					result.PatternResource = nil
+				} else {
+					result.PatternResource = &id
+				}
 			}
 
 			return nil
