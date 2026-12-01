@@ -92,14 +92,15 @@ func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype b
 	if !slices.Contains(ri.config.Events, string(evtype)) {
 		return nil
 	}
-	k8sResource := model.ParseList(*obj, evtype, ri.clusterID)
-
+	// Filter before converting: the skip check reads only the namespace off the
+	// unstructured object, so a resource that will be dropped must not pay for
+	// the full model.ParseList conversion.
 	if ri.checkMustSkip(obj) {
-		// skip this resource
-		ri.log.Debugf("RegisterInformer::publishItem: skipping resource: %s/%s of kind: %s", obj.GetName(), obj.GetNamespace(), k8sResource.Kind)
+		ri.log.Debugf("RegisterInformer::publishItem: skipping resource: %s/%s of kind: %s", obj.GetName(), obj.GetNamespace(), obj.GetKind())
 		return nil
-
 	}
+
+	k8sResource := model.ParseList(*obj, evtype, ri.clusterID)
 
 	if err := ri.emit(
 		model.NewKubernetesDiscoveredResource(k8sResource, ri.clusterID),
