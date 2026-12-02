@@ -104,7 +104,7 @@ func TestDiscovererIdentity(t *testing.T) {
 
 	assert.Equal(t, model.PlatformKubernetes, d.Platform())
 
-	// No kube client: GetClusterID yields "", the same legacy cluster_id value.
+	// No typed Kubernetes client: the legacy cluster ID remains empty.
 	scopeID, err := d.ScopeID(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, "", scopeID)
