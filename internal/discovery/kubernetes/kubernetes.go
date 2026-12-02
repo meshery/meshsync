@@ -84,7 +84,8 @@ func (d *Discoverer) Platform() string {
 }
 
 // ScopeID returns the cluster ID (the kube-system namespace UID). A failed
-// lookup is returned by meshsync.New; an absent typed client leaves it empty.
+// lookup is logged by meshsync.New and leaves it empty; an absent typed client
+// also leaves it empty.
 func (d *Discoverer) ScopeID(_ context.Context) (string, error) {
 	return d.handler.ClusterID(), nil
 }

@@ -24,13 +24,18 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newFakeKubeAPI serves the kube-system namespace required for cluster identity
+// newFakeKubeAPI serves the kube-system namespace with the requested status
 // and returns 404 Status for other requests, allowing discovery to run without a cluster.
-func newFakeKubeAPI(t *testing.T) []byte {
+func newFakeKubeAPI(t *testing.T, namespaceStatus int) []byte {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.URL.Path == "/api/v1/namespaces/kube-system" {
+			if namespaceStatus != http.StatusOK {
+				w.WriteHeader(namespaceStatus)
+				_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"Forbidden","code":403}`))
+				return
+			}
 			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"kube-system","uid":"test-cluster-id"}}`))
 			return
 		}
@@ -127,7 +132,7 @@ func (b *recordingBroker) CloseConnection() {
 	b.Handler.CloseConnection()
 }
 
-func runUntilCancelled(t *testing.T, opts ...OptionsSetter) {
+func runUntilCancelled(t *testing.T, namespaceStatus int, opts ...OptionsSetter) {
 	t.Helper()
 	log, err := logger.New("meshsync-test", logger.Options{})
 	require.NoError(t, err)
@@ -137,7 +142,7 @@ func runUntilCancelled(t *testing.T, opts ...OptionsSetter) {
 	go func() {
 		done <- Run(log, append(opts,
 			WithOutputMode(config.OutputModeBroker),
-			WithKubeConfig(newFakeKubeAPI(t)),
+			WithKubeConfig(newFakeKubeAPI(t, namespaceStatus)),
 			WithContext(ctx),
 		)...)
 	}()
@@ -158,7 +163,7 @@ func runUntilCancelled(t *testing.T, opts ...OptionsSetter) {
 func TestRunClosesOwnedBrokerOnExit(t *testing.T) {
 	nats, pingOpt := setupOwnedBroker(t)
 
-	runUntilCancelled(t, pingOpt)
+	runUntilCancelled(t, http.StatusOK, pingOpt)
 
 	requireClientGone(t, nats)
 }
@@ -180,12 +185,19 @@ func TestRunClosesOwnedBrokerOnEarlyError(t *testing.T) {
 		pingOpt,
 		WithPlatform(unregistered),
 		WithOutputMode(config.OutputModeBroker),
-		WithKubeConfig(newFakeKubeAPI(t)),
+		WithKubeConfig(newFakeKubeAPI(t, http.StatusOK)),
 	)
 
 	require.Error(t, err)
 	assert.Equal(t, discovery.ErrUnknownPlatformCode, meshkiterrors.GetCode(err))
 	requireClientGone(t, nats)
+}
+
+func TestRunContinuesWhenClusterIDLookupFails(t *testing.T) {
+	br := channel.NewChannelBrokerHandler()
+	t.Cleanup(br.CloseConnection)
+
+	runUntilCancelled(t, http.StatusForbidden, WithBrokerHandler(br))
 }
 
 // setupOwnedBroker starts a fake NATS server and a fake monitoring endpoint,
@@ -219,7 +231,7 @@ func TestRunLeavesSuppliedBrokerOpen(t *testing.T) {
 	br := &recordingBroker{Handler: channel.NewChannelBrokerHandler()}
 	t.Cleanup(br.Handler.CloseConnection)
 
-	runUntilCancelled(t, WithBrokerHandler(br))
+	runUntilCancelled(t, http.StatusOK, WithBrokerHandler(br))
 
 	require.False(t, br.closed.Load(), "Run closed a caller-supplied BrokerHandler")
 }

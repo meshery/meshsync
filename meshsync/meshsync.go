@@ -87,7 +87,10 @@ func New(
 	if kubeClient != nil && kubeClient.KubeClient != nil {
 		clusterID, err = kubeClient.ClusterID(context.TODO())
 		if err != nil {
-			return nil, err
+			if log != nil {
+				log.Error(err)
+			}
+			clusterID = ""
 		}
 	}
 	informer := GetDynamicInformer(config, kubeClient.DynamicKubeClient, listOptionsFunc)
