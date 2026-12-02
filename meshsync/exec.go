@@ -169,6 +169,14 @@ func (h *Handler) streamChannelPool() {
 //
 //nolint:cyclop
 func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.ListenerConfig) {
+	if h.kubeClient == nil || h.kubeClient.KubeClient == nil {
+		h.deleteSession(id)
+		if h.Log != nil {
+			h.Log.Error(ErrNilClient())
+		}
+		return
+	}
+
 	// Buffered (see execInputChannelBuffer) so a burst of stdin - or a delivery
 	// already in flight at teardown - lands in the buffer instead of blocking the
 	// broker's delivery goroutine on an unread channel in the window before

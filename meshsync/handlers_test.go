@@ -1,6 +1,7 @@
 package meshsync
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"slices"
@@ -13,6 +14,7 @@ import (
 	"github.com/meshery/meshkit/broker/channel"
 	configprovider "github.com/meshery/meshkit/config/provider"
 	"github.com/meshery/meshkit/logger"
+	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
@@ -882,5 +884,43 @@ func TestNewWithNilKubeClientDoesNotPanic(t *testing.T) {
 	}
 	if got := h.ClusterID(); got != "" {
 		t.Fatalf("ClusterID() = %q, want empty string", got)
+	}
+}
+
+func TestNilKubeClientGuards(t *testing.T) {
+	cases := []struct {
+		name       string
+		kubeClient *mesherykube.Client
+	}{
+		{name: "nil kubeClient", kubeClient: nil},
+		{name: "nil inner clients", kubeClient: &mesherykube.Client{}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &Handler{kubeClient: tc.kubeClient}
+
+			watcher, err := h.createCRDWatcher(context.Background())
+			if watcher != nil {
+				t.Fatalf("createCRDWatcher() watcher = %#v, want nil", watcher)
+			}
+			if err == nil {
+				t.Fatal("createCRDWatcher() expected error, got nil")
+			}
+
+			logSessionID := "logs.default.pod.c.1"
+			h.addSession(logSessionID)
+			h.streamLogs(logSessionID, model.LogRequest{Namespace: "default", Name: "pod", Container: "c", ID: "1"}, config.ListenerConfig{})
+			if _, ok := h.getSession(logSessionID); ok {
+				t.Fatalf("streamLogs did not clean up session %q", logSessionID)
+			}
+
+			execSessionID := "exec.default.pod.c.1"
+			h.addSession(execSessionID)
+			h.streamSession(execSessionID, model.ExecRequest{Namespace: "default", Name: "pod", Container: "c", ID: "1"}, config.ListenerConfig{})
+			if _, ok := h.getSession(execSessionID); ok {
+				t.Fatalf("streamSession did not clean up session %q", execSessionID)
+			}
+		})
 	}
 }

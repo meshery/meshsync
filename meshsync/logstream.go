@@ -51,6 +51,13 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 	// read error, or a stop request).
 	defer h.deleteSession(id)
 
+	if h.kubeClient == nil || h.kubeClient.KubeClient == nil {
+		if h.Log != nil {
+			h.Log.Error(ErrNilClient())
+		}
+		return
+	}
+
 	resp, err := h.kubeClient.KubeClient.CoreV1().Pods(req.Namespace).GetLogs(req.Name, podLogOptions(req)).Stream(context.TODO())
 	if err != nil {
 		h.Log.Error(ErrLogStream(err))
