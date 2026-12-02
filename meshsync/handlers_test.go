@@ -356,6 +356,218 @@ func TestHandleCRDEventResync(t *testing.T) {
 	}
 }
 
+func crdEventWithVersions(eventType watch.EventType, group, plural string, versions []interface{}) watch.Event {
+	return watch.Event{
+		Type: eventType,
+		Object: &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "apiextensions.k8s.io/v1",
+			"kind":       "CustomResourceDefinition",
+			"metadata":   map[string]interface{}{"name": plural + "." + group},
+			"spec": map[string]interface{}{
+				"group":    group,
+				"names":    map[string]interface{}{"plural": plural},
+				"versions": versions,
+			},
+		}},
+	}
+}
+
+func crdVersionEntry(name string, served *bool, storage bool) map[string]interface{} {
+	entry := map[string]interface{}{
+		"name":    name,
+		"storage": storage,
+	}
+	if served != nil {
+		entry["served"] = *served
+	}
+	return entry
+}
+
+func TestHandleCRDEventVersionSelectionAndValidation(t *testing.T) {
+	const (
+		crdGroup    = "widgets.example.io"
+		crdPlural   = "widgets"
+		verAlpha    = "v1alpha1"
+		verBeta     = "v1beta1"
+		verBeta2    = "v1beta2"
+		verStable   = "v1"
+		pipelineV1  = "widgets.v1.widgets.example.io"
+		pipelineVb1 = "widgets.v1beta1.widgets.example.io"
+		pipelineVb2 = "widgets.v1beta2.widgets.example.io"
+	)
+
+	servedTrue := true
+	servedFalse := false
+
+	tests := []struct {
+		name          string
+		eventType     watch.EventType
+		seed          config.PipelineConfigs
+		group         string
+		plural        string
+		versions      []interface{}
+		wantResync    bool
+		wantPipelines []string
+	}{
+		{
+			name:      "skips unserved leading version and selects served storage version",
+			eventType: watch.Added,
+			group:     crdGroup,
+			plural:    crdPlural,
+			versions: []interface{}{
+				crdVersionEntry(verAlpha, &servedFalse, false),
+				crdVersionEntry(verStable, &servedTrue, true),
+			},
+			wantResync:    true,
+			wantPipelines: []string{pipelineV1},
+		},
+		{
+			name:      "prefers served storage version over earlier served non-storage version",
+			eventType: watch.Added,
+			group:     crdGroup,
+			plural:    crdPlural,
+			versions: []interface{}{
+				crdVersionEntry(verBeta, &servedTrue, false),
+				crdVersionEntry(verStable, &servedTrue, true),
+			},
+			wantResync:    true,
+			wantPipelines: []string{pipelineV1},
+		},
+		{
+			name:      "never selects unserved version even when marked as storage",
+			eventType: watch.Added,
+			group:     crdGroup,
+			plural:    crdPlural,
+			versions: []interface{}{
+				crdVersionEntry(verAlpha, &servedFalse, true),
+				crdVersionEntry(verBeta2, &servedTrue, false),
+			},
+			wantResync:    true,
+			wantPipelines: []string{pipelineVb2},
+		},
+		{
+			name:      "falls back to first served version when none is marked storage",
+			eventType: watch.Added,
+			group:     crdGroup,
+			plural:    crdPlural,
+			versions: []interface{}{
+				crdVersionEntry(verBeta, &servedTrue, false),
+				crdVersionEntry(verStable, &servedTrue, false),
+			},
+			wantResync:    true,
+			wantPipelines: []string{pipelineVb1},
+		},
+		{
+			name:      "defaults omitted served flag to served for minimal CRD payloads",
+			eventType: watch.Added,
+			group:     crdGroup,
+			plural:    crdPlural,
+			versions: []interface{}{
+				crdVersionEntry(verStable, nil, false),
+			},
+			wantResync:    true,
+			wantPipelines: []string{pipelineV1},
+		},
+		{
+			name:      "deletes resolved served storage version on CRD delete",
+			eventType: watch.Deleted,
+			seed: config.PipelineConfigs{{
+				Name:      pipelineV1,
+				PublishTo: config.DefaultPublishingSubject,
+				Events:    crdPipelineEvents,
+			}},
+			group:  crdGroup,
+			plural: crdPlural,
+			versions: []interface{}{
+				crdVersionEntry(verAlpha, &servedFalse, false),
+				crdVersionEntry(verStable, &servedTrue, true),
+			},
+			wantResync:    true,
+			wantPipelines: nil,
+		},
+		{
+			name:      "skips CRD when all versions are unserved",
+			eventType: watch.Added,
+			group:     crdGroup,
+			plural:    crdPlural,
+			versions: []interface{}{
+				crdVersionEntry(verAlpha, &servedFalse, false),
+			},
+			wantResync:    false,
+			wantPipelines: nil,
+		},
+		{
+			name:          "skips CRD with empty spec.versions",
+			eventType:     watch.Added,
+			group:         crdGroup,
+			plural:        crdPlural,
+			versions:      []interface{}{},
+			wantResync:    false,
+			wantPipelines: nil,
+		},
+		{
+			name:      "skips CRD with missing version name",
+			eventType: watch.Added,
+			group:     crdGroup,
+			plural:    crdPlural,
+			versions: []interface{}{
+				crdVersionEntry("", &servedTrue, true),
+			},
+			wantResync:    false,
+			wantPipelines: nil,
+		},
+		{
+			name:      "skips CRD with missing plural name",
+			eventType: watch.Added,
+			group:     crdGroup,
+			plural:    "",
+			versions: []interface{}{
+				crdVersionEntry(verStable, &servedTrue, true),
+			},
+			wantResync:    false,
+			wantPipelines: nil,
+		},
+		{
+			name:      "skips CRD with missing group",
+			eventType: watch.Added,
+			group:     "",
+			plural:    crdPlural,
+			versions: []interface{}{
+				crdVersionEntry(verStable, &servedTrue, true),
+			},
+			wantResync:    false,
+			wantPipelines: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			seed := tc.seed
+			if seed == nil {
+				seed = config.PipelineConfigs{}
+			}
+			h := newConfigTestHandler(t, seed)
+			h.Log = testLogger(t)
+			h.channelPool = map[string]channels.GenericChannel{
+				channels.ReSync: channels.NewReSyncChannel(),
+			}
+
+			event := crdEventWithVersions(tc.eventType, tc.group, tc.plural, tc.versions)
+			if got := resyncSignaled(t, h, event); got != tc.wantResync {
+				t.Errorf("resync signaled = %v, want %v", got, tc.wantResync)
+			}
+
+			var names []string
+			for _, p := range globalPipelines(t, h) {
+				names = append(names, p.Name)
+			}
+			if !reflect.DeepEqual(names, tc.wantPipelines) {
+				t.Errorf("registered pipelines = %v, want %v", names, tc.wantPipelines)
+			}
+		})
+	}
+}
+
 // TestJitterBounds checks the backoff jitter stays within [d/2, d] so retries
 // are neither instantaneous nor longer than the intended backoff.
 func TestJitterBounds(t *testing.T) {

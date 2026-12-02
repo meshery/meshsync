@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/meshery/meshkit/broker"
-	"github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
@@ -561,15 +560,14 @@ func (h *Handler) handleCRDEvent(event watch.Event) {
 		return
 	}
 
-	if len(crd.Spec.Versions) == 0 {
-		h.Log.Debugf(
-			"Handler::WatchCRDs::processEvent: event.Object has empty spec.Versions [%s]",
-			string(data),
-		)
-	}
-
-	gvr := tmpGetGVRForCustomResources(crd)
+	gvr := resolveCRDGVR(crd)
 	if gvr == nil {
+		if h.Log != nil {
+			h.Log.Debugf(
+				"Handler::WatchCRDs::processEvent: skipping CRD with incomplete or unserved schema [%s]",
+				string(data),
+			)
+		}
 		return
 	}
 
@@ -597,13 +595,33 @@ func (h *Handler) handleCRDEvent(event watch.Event) {
 	}
 }
 
-func parseCRDEvent(event watch.Event) (*kubernetes.CRDItem, []byte, error) {
+type crdEventObject struct {
+	Spec crdEventSpec `json:"spec"`
+}
+
+type crdEventSpec struct {
+	Group    string           `json:"group"`
+	Names    crdEventNames    `json:"names"`
+	Versions []crdVersionSpec `json:"versions"`
+}
+
+type crdEventNames struct {
+	Plural string `json:"plural"`
+}
+
+type crdVersionSpec struct {
+	Name    string `json:"name"`
+	Served  *bool  `json:"served,omitempty"`
+	Storage bool   `json:"storage,omitempty"`
+}
+
+func parseCRDEvent(event watch.Event) (*crdEventObject, []byte, error) {
 	data, err := json.Marshal(event.Object)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	crd := &kubernetes.CRDItem{}
+	crd := &crdEventObject{}
 	if err := json.Unmarshal(data, crd); err != nil {
 		return nil, nil, err
 	}
@@ -691,21 +709,41 @@ func splitIntoMultipleSlices(s []model.KubernetesResource, maxItmsPerSlice int) 
 	return result
 }
 
-// TODO: this is temp fix, original is here
-// https://github.com/meshery/meshkit/blob/master/utils/kubernetes/crd.go#L49C6-L49C30
-// it is panics if crd.Spec.Versions is empty
-func tmpGetGVRForCustomResources(crd *kubernetes.CRDItem) *schema.GroupVersionResource {
-	if crd == nil {
+// resolveCRDGVR extracts a watchable GroupVersionResource from a CRD watch
+// payload according to the apiextensions.k8s.io/v1 CRD schema: group, plural,
+// and a served version must all be present, unserved versions are skipped, and
+// the storage version is preferred among served versions so deprecated
+// historical versions listed first in spec.versions do not cause 404 informer
+// watches.
+func resolveCRDGVR(crd *crdEventObject) *schema.GroupVersionResource {
+	if crd == nil || crd.Spec.Group == "" || crd.Spec.Names.Plural == "" {
 		return nil
 	}
 
-	if len(crd.Spec.Versions) > 0 {
-		return kubernetes.GetGVRForCustomResources(crd)
+	version := selectCRDVersion(crd.Spec.Versions)
+	if version == "" {
+		return nil
 	}
 
 	return &schema.GroupVersionResource{
 		Group:    crd.Spec.Group,
-		Version:  "",
-		Resource: crd.Spec.Names.ResourceName,
+		Version:  version,
+		Resource: crd.Spec.Names.Plural,
 	}
+}
+
+func selectCRDVersion(versions []crdVersionSpec) string {
+	firstServed := ""
+	for _, v := range versions {
+		if v.Name == "" || (v.Served != nil && !*v.Served) {
+			continue
+		}
+		if v.Storage {
+			return v.Name
+		}
+		if firstServed == "" {
+			firstServed = v.Name
+		}
+	}
+	return firstServed
 }
