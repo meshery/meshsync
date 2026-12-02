@@ -9,7 +9,7 @@
 - Discovery: `dynamicinformer.DynamicSharedInformerFactory` + `unstructured.Unstructured` (`meshsync/meshsync.go`, `internal/pipeline/`).
 - Resource identity: `internal/config.PipelineConfig.Name` is a Group/Version/Resource string parsed with `k8s.io/apimachinery/pkg/runtime/schema.ParseResourceArg` (`internal/pipeline/step.go:46`).
 - Wire model: `pkg/model.KubernetesResource`, whose method `ParseList` (`pkg/model/model_converter.go`) marshals an `unstructured.Unstructured` to JSON and unmarshals into the K8s-shaped struct.
-- Cluster/connection identity: MeshKit's `kubernetes.Client.ClusterID` derives an ID from the `kube-system` namespace's UID - there is no non-K8s equivalent identity concept anywhere.
+- Cluster/connection identity remains Kubernetes-specific, with no non-K8s equivalent identity concept (see the [architecture reference](../agent-instructions/architecture.md#entry-point-and-handler)).
 - Deployment: Meshery Operator's `MeshSync` CRD (`meshery-operator/api/v1alpha1/meshsync_types.go`) has fields `WatchList corev1.ConfigMap`, `Broker`, `Version`, `Size` - no platform/mode field at all, and `pkg/meshsync/meshsync.go` renders a literal `k8s.io/api/apps/v1.Deployment` via `sigs.k8s.io/controller-runtime`. Operator cannot deploy or manage anything non-K8s.
 
 Meshery Server, by contrast, already generalizes past Kubernetes at the Connection layer (Section 2). The job is to bring MeshSync's discovery side up to that same level of generality, incrementally.
@@ -18,13 +18,13 @@ Meshery Server, by contrast, already generalizes past Kubernetes at the Connecti
 
 ### MeshSync (`meshsync`)
 
-- `main.go` -> `pkg/lib/meshsync.Run(...)` (`pkg/lib/meshsync/meshsync.go`) builds a `mesherykube.Client`, then `meshsync.New(...)` (`meshsync/meshsync.go:55`), which uses MeshKit's `Client.ClusterID` and calls `GetDynamicInformer` (K8s dynamic informer factory) unconditionally.
+- `main.go` -> `pkg/lib/meshsync.Run(...)` (`pkg/lib/meshsync/meshsync.go`) builds a `mesherykube.Client`, then `meshsync.New(...)` (`meshsync/meshsync.go:55`) and calls `GetDynamicInformer` (K8s dynamic informer factory) unconditionally; the handler's cluster identity is documented in the [architecture reference](../agent-instructions/architecture.md#entry-point-and-handler).
 - `internal/pipeline.New(...)` (`internal/pipeline/pipeline.go:15`) builds **fresh stages every call** (global-resource stage, local-resource stage, StartInformers stage) from `internalconfig.PipelineConfigs` - this "rebuilt per run" contract (CLAUDE.md rule 4) must be preserved by any new abstraction.
 - `internal/pipeline/step.go`'s `RegisterInformer.Exec` is the single point where a `PipelineConfig.Name` becomes a live K8s informer (`schema.ParseResourceArg` + `informer.ForResource(gvr)`).
 - `internal/pipeline/handlers.go`'s `publishItem` converts an `*unstructured.Unstructured` via `model.ParseList(*obj, evtype, ri.clusterID)` and calls `ri.outputWriter.Write(k8sResource, evtype, config)`.
 - `internal/output.Writer` interface (`internal/output/output.go`) is **already shape-generic** except its two concrete parameter types (`model.KubernetesResource`, `config.PipelineConfig`); `BrokerWriter`, `FileWriter`, `CompositeWriter`, `Processor`, the in-memory deduplicators are all pure plumbing with zero K8s API calls inside them.
 - `pkg/lib/meshsync` already runs as an in-process library (`Run(log, ...OptionSetter)`) with an `Options.OutputMode` of `broker` or `file` (`pkg/lib/meshsync/options.go`) - this is the existing "embedded" entry point per `docs/design-spec_embedded-meshsync.md`, but it is **still 100% Kubernetes underneath** (it still calls `mesherykube.New`).
-- MeshKit's `kubernetes.Client.ClusterID` is K8s-only (reads `kube-system` namespace UID) and is the source of the `clusterID` string threaded through the whole pipeline and burned into `model.SetID`'s resource ID (`pkg/model/model_converter.go:110`).
+- The Kubernetes cluster identity is threaded through the whole pipeline and burned into `model.SetID`'s resource ID (`pkg/model/model_converter.go:110`); its source is documented in the [architecture reference](../agent-instructions/architecture.md#entry-point-and-handler).
 - No `Discoverer`/`Platform` interface exists anywhere today (confirmed via search).
 
 ### Meshery Server (`meshery/server`)
@@ -103,7 +103,7 @@ type EmitFunc func(res model.Resource, evtype broker.EventType) error
 `internal/discovery/kubernetes/` becomes the first (and, for a long transition, only working) concrete `Discoverer`, wrapping - not rewriting - the existing `meshsync.Handler` + `internal/pipeline` machinery:
 
 - `Discoverer.Discover`/`Watch` for the Kubernetes adapter delegate straight into today's `pipeline.New(...)` + `myntra/pipeline.Pipeline.Run()` (the existing three-stage discovery). This is the crux of "incremental, not big-bang": the K8s adapter is a **thin wrapper that changes nothing about how Kubernetes discovery actually works**, it just relocates the `meshsync.Handler`'s direct instantiation behind the new interface.
-- `ScopeID` delegates to `meshsync.Handler.ClusterID`, which is populated by MeshKit's `kubernetes.Client.ClusterID`.
+- `ScopeID` delegates to `meshsync.Handler.ClusterID`; see the [architecture reference](../agent-instructions/architecture.md#entry-point-and-handler) for how that value is derived.
 - The emit callback inside `internal/pipeline/handlers.go`'s `publishItem` changes from calling `ri.outputWriter.Write(k8sResource, ...)` directly to calling the injected `EmitFunc`, which the Kubernetes adapter wires straight to the still-existing `output.Writer`. No behavior changes for the K8s path; the call graph is reshaped, not reimplemented.
 
 ### 3.3 Data flow (target state, K8s adapter shown, Docker adapter identical shape)
@@ -157,7 +157,7 @@ Meshery Server: models/meshsync_events.go MeshsyncDataHandler
 | File | Change |
 |---|---|
 | `internal/discovery/discoverer.go` (new) | `Discoverer` interface, `EmitFunc`, `Registry` (a small `map[string]func(...) (Discoverer, error)` factory keyed by platform name). |
-| `internal/discovery/kubernetes/kubernetes.go` (new) | Wraps existing `meshsync.Handler` (`meshsync/meshsync.go`) + `internal/pipeline`. Constructor takes the same args `meshsync.New` takes today. `Discover`/`Watch` call the existing pipeline-build-and-run path; `ScopeID` delegates to `meshsync.Handler.ClusterID`. |
+| `internal/discovery/kubernetes/kubernetes.go` (new) | Wraps existing `meshsync.Handler` (`meshsync/meshsync.go`) + `internal/pipeline`. Constructor takes the same args `meshsync.New` takes today. `Discover`/`Watch` call the existing pipeline-build-and-run path; `ScopeID` delegates to the Handler (see §3.2). |
 | `internal/pipeline/handlers.go` | `RegisterInformer.publishItem` changes its terminal call from `ri.outputWriter.Write(k8sResource, evtype, config)` to invoking the adapter-supplied `EmitFunc` (threaded in via a new field on `RegisterInformer`, populated by `internal/discovery/kubernetes`). Behavior-preserving; only the seam moves. |
 | `pkg/model/resource.go` (new) | `model.Resource` - see 5.1. `KubernetesResource` is unchanged; `Resource` wraps/embeds it for the K8s case and is the new emit-time envelope. |
 | `pkg/lib/meshsync/options.go` | Add `Options.Platform string` (default `"kubernetes"`, preserving today's implicit behavior) and `WithPlatform(string) OptionsSetter`. Extend `AllowedOutputModes`-style validation with an `AllowedPlatforms` list gated behind the Phase 1 feature flag (5.6 / 6). |
