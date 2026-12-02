@@ -1,6 +1,7 @@
 package meshsync
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -12,7 +13,6 @@ import (
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
 	"github.com/meshery/meshsync/internal/output"
-	iutils "github.com/meshery/meshsync/pkg/utils"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
@@ -83,7 +83,13 @@ func New(
 		return nil, err
 	}
 
-	clusterID := iutils.GetClusterID(kubeClient.KubeClient)
+	clusterID := ""
+	if kubeClient != nil && kubeClient.KubeClient != nil {
+		clusterID, err = kubeClient.ClusterID(context.TODO())
+		if err != nil {
+			return nil, err
+		}
+	}
 	informer := GetDynamicInformer(config, kubeClient.DynamicKubeClient, listOptionsFunc)
 
 	return &Handler{
@@ -101,7 +107,7 @@ func New(
 }
 
 // ClusterID returns the identity of the cluster this Handler discovers, as
-// derived by pkg/utils.GetClusterID when the Handler was built.
+// derived by MeshKit's Kubernetes client when the Handler was built.
 func (h *Handler) ClusterID() string {
 	return h.clusterID
 }

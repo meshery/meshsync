@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -13,7 +14,6 @@ import (
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/config"
 	libmeshsync "github.com/meshery/meshsync/pkg/lib/meshsync"
-	iutils "github.com/meshery/meshsync/pkg/utils"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -54,11 +54,11 @@ var meshsyncLibraryWithK8SClusterCustomBrokerTestCaseData []meshsyncLibraryWithK
 	},
 	// TODO
 	// this is not an output mode test
-	// we do not need to run libmeshsync.Run, as we only test call to GetClusterID
+	// we do not need to run libmeshsync.Run, as we only test the cluster ID lookup
 	// we still need k8s cluster in place;
 	// maybe think about to move in a separate flow.
 	{
-		name: "output mode channel: can get clusterID from utils function",
+		name: "output mode channel: can get clusterID from MeshKit Kubernetes client",
 		meshsyncRunOptions: []libmeshsync.OptionsSetter{
 			libmeshsync.WithOutputMode(config.OutputModeBroker),
 			libmeshsync.WithBrokerHandler(channel.NewChannelBrokerHandler()),
@@ -68,7 +68,11 @@ var meshsyncLibraryWithK8SClusterCustomBrokerTestCaseData []meshsyncLibraryWithK
 			kubeClient, err := mesherykube.New(nil)
 			assert.NoError(t, err)
 			if err == nil {
-				clusterID := iutils.GetClusterID(kubeClient.KubeClient)
+				clusterID, err := kubeClient.ClusterID(context.TODO())
+				assert.NoError(t, err)
+				if err != nil {
+					return
+				}
 				t.Logf("clusterId = %s", clusterID)
 				assert.NotEmpty(t, clusterID)
 			}

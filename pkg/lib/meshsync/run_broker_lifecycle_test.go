@@ -24,13 +24,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// newFakeKubeAPI serves a Kubernetes API that answers every request with a
-// 404 Status, and returns a kubeconfig pointing at it. That is enough for Run
-// to build its clients and start (and later stop) discovery without a cluster.
+// newFakeKubeAPI serves the kube-system namespace required for cluster identity
+// and returns 404 Status for other requests, allowing discovery to run without a cluster.
 func newFakeKubeAPI(t *testing.T) []byte {
 	t.Helper()
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/namespaces/kube-system" {
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"kube-system","uid":"test-cluster-id"}}`))
+			return
+		}
 		w.WriteHeader(http.StatusNotFound)
 		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`))
 	}))
