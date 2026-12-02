@@ -1,6 +1,9 @@
 package config
 
 import (
+	"fmt"
+
+	configprovider "github.com/meshery/meshkit/config/provider"
 	"github.com/meshery/meshkit/errors"
 )
 
@@ -18,8 +21,8 @@ func ErrUnsupportedConfigProvider(provider string) error {
 		ErrUnsupportedConfigProviderCode,
 		errors.Alert,
 		[]string{"Unsupported MeshSync configuration provider"},
-		[]string{"Unknown configuration provider: " + provider},
-		[]string{"Provided config provider is not one of the supported providers (viper, in-mem)"},
-		[]string{"Use a supported MeshKit config provider key (viper or in-mem)"},
+		[]string{"Unknown configuration provider: ", provider},
+		[]string{fmt.Sprintf("Provided config provider is not one of the supported providers (%s, %s)", configprovider.ViperKey, configprovider.InMemKey)},
+		[]string{fmt.Sprintf("Use a supported MeshKit config provider key (%s or %s)", configprovider.ViperKey, configprovider.InMemKey)},
 	)
 }

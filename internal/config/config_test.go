@@ -14,6 +14,8 @@ func TestNewUnsupportedProviderReturnsError(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, handler)
 	assert.Equal(t, ErrUnsupportedConfigProviderCode, meshkiterrors.GetCode(err))
+	assert.Contains(t, meshkiterrors.GetLDescription(err), "unknown-provider")
+	assert.Contains(t, err.Error(), "unknown-provider")
 }
 
 func TestNewInMemProvider(t *testing.T) {
