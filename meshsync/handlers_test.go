@@ -112,9 +112,9 @@ func testCRDGVR() *schema.GroupVersionResource {
 
 // TestUpdatePipelineConfig verifies that a CRD watch event is only reported as a
 // config change (and therefore only triggers an informer resync) when it
-// actually mutates the set of watched resources. In particular MODIFIED events -
+// actually mutates the set of watched resources. Steady-state MODIFIED events -
 // which controllers like cert-manager's cainjector emit continuously - must be
-// no-ops.
+// no-ops, while MODIFIED events whose served version changes reconcile cleanly.
 func TestUpdatePipelineConfig(t *testing.T) {
 	gvr := testCRDGVR()
 	existingSeed := func() config.PipelineConfigs {
@@ -128,24 +128,29 @@ func TestUpdatePipelineConfig(t *testing.T) {
 	tests := []struct {
 		name        string
 		seed        config.PipelineConfigs
+		blackList   []string
 		eventType   watch.EventType
+		gvr         *schema.GroupVersionResource
 		wantChanged bool
 		wantLen     int
 	}{
-		{"added new resource registers it", config.PipelineConfigs{}, watch.Added, true, 1},
-		{"added already-watched resource is a no-op", existingSeed(), watch.Added, false, 1},
-		{"deleted watched resource removes it", existingSeed(), watch.Deleted, true, 0},
-		{"deleted unwatched resource is a no-op", config.PipelineConfigs{}, watch.Deleted, false, 0},
-		{"modified watched resource never resyncs", existingSeed(), watch.Modified, false, 1},
-		{"modified unwatched resource never registers", config.PipelineConfigs{}, watch.Modified, false, 0},
-		{"bookmark never changes config", existingSeed(), watch.Bookmark, false, 1},
-		{"error never changes config", existingSeed(), watch.Error, false, 1},
+		{"added new resource registers it", config.PipelineConfigs{}, nil, watch.Added, gvr, true, 1},
+		{"added already-watched resource is a no-op", existingSeed(), nil, watch.Added, gvr, false, 1},
+		{"deleted watched resource removes it", existingSeed(), nil, watch.Deleted, gvr, true, 0},
+		{"deleted unwatched resource is a no-op", config.PipelineConfigs{}, nil, watch.Deleted, gvr, false, 0},
+		{"modified watched resource never resyncs", existingSeed(), nil, watch.Modified, gvr, false, 1},
+		{"modified newly served resource registers it", config.PipelineConfigs{}, nil, watch.Modified, gvr, true, 1},
+		{"modified blacklisted resource never registers", config.PipelineConfigs{}, []string{testCRDPipeline}, watch.Modified, gvr, false, 0},
+		{"modified unserved CRD removes existing pipeline", existingSeed(), nil, watch.Modified, &schema.GroupVersionResource{Group: testCRDGroup, Resource: testCRDPlural}, true, 0},
+		{"bookmark never changes config", existingSeed(), nil, watch.Bookmark, gvr, false, 1},
+		{"error never changes config", existingSeed(), nil, watch.Error, gvr, false, 1},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newConfigTestHandler(t, tc.seed)
-			changed, err := h.updatePipelineConfig(tc.eventType, gvr)
+			h.BlackList = tc.blackList
+			changed, err := h.updatePipelineConfig(tc.eventType, tc.gvr)
 			if err != nil {
 				t.Fatalf("updatePipelineConfig returned error: %v", err)
 			}
@@ -391,6 +396,7 @@ func TestHandleCRDEventVersionSelectionAndValidation(t *testing.T) {
 		verBeta     = "v1beta1"
 		verBeta2    = "v1beta2"
 		verStable   = "v1"
+		pipelineVa1 = "widgets.v1alpha1.widgets.example.io"
 		pipelineV1  = "widgets.v1.widgets.example.io"
 		pipelineVb1 = "widgets.v1beta1.widgets.example.io"
 		pipelineVb2 = "widgets.v1beta2.widgets.example.io"
@@ -398,6 +404,14 @@ func TestHandleCRDEventVersionSelectionAndValidation(t *testing.T) {
 
 	servedTrue := true
 	servedFalse := false
+
+	seedPipeline := func(name string) config.PipelineConfigs {
+		return config.PipelineConfigs{{
+			Name:      name,
+			PublishTo: config.DefaultPublishingSubject,
+			Events:    crdPipelineEvents,
+		}}
+	}
 
 	tests := []struct {
 		name          string
@@ -410,7 +424,7 @@ func TestHandleCRDEventVersionSelectionAndValidation(t *testing.T) {
 		wantPipelines []string
 	}{
 		{
-			name:      "skips unserved leading version and selects served storage version",
+			name:      "skips unserved leading version and selects first served version",
 			eventType: watch.Added,
 			group:     crdGroup,
 			plural:    crdPlural,
@@ -422,7 +436,7 @@ func TestHandleCRDEventVersionSelectionAndValidation(t *testing.T) {
 			wantPipelines: []string{pipelineV1},
 		},
 		{
-			name:      "prefers served storage version over earlier served non-storage version",
+			name:      "selects first served version regardless of storage flag",
 			eventType: watch.Added,
 			group:     crdGroup,
 			plural:    crdPlural,
@@ -431,7 +445,7 @@ func TestHandleCRDEventVersionSelectionAndValidation(t *testing.T) {
 				crdVersionEntry(verStable, &servedTrue, true),
 			},
 			wantResync:    true,
-			wantPipelines: []string{pipelineV1},
+			wantPipelines: []string{pipelineVb1},
 		},
 		{
 			name:      "never selects unserved version even when marked as storage",
@@ -446,18 +460,6 @@ func TestHandleCRDEventVersionSelectionAndValidation(t *testing.T) {
 			wantPipelines: []string{pipelineVb2},
 		},
 		{
-			name:      "falls back to first served version when none is marked storage",
-			eventType: watch.Added,
-			group:     crdGroup,
-			plural:    crdPlural,
-			versions: []interface{}{
-				crdVersionEntry(verBeta, &servedTrue, false),
-				crdVersionEntry(verStable, &servedTrue, false),
-			},
-			wantResync:    true,
-			wantPipelines: []string{pipelineVb1},
-		},
-		{
 			name:      "defaults omitted served flag to served for minimal CRD payloads",
 			eventType: watch.Added,
 			group:     crdGroup,
@@ -469,18 +471,87 @@ func TestHandleCRDEventVersionSelectionAndValidation(t *testing.T) {
 			wantPipelines: []string{pipelineV1},
 		},
 		{
-			name:      "deletes resolved served storage version on CRD delete",
-			eventType: watch.Deleted,
-			seed: config.PipelineConfigs{{
-				Name:      pipelineV1,
-				PublishTo: config.DefaultPublishingSubject,
-				Events:    crdPipelineEvents,
-			}},
-			group:  crdGroup,
-			plural: crdPlural,
+			name:      "modified transition swaps registered pipeline when first served version changes",
+			eventType: watch.Modified,
+			seed:      seedPipeline(pipelineVa1),
+			group:     crdGroup,
+			plural:    crdPlural,
 			versions: []interface{}{
 				crdVersionEntry(verAlpha, &servedFalse, false),
 				crdVersionEntry(verStable, &servedTrue, true),
+			},
+			wantResync:    true,
+			wantPipelines: []string{pipelineV1},
+		},
+		{
+			name:      "modified transition removes stale pipeline when all versions become unserved",
+			eventType: watch.Modified,
+			seed:      seedPipeline(pipelineV1),
+			group:     crdGroup,
+			plural:    crdPlural,
+			versions: []interface{}{
+				crdVersionEntry(verAlpha, &servedFalse, false),
+				crdVersionEntry(verStable, &servedFalse, true),
+			},
+			wantResync:    true,
+			wantPipelines: nil,
+		},
+		{
+			name:          "modified transition removes stale pipeline when spec.versions becomes empty",
+			eventType:     watch.Modified,
+			seed:          seedPipeline(pipelineV1),
+			group:         crdGroup,
+			plural:        crdPlural,
+			versions:      []interface{}{},
+			wantResync:    true,
+			wantPipelines: nil,
+		},
+		{
+			name:      "modified transition registers CRD when a served version is added",
+			eventType: watch.Modified,
+			group:     crdGroup,
+			plural:    crdPlural,
+			versions: []interface{}{
+				crdVersionEntry(verAlpha, &servedFalse, false),
+				crdVersionEntry(verStable, &servedTrue, true),
+			},
+			wantResync:    true,
+			wantPipelines: []string{pipelineV1},
+		},
+		{
+			name:      "modified event with unchanged first served version does not resync",
+			eventType: watch.Modified,
+			seed:      seedPipeline(pipelineVb1),
+			group:     crdGroup,
+			plural:    crdPlural,
+			versions: []interface{}{
+				crdVersionEntry(verBeta, &servedTrue, false),
+				crdVersionEntry(verStable, &servedTrue, true),
+			},
+			wantResync:    false,
+			wantPipelines: []string{pipelineVb1},
+		},
+		{
+			name:      "deletes registered pipeline even after selected version changed",
+			eventType: watch.Deleted,
+			seed:      seedPipeline(pipelineVa1),
+			group:     crdGroup,
+			plural:    crdPlural,
+			versions: []interface{}{
+				crdVersionEntry(verAlpha, &servedFalse, false),
+				crdVersionEntry(verStable, &servedTrue, true),
+			},
+			wantResync:    true,
+			wantPipelines: nil,
+		},
+		{
+			name:      "deletes registered pipeline even when deletion payload has no served versions",
+			eventType: watch.Deleted,
+			seed:      seedPipeline(pipelineV1),
+			group:     crdGroup,
+			plural:    crdPlural,
+			versions: []interface{}{
+				crdVersionEntry(verStable, &servedFalse, true),
 			},
 			wantResync:    true,
 			wantPipelines: nil,
