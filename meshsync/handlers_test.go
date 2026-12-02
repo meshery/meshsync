@@ -867,3 +867,20 @@ func TestListenToRequestsUnsubscribeErrorLogsAndExits(t *testing.T) {
 		t.Fatalf("Unsubscribe was not attempted for %q: got %v", testRequestSubject, rec.subjects())
 	}
 }
+
+func TestNewWithNilKubeClientDoesNotPanic(t *testing.T) {
+	log, err := logger.New("meshsync-test", logger.Options{})
+	if err != nil {
+		t.Fatalf("failed to create logger: %v", err)
+	}
+	h, err := New(nil, nil, log, nil, nil, nil, config.OutputFiltrationContainer{})
+	if err != nil {
+		t.Fatalf("New(nil kubeClient) returned unexpected error: %v", err)
+	}
+	if h == nil {
+		t.Fatal("expected non-nil Handler")
+	}
+	if got := h.ClusterID(); got != "" {
+		t.Fatalf("ClusterID() = %q, want empty string", got)
+	}
+}

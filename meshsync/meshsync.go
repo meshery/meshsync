@@ -93,7 +93,11 @@ func New(
 			clusterID = ""
 		}
 	}
-	informer := GetDynamicInformer(config, kubeClient.DynamicKubeClient, listOptionsFunc)
+	var dynamicKubeClient dynamic.Interface
+	if kubeClient != nil {
+		dynamicKubeClient = kubeClient.DynamicKubeClient
+	}
+	informer := GetDynamicInformer(config, dynamicKubeClient, listOptionsFunc)
 
 	return &Handler{
 		Config:           config,
