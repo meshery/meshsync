@@ -388,6 +388,9 @@ func connectivityTest(ctx context.Context, log logger.Handler, pingEndpoint stri
 // black-holed endpoint would otherwise hang the request past the overall
 // connectivityTest deadline.
 func pingBroker(ctx context.Context, pingURL string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pingURL, nil)
 	if err != nil {
 		return err
