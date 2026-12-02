@@ -2,6 +2,10 @@ package meshsync
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"testing"
 	"time"
@@ -131,5 +135,38 @@ func TestWaitForShutdownStopsAfterDuration(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("waitForShutdown did not exit after stopAfter elapsed")
+	}
+}
+
+func TestConnectivityTestStopsOnContextCancel(t *testing.T) {
+	log := newLibTestLogger(t)
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse test server url: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- connectivityTest(ctx, log, ":"+u.Port()+"/connz", u.Hostname()+":4222", 10*time.Second)
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(750 * time.Millisecond):
+		t.Fatal("connectivityTest did not exit promptly after context cancel")
 	}
 }
