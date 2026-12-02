@@ -63,7 +63,7 @@ var meshsyncBinaryWithK8SClusterBrokerModeTestsCasesData []meshsyncBinaryWithK8S
 					k8sResource, err := unmarshalObject(message.Object)
 					if err != nil {
 						errCh0 <- fmt.Errorf(
-							"error convering message.Object to model.KubernetesResource for %T",
+							"error converting message.Object to model.KubernetesResource for %T",
 							message.Object,
 						)
 						return
@@ -124,7 +124,7 @@ var meshsyncBinaryWithK8SClusterBrokerModeTestsCasesData []meshsyncBinaryWithK8S
 					k8sResource, err := unmarshalObject(message.Object)
 					if err != nil {
 						errCh0 <- fmt.Errorf(
-							"error convering message.Object to model.KubernetesResource for %T",
+							"error converting message.Object to model.KubernetesResource for %T",
 							message.Object,
 						)
 						return

@@ -5,7 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/google/uuid"
 	"github.com/meshery/meshkit/broker"
+	"github.com/meshery/meshkit/orchestration"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -394,6 +396,53 @@ func TestParseList_NullSpecAndStatusDoesNotPanic(t *testing.T) {
 	}
 }
 
+// TestParseList_NullOrMissingMetadataDoesNotPanic verifies that resources with
+// a JSON null or omitted metadata block do not cause a nil pointer panic in
+// ParseList.
+func TestParseList_NullOrMissingMetadataDoesNotPanic(t *testing.T) {
+	cases := []struct {
+		name string
+		obj  map[string]interface{}
+	}{
+		{
+			name: "null metadata",
+			obj: map[string]interface{}{
+				"apiVersion": "example.com/v1",
+				"kind":       "Widget",
+				"metadata":   nil,
+			},
+		},
+		{
+			name: "missing metadata",
+			obj: map[string]interface{}{
+				"apiVersion": "example.com/v1",
+				"kind":       "Widget",
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var result KubernetesResource
+			func() {
+				defer func() {
+					if r := recover(); r != nil {
+						t.Fatalf("ParseList panicked on %s: %v", tc.name, r)
+					}
+				}()
+				result = ParseList(newUnstructured(tc.obj), broker.Add, "cluster-1")
+			}()
+
+			if result.KubernetesResourceMeta != nil {
+				t.Errorf("expected KubernetesResourceMeta to stay nil for %s, got %+v", tc.name, result.KubernetesResourceMeta)
+			}
+			if IsObject(result) {
+				t.Errorf("expected IsObject(result) to be false for %s", tc.name)
+			}
+		})
+	}
+}
+
 // TestParseList_NonNullSpecAndStatusStillPopulated asserts the nil guards do
 // not change behavior for regular objects: an object-valued spec/status is
 // still captured into the Spec/Status attributes.
@@ -422,6 +471,63 @@ func TestParseList_NonNullSpecAndStatusStillPopulated(t *testing.T) {
 	}
 	if !strings.Contains(result.Status.Attribute, `"phase":"Running"`) {
 		t.Errorf("unexpected Status attribute: %q", result.Status.Attribute)
+	}
+}
+
+// TestParseList_UUIDLabelString asserts that a valid UUID string in the
+// design.meshery.io/id label is correctly parsed into PatternResource.
+func TestParseList_UUIDLabelString(t *testing.T) {
+	uuidString := "550e8400-e29b-41d4-a716-446655440000"
+
+	obj := newUnstructured(map[string]interface{}{
+		"apiVersion": "example.com/v1",
+		"kind":       "Widget",
+		"metadata": map[string]interface{}{
+			"name":      "w",
+			"namespace": "default",
+			"labels": map[string]interface{}{
+				orchestration.ResourceSourceDesignIdLabelKey: uuidString,
+			},
+		},
+	})
+
+	result := ParseList(obj, broker.Add, "cluster-1")
+
+	if result.PatternResource == nil {
+		t.Error("expected PatternResource to be non-nil when label has UUID string")
+		return
+	}
+
+	expectedUUID, err := uuid.Parse(uuidString)
+	if err != nil {
+		t.Fatalf("failed to parse UUID string: %v", err)
+	}
+
+	if result.PatternResource.String() != expectedUUID.String() {
+		t.Errorf("PatternResource = %s, expected %s", result.PatternResource.String(), expectedUUID.String())
+	}
+}
+
+// TestParseList_InvalidUUIDLabelString asserts that a malformed UUID string in the
+// design.meshery.io/id label leaves PatternResource as nil rather than silently
+// assigning a zero UUID.
+func TestParseList_InvalidUUIDLabelString(t *testing.T) {
+	obj := newUnstructured(map[string]interface{}{
+		"apiVersion": "example.com/v1",
+		"kind":       "Widget",
+		"metadata": map[string]interface{}{
+			"name":      "w",
+			"namespace": "default",
+			"labels": map[string]interface{}{
+				orchestration.ResourceSourceDesignIdLabelKey: "not-a-uuid",
+			},
+		},
+	})
+
+	result := ParseList(obj, broker.Add, "cluster-1")
+
+	if result.PatternResource != nil {
+		t.Errorf("PatternResource = %s, expected nil for invalid UUID label", result.PatternResource.String())
 	}
 }
 

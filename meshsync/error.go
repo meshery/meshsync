@@ -29,13 +29,13 @@ var (
 	ErrCopyBufferCode       = "1011"
 	ErrInvalidRequestCode   = "1012"
 	ErrExecTerminalCode     = "1013"
-	ErrNilClientCode        = "1015"
+	ErrNilClientCode        = "1016"
 
 	ErrInvalidRequest = errors.New(ErrInvalidRequestCode, errors.Alert, []string{"Request is invalid"}, []string{}, []string{"Stale request on the broker"}, []string{"Make sure the request format is correctly configured"})
 )
 
 func ErrGetObject(err error) error {
-	return errors.New(ErrGetObjectCode, errors.Alert, []string{"Error getting config object"}, []string{err.Error()}, []string{"Config doesnt exist"}, []string{"Check application config is configured correct or restart the server"})
+	return errors.New(ErrGetObjectCode, errors.Alert, []string{"Error getting config object"}, []string{err.Error()}, []string{"Config does not exist"}, []string{"Check that the application config is configured correctly, or restart the server"})
 }
 
 func ErrNewPipeline(err error) error {
@@ -43,7 +43,7 @@ func ErrNewPipeline(err error) error {
 }
 
 func ErrNewInformer(err error) error {
-	return errors.New(ErrNewInformerCode, errors.Alert, []string{"Error initializing informer"}, []string{err.Error()}, []string{"Resource is invalid or doesnt exist"}, []string{"Make sure to input the existing valid resource"})
+	return errors.New(ErrNewInformerCode, errors.Alert, []string{"Error initializing informer"}, []string{err.Error()}, []string{"Resource is invalid or does not exist"}, []string{"Make sure to input the existing valid resource"})
 }
 
 func ErrKubeConfig(err error) error {

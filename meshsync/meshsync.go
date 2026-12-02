@@ -1,6 +1,7 @@
 package meshsync
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -10,8 +11,8 @@ import (
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/channels"
 	internalconfig "github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/discovery"
 	"github.com/meshery/meshsync/internal/output"
-	iutils "github.com/meshery/meshsync/pkg/utils"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
@@ -31,12 +32,18 @@ type Handler struct {
 	// channelPool holds the fixed system channels (Stop/OS/ReSync) and is
 	// read-only after construction. Dynamic exec/log-stream sessions live in
 	// sessions (guarded by sessionsMu), not here, so the two never race.
-	channelPool      map[string]channels.GenericChannel
-	sessions         map[string]channels.StructChannel
-	sessionsMu       sync.Mutex
-	stores           map[string]cache.Store
-	outputWriter     output.Writer
+	channelPool map[string]channels.GenericChannel
+	sessions    map[string]channels.StructChannel
+	sessionsMu  sync.Mutex
+	stores      map[string]cache.Store
+	// emit receives every discovered resource. New sets it to the given
+	// output.Writer (via discovery.WriterEmitFunc); the Kubernetes Discoverer
+	// replaces it with its own EmitFunc before Run starts.
+	emit             discovery.EmitFunc
 	outputFiltration internalconfig.OutputFiltrationContainer
+
+	// BlackList is the watch-list blacklist; the CRD watch skips the CRDs it names.
+	BlackList []string
 
 	// Debounce and discovery lifecycle fields
 	DebounceDuration  time.Duration
@@ -46,6 +53,12 @@ type Handler struct {
 	currentPipelineCh chan struct{}
 	discoveryWg       sync.WaitGroup
 	stopped           bool
+
+	// extraStop is the optional stop signal set by SetStopChannel; stopCh is
+	// the resolved signal every loop selects on, built once by stopSignal.
+	extraStop <-chan struct{}
+	stopOnce  sync.Once
+	stopCh    <-chan struct{}
 }
 
 func GetListOptionsFunc(config config.Handler) (func(*v1.ListOptions), error) {
@@ -70,14 +83,27 @@ func New(
 		return nil, err
 	}
 
-	clusterID := iutils.GetClusterID(kubeClient.KubeClient)
-	informer := GetDynamicInformer(config, kubeClient.DynamicKubeClient, listOptionsFunc)
+	clusterID := ""
+	if kubeClient != nil && kubeClient.KubeClient != nil {
+		clusterID, err = kubeClient.ClusterID(context.TODO())
+		if err != nil {
+			if log != nil {
+				log.Error(err)
+			}
+			clusterID = ""
+		}
+	}
+	var dynamicKubeClient dynamic.Interface
+	if kubeClient != nil {
+		dynamicKubeClient = kubeClient.DynamicKubeClient
+	}
+	informer := GetDynamicInformer(config, dynamicKubeClient, listOptionsFunc)
 
 	return &Handler{
 		Config:           config,
 		Log:              log,
 		Broker:           br,
-		outputWriter:     ow,
+		emit:             discovery.WriterEmitFunc(ow),
 		informer:         informer,
 		kubeClient:       kubeClient,
 		clusterID:        clusterID,
@@ -85,6 +111,20 @@ func New(
 		sessions:         make(map[string]channels.StructChannel),
 		outputFiltration: outputFiltration,
 	}, nil
+}
+
+// ClusterID returns the identity of the cluster this Handler discovers, as
+// derived by MeshKit's Kubernetes client when the Handler was built.
+func (h *Handler) ClusterID() string {
+	return h.clusterID
+}
+
+// SetEmitFunc replaces the function every discovered resource is handed to.
+// It must be called before Run; a nil emit is ignored.
+func (h *Handler) SetEmitFunc(emit discovery.EmitFunc) {
+	if emit != nil {
+		h.emit = emit
+	}
 }
 
 func GetDynamicInformer(config config.Handler, dynamicKubeClient dynamic.Interface, listOptionsFunc func(*v1.ListOptions)) dynamicinformer.DynamicSharedInformerFactory {

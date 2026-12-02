@@ -1,6 +1,14 @@
 package meshsync
 
-import "testing"
+import (
+	"context"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/meshery/meshkit/logger"
+	"go.uber.org/goleak"
+)
 
 // TestBrokerHost verifies that the host part of a broker URL is extracted
 // correctly regardless of scheme, credentials (userinfo) or port.
@@ -74,5 +82,54 @@ func TestBrokerHost(t *testing.T) {
 				t.Errorf("expected host %q for input %q, got %q", tc.expected, tc.input, host)
 			}
 		})
+	}
+}
+
+func newLibTestLogger(t *testing.T) logger.Handler {
+	t.Helper()
+	log, err := logger.New("lib-meshsync-test", logger.Options{})
+	if err != nil {
+		t.Fatalf("logger.New: %v", err)
+	}
+	return log
+}
+
+func TestWaitForShutdownDoesNotLeakTimerOnEarlyCancel(t *testing.T) {
+	log := newLibTestLogger(t)
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	osCh := make(chan os.Signal, 1)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		waitForShutdown(ctx, osCh, time.Hour, log)
+	}()
+
+	cancel()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitForShutdown did not exit promptly after context cancel")
+	}
+}
+
+func TestWaitForShutdownStopsAfterDuration(t *testing.T) {
+	log := newLibTestLogger(t)
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	osCh := make(chan os.Signal, 1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		waitForShutdown(context.Background(), osCh, 15*time.Millisecond, log)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("waitForShutdown did not exit after stopAfter elapsed")
 	}
 }

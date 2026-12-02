@@ -22,7 +22,7 @@ var meshSyncBinaryWithK8SClusterFileModeTestCasesData []meshsyncBinaryWithK8SClu
 		setupHooks: []func(){
 			func() {
 				// put this in setupHooks and not in cleanupHooks
-				// as it is convinient to have files stay after test run
+				// as it is convenient to have files stay after test run
 				// but need to clear them before the test run
 				os.RemoveAll("meshery-cluster-snapshot-integration-test-file-mode-00-extended.yaml")
 				os.RemoveAll("meshery-cluster-snapshot-integration-test-file-mode-00.yaml")
@@ -69,7 +69,7 @@ var meshSyncBinaryWithK8SClusterFileModeTestCasesData []meshsyncBinaryWithK8SClu
 		setupHooks: []func(){
 			func() {
 				// put this in setupHooks and not in cleanupHooks
-				// as it is convinient to have files stay after test run
+				// as it is convenient to have files stay after test run
 				// but need to clear them before the test run
 				os.RemoveAll("meshery-cluster-snapshot-integration-test-file-mode-01-extended.yaml")
 				os.RemoveAll("meshery-cluster-snapshot-integration-test-file-mode-01.yaml")

@@ -101,8 +101,8 @@ func TestBlackListResources(t *testing.T) {
 	}
 
 	// now we assertain the global and local pipelines have been correctly configured
-	// excempted global pipelines: namespaces
-	// excempted local pipelines: pods, replicasets
+	// exempted global pipelines: namespaces
+	// exempted local pipelines: pods, replicasets
 
 	// counting expected pipelines after blacklist
 	expectedGlobalCount := len(Pipelines[GlobalResourceKey]) - 1 // excluding namespaces

@@ -13,10 +13,15 @@ import (
 //
 //   - GET /healthz always returns 200 and only signals that the process
 //     is alive.
-//   - GET /readyz returns 200 once markReady has been called (i.e. the
-//     broker handler has been created successfully) and 503 before that.
+//   - GET /readyz returns 503 until markReady has been called (i.e. the
+//     broker handler has been created successfully). After that it returns
+//     200, unless markReady was given a check function that currently
+//     reports false (e.g. the broker connection is down), in which case it
+//     returns 503 again until the check recovers.
 type healthServer struct {
 	ready atomic.Bool
+	// check is optional; nil means "ready as soon as markReady is called".
+	check atomic.Pointer[func() bool]
 }
 
 func newHealthServer() *healthServer {
@@ -24,7 +29,15 @@ func newHealthServer() *healthServer {
 }
 
 // markReady flips the readiness flag so that /readyz starts returning 200.
-func (h *healthServer) markReady() {
+// isConnected, if non-nil, is consulted on every /readyz request afterwards;
+// a nil isConnected clears any previously stored check.
+// It is stored before the flag flips so a reader that sees ready also sees it.
+func (h *healthServer) markReady(isConnected func() bool) {
+	if isConnected != nil {
+		h.check.Store(&isConnected)
+	} else {
+		h.check.Store(nil)
+	}
 	h.ready.Store(true)
 }
 
@@ -39,6 +52,11 @@ func (h *healthServer) handler() http.Handler {
 		if !h.ready.Load() {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			_, _ = w.Write([]byte("not ready"))
+			return
+		}
+		if check := h.check.Load(); check != nil && !(*check)() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("broker disconnected"))
 			return
 		}
 		w.WriteHeader(http.StatusOK)

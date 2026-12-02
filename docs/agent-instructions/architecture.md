@@ -8,6 +8,12 @@ MeshSync is a standalone Go binary, one instance per managed Kubernetes cluster.
 main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
                                       |
                                       v
+                          discovery.Registry.Build(Options.Platform)
+                                      |
+                                      v
+                 internal/discovery/kubernetes.Discoverer (Watch)
+                                      |
+                                      v
                               meshsync.Handler (meshsync/meshsync.go)
                                       |  dynamic informer factory (client-go)
                                       v
@@ -18,6 +24,7 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
                     | discovery stage  | discovery stage   | stage
                     +-----------------+------------------+
                                       |
+                                      v  discovery.EmitFunc (model.DiscoveredResource)
                                       v
                           internal/output.Writer  (broker | file | composite)
                                       |            with internal/output dedup
@@ -27,19 +34,30 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 
 ## Entry Point and Handler
 
-- `main.go` parses flags (`-output`, `-outputFile`, `-outputNamespaces`, `-outputResources`, `-stopAfter`) and calls `pkg/lib/meshsync.Run(...)`.
-- `meshsync.Handler` (`meshsync/meshsync.go`) holds the config, logger, broker handle, dynamic informer factory, kube client, channel pool, output writer, and output-filtration config. `meshsync.New(...)` wires them together and derives the cluster ID via `pkg/utils.GetClusterID`.
+- `main.go` parses flags (`-output`, `-outputFile`, `-outputNamespaces`, `-outputResources`, `-stopAfter`) and calls `pkg/lib/meshsync.Run(...)`, which builds the platform's `Discoverer` through `internal/discovery` (see below).
+- `meshsync.Handler` (`meshsync/meshsync.go`) holds the config, logger, broker handle, dynamic informer factory, kube client, channel pool, emit function (`discovery.EmitFunc`, defaulting to the output writer passed to `New`), and output-filtration config. `meshsync.New(...)` wires them together and derives the cluster ID via MeshKit's `kubernetes.Client.ClusterID`.
 - `GetDynamicInformer` builds a `dynamicinformer.DynamicSharedInformerFactory`. Resource filtering happens in the watch-list config (`internal/config/crd_config.go` decides which informers get registered); the factory's list-options hook (`GetListOptionsFunc`) is a deliberate no-op.
+
+## Discovery Abstraction (`internal/discovery`)
+
+- `discovery.Discoverer` is the seam between a platform's discovery and the output plumbing: `Platform()`, `ScopeID(ctx)`, `Discover(ctx, emit)`, `Watch(ctx, stopCh, emit)`, `Shutdown()`. Kubernetes is the only implementation today; Docker and public clouds are planned as further implementations (see [FD6](../design/fd6-non-kubernetes-discovery.md)).
+- `discovery.EmitFunc` receives every discovered resource as a `model.DiscoveredResource` envelope (`pkg/model/discovered_resource.go`): platform-agnostic fields (`platform`, `scopeId`, `kind`, `name`, ...) plus, for Kubernetes, the full `KubernetesResource` in `DiscoveredResource.Kubernetes`. The envelope is a hand-written mirror of the planned schemas `discovered_resource` construct (`discoveredresources.meshery.io/v1beta3`).
+- `discovery.WriterEmitFunc` adapts an `output.Writer`: it passes `DiscoveredResource.Kubernetes` to the writer unchanged, so broker messages and snapshot files keep the `KubernetesResource` wire shape. Widening `output.Writer` to `model.DiscoveredResource` changes that wire shape and must be coordinated with Meshery Server.
+- `scopeId` generalizes `cluster_id`. For Kubernetes both carry the same value (the `kube-system` namespace UID) for one migration window; do not drop either until consumers have migrated.
+- `discovery.Registry` maps a platform name to a factory. `Run` creates one per call and `Build` constructs a fresh `Discoverer` each time - there is no package-level registry or shared Discoverer state. `pkg/lib/meshsync.Options.Platform` (`WithPlatform`, default `kubernetes`, validated against `AllowedPlatforms`) selects the platform; there is no CLI flag for it.
+- `internal/discovery/kubernetes` wraps `meshsync.Handler` without changing it: `Watch` starts the CRD watch (when the MeshSync CRD exists) and the broker request listeners (broker mode only), then runs `Handler.Run` until `Watch`'s `stopCh` or `channels.Stop` closes, whichever comes first. `Discover` returns `ErrDiscoverNotSupported` because informers list everything before watching, and `Shutdown` is a no-op because `Handler.Run` tears the informers down itself on that stop signal.
+- Stop signal: `Watch` registers its `stopCh` with `Handler.SetStopChannel`, and every Handler loop (`Run`, `WatchCRDs`, `ListenToRequests`, exec and log-stream sessions) selects on `Handler.stopSignal()` rather than reading `channels.Stop` directly. When `stopCh` is `channels.Stop` itself (today's only caller) or nil, `stopSignal()` is that channel and no goroutine starts. Otherwise it is a channel closed once when either input closes. The Handler never closes `channels.Stop`; its owner (`pkg/lib/meshsync.Run`) closes it exactly once, so there is no double-close path.
 
 ## Discovery Pipeline (`internal/pipeline`)
 
 - Built on `github.com/myntra/pipeline`. `pipeline.New(...)` constructs **fresh stages on every call** - it runs once at startup and again on every resync, so stages/steps must never be cached in package-level state (a shared stage would retain a shut-down informer factory and a closed stop channel from a prior run).
 - Three stages, run in order: **global-resource discovery**, **local-resource discovery** (both register one informer step per configured resource kind, skipping any kind excluded by `outputFiltration.ResourceSet`), then **StartInformers** (starts every registered informer against the given stop channel).
-- `internal/pipeline/step.go` defines the per-resource-kind informer registration step; `internal/pipeline/handlers.go` are the Add/Update/Delete event callbacks that convert an informer event into a `model.KubernetesResource` and hand it to the output writer.
+- `internal/pipeline/step.go` defines the per-resource-kind informer registration step; `internal/pipeline/handlers.go` are the Add/Update/Delete event callbacks that convert an informer event into a `model.KubernetesResource`, wrap it in a `model.DiscoveredResource`, and hand it to the injected `discovery.EmitFunc`.
 
 ## Config (`internal/config`)
 
 - `config.go` / `default_config.go` / `crd_config.go` define the discoverable resource set (global vs. local/namespaced), whitelist/blacklist, and pluralization (`pluralise.go`) needed to map a Kind to its API resource.
+- The watch-list blacklist also applies to CRDs found at runtime: `Run` copies it into `meshsync.Handler.BlackList`, and the CRD watch (`updatePipelineConfig`) never registers a blacklisted CRD. The whitelist does not restrict CRD discovery.
 - `OutputFiltrationContainer` / `OutputResourceSet` (referenced from `meshsync.Handler`) carry the `-outputNamespaces` / `-outputResources` CLI restrictions through to the pipeline and output writer.
 
 ## Output (`internal/output`)
@@ -62,6 +80,12 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 - Meshery Server routes interactive `kubectl exec` and pod-log requests to MeshSync over the broker; `meshsync/exec.go` (`processExecRequest`) and `meshsync/logstream.go` (`processLogRequest`) start one long-lived goroutine per request, keyed by a request id.
 - These per-session channels live in a **`sync.Mutex`-guarded `sessions` map** on the Handler (`meshsync/sessions.go`), deliberately separate from `channelPool`, which holds only the fixed system channels (`Stop`/`OS`/`ReSync`) and is read-only after construction. Keeping them apart avoids the concurrent map read/write panic that occurred when session goroutines mutated the same map other goroutines ranged.
 - An exec session subscribes to its own `input.<id>` subject (client keystrokes) via `SubscribeWithChannel`. On teardown - stream EOF/error, an explicit stop request, or the global `Stop` - `terminate()` runs once (guarded by a `sync.Once`) and calls `broker.Handler.Unsubscribe("input.<id>")`, which releases the subscription and the broker's delivery goroutine. Before MeshKit exposed `Unsubscribe` (v1.0.22), the subscription could not be torn down and each session parked a drain goroutine that never exited, leaking a goroutine and a subscription per session.
+
+## Broker Connection and Health
+
+- `pkg/lib/meshsync.createNatsBrokerHandler` first runs `connectivityTest` (HTTP ping of the broker monitoring endpoint, retried for up to 5 minutes), then connects with `natsBrokerOptions`. `MaxReconnect` is `-1` (infinite, `ReconnectWait` 2s): a finite budget (previously 60, about 2 minutes) let the NATS client close the connection for good during a longer outage, leaving MeshSync running but publishing nothing. `RetryOnFailedConnect` stays `false` so a failing *initial* connect still makes `Run` return an error.
+- Broker ownership: when `Run` creates the NATS broker itself, it `defer`s `CloseConnection()` right after `createNatsBrokerHandler` succeeds, so the connection is released on every return path - after `close(stopCh)` and `discoverer.Shutdown()` on normal exit, and on early error returns such as `registry.Build` failing. With infinite reconnect, an unclosed connection would keep retrying after `Run` returns. A caller-supplied `WithBrokerHandler` broker is never closed by `Run` - the caller owns its lifecycle.
+- `pkg/lib/meshsync/health.go` serves `/healthz` (always 200: process is alive) and `/readyz`. `/readyz` is 503 until the broker handler exists (`markReady`), then follows `broker.Handler.IsConnected()`: 503 with `broker disconnected` while NATS is reconnecting, 200 once it is back. Liveness deliberately ignores broker state so an outage does not restart the pod and fight the reconnect loop. In file output mode `markReady` is never called, so `/readyz` stays 503.
 
 ## Deployment Topology
 

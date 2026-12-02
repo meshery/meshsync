@@ -92,17 +92,18 @@ func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype b
 	if !slices.Contains(ri.config.Events, string(evtype)) {
 		return nil
 	}
-	k8sResource := model.ParseList(*obj, evtype, ri.clusterID)
-
+	// Filter before converting: the skip check reads only the namespace off the
+	// unstructured object, so a resource that will be dropped must not pay for
+	// the full model.ParseList conversion.
 	if ri.checkMustSkip(obj) {
-		// skip this resource
-		ri.log.Debugf("RegisterInformer::publishItem: skipping resource: %s/%s of kind: %s", obj.GetName(), obj.GetNamespace(), k8sResource.Kind)
+		ri.log.Debugf("RegisterInformer::publishItem: skipping resource: %s/%s of kind: %s", obj.GetName(), obj.GetNamespace(), obj.GetKind())
 		return nil
-
 	}
 
-	if err := ri.outputWriter.Write(
-		k8sResource,
+	k8sResource := model.ParseList(*obj, evtype, ri.clusterID)
+
+	if err := ri.emit(
+		model.NewKubernetesDiscoveredResource(k8sResource, ri.clusterID),
 		evtype,
 		config,
 	); err != nil {
@@ -114,22 +115,5 @@ func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype b
 }
 
 func (ri *RegisterInformer) checkMustSkip(obj *unstructured.Unstructured) bool {
-	if obj == nil {
-		return true
-	}
-
-	conditions := []func() bool{
-		func() bool {
-			return len(ri.outputFiltration.NamespaceSet) > 0 &&
-				!ri.outputFiltration.NamespaceSet.Contains(obj.GetNamespace())
-		},
-	}
-
-	for _, condition := range conditions {
-		if condition() {
-			return true
-		}
-	}
-
-	return false
+	return obj == nil || !ri.outputFiltration.NamespaceSet.Allows(obj.GetNamespace())
 }

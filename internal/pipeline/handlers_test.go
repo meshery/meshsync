@@ -1,11 +1,13 @@
 package pipeline
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/logger"
 	internalconfig "github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/discovery"
 	"github.com/meshery/meshsync/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -38,8 +40,8 @@ func newTestRegisterInformer(t *testing.T) (*RegisterInformer, *recordingWriter)
 
 	writer := &recordingWriter{}
 	ri := &RegisterInformer{
-		log:          log,
-		outputWriter: writer,
+		log:  log,
+		emit: discovery.WriterEmitFunc(writer),
 		config: internalconfig.PipelineConfig{
 			Name:   "pods.v1.",
 			Events: []string{string(broker.Delete)},
@@ -72,8 +74,8 @@ func newUpdateTestRegisterInformer(t *testing.T) (*RegisterInformer, *recordingW
 
 	writer := &recordingWriter{}
 	ri := &RegisterInformer{
-		log:          log,
-		outputWriter: writer,
+		log:  log,
+		emit: discovery.WriterEmitFunc(writer),
 		config: internalconfig.PipelineConfig{
 			Name:   "pods.v1.",
 			Events: []string{string(broker.Update)},
@@ -201,4 +203,331 @@ func TestDeleteFunc_UnexpectedType(t *testing.T) {
 			assert.Empty(t, writer.written, "nothing should be published for an unhandled object type")
 		})
 	}
+}
+
+// TestPublishItemWritesUnchangedPayload guards the Discoverer refactor:
+// publishItem now goes through an EmitFunc, and the writer must still receive
+// exactly what model.ParseList produces, as it did when publishItem called the
+// output writer directly.
+func TestPublishItemWritesUnchangedPayload(t *testing.T) {
+	ri, writer := newTestRegisterInformer(t)
+	ri.config.Events = []string{string(broker.Add)}
+	pod := newUnstructuredPod("web", "default")
+
+	require.NoError(t, ri.publishItem(pod, broker.Add, ri.config))
+
+	require.Len(t, writer.written, 1)
+	assert.Equal(t, model.ParseList(*pod, broker.Add, "test-cluster"), writer.written[0])
+	assert.Equal(t, []broker.EventType{broker.Add}, writer.events)
+}
+
+// TestPublishItem_NamespaceFilterBeforeConversion verifies that with output
+// namespace filtering on, an object in an excluded namespace is dropped and
+// never emitted, while an object in an allowed namespace is still converted and
+// emitted exactly as model.ParseList produces it.
+func TestPublishItem_NamespaceFilterBeforeConversion(t *testing.T) {
+	ri, writer := newTestRegisterInformer(t)
+	ri.config.Events = []string{string(broker.Add)}
+	ri.outputFiltration = internalconfig.NewOutputFiltrationContainer(
+		internalconfig.NewOutputNamespaceSet("default"),
+		nil,
+	)
+
+	filtered := newRealisticUnstructuredPod("sys", "kube-system", 1)
+	allowed := newRealisticUnstructuredPod("web", "default", 2)
+
+	require.NoError(t, ri.publishItem(filtered, broker.Add, ri.config))
+	assert.Empty(t, writer.written, "an object in a filtered-out namespace must not be emitted")
+
+	require.NoError(t, ri.publishItem(allowed, broker.Add, ri.config))
+	require.Len(t, writer.written, 1, "an object in an allowed namespace must be emitted once")
+	assert.Equal(t, model.ParseList(*allowed, broker.Add, "test-cluster"), writer.written[0])
+	assert.Equal(t, []broker.EventType{broker.Add}, writer.events)
+
+	// A dropped object must not pay for conversion. model.ParseList allocates
+	// hundreds of times for this Pod; the skip path allocates only for the
+	// (disabled) debug log arguments, so a small bound catches a regression
+	// where conversion runs before the namespace filter again.
+	allocs := testing.AllocsPerRun(100, func() {
+		_ = ri.publishItem(filtered, broker.Add, ri.config)
+	})
+	assert.LessOrEqual(t, allocs, float64(50), "filtered objects must be dropped before model.ParseList")
+	assert.Len(t, writer.written, 1, "filtered objects must never reach the writer")
+}
+
+// TestEventHandlers_NamespaceFilterEdgeCases pins the end-to-end filtering
+// behavior of the informer callbacks around the filter-before-conversion
+// ordering in publishItem, so the reorder cannot silently change what is
+// emitted for any event type or object shape.
+func TestEventHandlers_NamespaceFilterEdgeCases(t *testing.T) {
+	clusterScoped := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Node",
+		"metadata":   map[string]interface{}{"name": "node-1"},
+	}}
+	malformedMeta := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   "not-a-map",
+	}}
+	nilObjectMap := &unstructured.Unstructured{}
+
+	cases := []struct {
+		name       string
+		namespaces []string // nil: no -outputNamespaces filter configured
+		fire       func(cache.ResourceEventHandlerFuncs)
+		wantEvents []broker.EventType
+	}{
+		{
+			name:       "no filter: namespaced object is emitted",
+			fire:       func(h cache.ResourceEventHandlerFuncs) { h.AddFunc(newUnstructuredPod("p", "kube-system")) },
+			wantEvents: []broker.EventType{broker.Add},
+		},
+		{
+			name:       "no filter: cluster-scoped object is emitted",
+			fire:       func(h cache.ResourceEventHandlerFuncs) { h.AddFunc(clusterScoped) },
+			wantEvents: []broker.EventType{broker.Add},
+		},
+		{
+			name:       "filter: ADD in allowed namespace is emitted",
+			namespaces: []string{"default"},
+			fire:       func(h cache.ResourceEventHandlerFuncs) { h.AddFunc(newUnstructuredPod("p", "default")) },
+			wantEvents: []broker.EventType{broker.Add},
+		},
+		{
+			name:       "filter: ADD in other namespace is dropped",
+			namespaces: []string{"default"},
+			fire:       func(h cache.ResourceEventHandlerFuncs) { h.AddFunc(newUnstructuredPod("p", "kube-system")) },
+		},
+		{
+			name:       "filter: namespace match is exact (case-sensitive)",
+			namespaces: []string{"default"},
+			fire:       func(h cache.ResourceEventHandlerFuncs) { h.AddFunc(newUnstructuredPod("p", "Default")) },
+		},
+		{
+			name:       "filter: UPDATE in other namespace is dropped",
+			namespaces: []string{"default"},
+			fire: func(h cache.ResourceEventHandlerFuncs) {
+				h.UpdateFunc(newUnstructuredPodWithRV("p", "kube-system", "1"), newUnstructuredPodWithRV("p", "kube-system", "2"))
+			},
+		},
+		{
+			name:       "filter: UPDATE in allowed namespace is emitted",
+			namespaces: []string{"default"},
+			fire: func(h cache.ResourceEventHandlerFuncs) {
+				h.UpdateFunc(newUnstructuredPodWithRV("p", "default", "1"), newUnstructuredPodWithRV("p", "default", "2"))
+			},
+			wantEvents: []broker.EventType{broker.Update},
+		},
+		{
+			name:       "filter: DELETE in other namespace is dropped",
+			namespaces: []string{"default"},
+			fire:       func(h cache.ResourceEventHandlerFuncs) { h.DeleteFunc(newUnstructuredPod("p", "kube-system")) },
+		},
+		{
+			name:       "filter: DELETE tombstone in other namespace is dropped",
+			namespaces: []string{"default"},
+			fire: func(h cache.ResourceEventHandlerFuncs) {
+				h.DeleteFunc(cache.DeletedFinalStateUnknown{Key: "kube-system/p", Obj: newUnstructuredPod("p", "kube-system")})
+			},
+		},
+		{
+			name:       "filter: DELETE tombstone in allowed namespace is emitted",
+			namespaces: []string{"default"},
+			fire: func(h cache.ResourceEventHandlerFuncs) {
+				h.DeleteFunc(cache.DeletedFinalStateUnknown{Key: "default/p", Obj: newUnstructuredPod("p", "default")})
+			},
+			wantEvents: []broker.EventType{broker.Delete},
+		},
+		{
+			// Existing behavior, unchanged by the reorder: cluster-scoped objects
+			// have an empty namespace, which a non-empty namespace filter rejects.
+			name:       "filter: cluster-scoped object is dropped",
+			namespaces: []string{"default"},
+			fire:       func(h cache.ResourceEventHandlerFuncs) { h.AddFunc(clusterScoped) },
+		},
+		{
+			name:       "filter: malformed metadata is dropped without panicking",
+			namespaces: []string{"default"},
+			fire:       func(h cache.ResourceEventHandlerFuncs) { h.AddFunc(malformedMeta) },
+		},
+		{
+			name:       "filter: nil Object map is dropped without panicking",
+			namespaces: []string{"default"},
+			fire:       func(h cache.ResourceEventHandlerFuncs) { h.AddFunc(nilObjectMap) },
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ri, writer := newTestRegisterInformer(t)
+			ri.config.Events = []string{string(broker.Add), string(broker.Update), string(broker.Delete)}
+			if tc.namespaces != nil {
+				ri.outputFiltration = internalconfig.NewOutputFiltrationContainer(
+					internalconfig.NewOutputNamespaceSet(tc.namespaces...),
+					nil,
+				)
+			}
+
+			assert.NotPanics(t, func() { tc.fire(ri.GetEventHandlers()) })
+			assert.Equal(t, tc.wantEvents, writer.events)
+		})
+	}
+}
+
+// newRealisticUnstructuredPod builds a Pod shaped like what a live cluster
+// returns: labels, annotations (including a kubectl last-applied-configuration),
+// managedFields, spec and status. Benchmarks use it so the cost of conversion
+// reflects real objects rather than a near-empty map.
+func newRealisticUnstructuredPod(name, namespace string, idx int) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "Pod",
+			"metadata": map[string]interface{}{
+				"name":              name,
+				"namespace":         namespace,
+				"uid":               fmt.Sprintf("00000000-0000-0000-0000-%012d", idx),
+				"resourceVersion":   fmt.Sprintf("%d", 100000+idx),
+				"creationTimestamp": "2026-01-01T00:00:00Z",
+				"labels": map[string]interface{}{
+					"app":                          "web",
+					"app.kubernetes.io/name":       "web",
+					"app.kubernetes.io/managed-by": "helm",
+					"pod-template-hash":            "5d78c9869d",
+				},
+				"annotations": map[string]interface{}{
+					"kubectl.kubernetes.io/last-applied-configuration": `{"apiVersion":"v1","kind":"Pod","metadata":{"labels":{"app":"web"},"name":"web","namespace":"default"},"spec":{"containers":[{"image":"nginx:1.27","name":"web","ports":[{"containerPort":80}]}]}}`,
+					"prometheus.io/scrape":                             "true",
+				},
+				"ownerReferences": []interface{}{
+					map[string]interface{}{
+						"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-5d78c9869d",
+						"uid": "11111111-1111-1111-1111-111111111111", "controller": true, "blockOwnerDeletion": true,
+					},
+				},
+				"managedFields": []interface{}{
+					map[string]interface{}{
+						"manager": "kube-controller-manager", "operation": "Update", "apiVersion": "v1",
+						"time": "2026-01-01T00:00:00Z", "fieldsType": "FieldsV1",
+						"fieldsV1": map[string]interface{}{
+							"f:metadata": map[string]interface{}{"f:labels": map[string]interface{}{".": map[string]interface{}{}, "f:app": map[string]interface{}{}}},
+							"f:spec":     map[string]interface{}{"f:containers": map[string]interface{}{`k:{"name":"web"}`: map[string]interface{}{".": map[string]interface{}{}, "f:image": map[string]interface{}{}}}},
+						},
+					},
+					map[string]interface{}{
+						"manager": "kubelet", "operation": "Update", "apiVersion": "v1", "subresource": "status",
+						"time": "2026-01-01T00:00:05Z", "fieldsType": "FieldsV1",
+						"fieldsV1": map[string]interface{}{
+							"f:status": map[string]interface{}{"f:conditions": map[string]interface{}{}, "f:podIP": map[string]interface{}{}, "f:phase": map[string]interface{}{}},
+						},
+					},
+				},
+			},
+			"spec": map[string]interface{}{
+				"nodeName":           "node-1",
+				"serviceAccountName": "default",
+				"restartPolicy":      "Always",
+				"containers": []interface{}{
+					map[string]interface{}{
+						"name":  "web",
+						"image": "nginx:1.27",
+						"ports": []interface{}{map[string]interface{}{"containerPort": int64(80), "protocol": "TCP"}},
+						"resources": map[string]interface{}{
+							"limits":   map[string]interface{}{"cpu": "500m", "memory": "256Mi"},
+							"requests": map[string]interface{}{"cpu": "100m", "memory": "128Mi"},
+						},
+						"env": []interface{}{
+							map[string]interface{}{"name": "ENV", "value": "production"},
+							map[string]interface{}{"name": "LOG_LEVEL", "value": "info"},
+						},
+					},
+				},
+			},
+			"status": map[string]interface{}{
+				"phase":  "Running",
+				"podIP":  "10.0.0.12",
+				"hostIP": "192.168.1.10",
+				"conditions": []interface{}{
+					map[string]interface{}{"type": "Ready", "status": "True", "lastTransitionTime": "2026-01-01T00:00:05Z"},
+					map[string]interface{}{"type": "ContainersReady", "status": "True", "lastTransitionTime": "2026-01-01T00:00:05Z"},
+					map[string]interface{}{"type": "PodScheduled", "status": "True", "lastTransitionTime": "2026-01-01T00:00:00Z"},
+				},
+				"containerStatuses": []interface{}{
+					map[string]interface{}{"name": "web", "ready": true, "restartCount": int64(0), "image": "nginx:1.27", "containerID": "containerd://abc123"},
+				},
+			},
+		},
+	}
+}
+
+// benchmarkPublishItem drives publishItem with ADD events over a fixed pool of
+// 1,000 realistic Pods in podNamespace, with output filtering restricted to the
+// "default" namespace. emit is a no-op so only publishItem's own cost is measured.
+func benchmarkPublishItem(b *testing.B, podNamespace string) {
+	b.Helper()
+
+	log, err := logger.New("meshsync-bench", logger.Options{})
+	require.NoError(b, err)
+
+	ri := &RegisterInformer{
+		log: log,
+		emit: func(model.DiscoveredResource, broker.EventType, internalconfig.PipelineConfig) error {
+			return nil
+		},
+		config: internalconfig.PipelineConfig{
+			Name:   "pods.v1.",
+			Events: []string{string(broker.Add)},
+		},
+		clusterID: "bench-cluster",
+		outputFiltration: internalconfig.NewOutputFiltrationContainer(
+			internalconfig.NewOutputNamespaceSet("default"),
+			nil,
+		),
+	}
+
+	const poolSize = 1000
+	pods := make([]*unstructured.Unstructured, poolSize)
+	for i := range pods {
+		pods[i] = newRealisticUnstructuredPod(fmt.Sprintf("web-%d", i), podNamespace, i)
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if err := ri.publishItem(pods[i%poolSize], broker.Add, ri.config); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkPublishItem_FilteredNamespace measures an ADD event for an object
+// whose namespace is excluded by -outputNamespaces, so it is dropped.
+func BenchmarkPublishItem_FilteredNamespace(b *testing.B) {
+	benchmarkPublishItem(b, "kube-system")
+}
+
+// BenchmarkPublishItem_AllowedNamespace is the control: the same object in an
+// allowed namespace, which is converted and emitted.
+func BenchmarkPublishItem_AllowedNamespace(b *testing.B) {
+	benchmarkPublishItem(b, "default")
+}
+
+// TestPublishItemEmitsEnvelope checks the envelope publishItem hands to emit.
+func TestPublishItemEmitsEnvelope(t *testing.T) {
+	ri, _ := newTestRegisterInformer(t)
+	ri.config.Events = []string{string(broker.Add)}
+	var got []model.DiscoveredResource
+	ri.emit = func(res model.DiscoveredResource, _ broker.EventType, _ internalconfig.PipelineConfig) error {
+		got = append(got, res)
+		return nil
+	}
+
+	require.NoError(t, ri.publishItem(newUnstructuredPod("web", "default"), broker.Add, ri.config))
+
+	require.Len(t, got, 1)
+	assert.Equal(t, model.PlatformKubernetes, got[0].Platform)
+	assert.Equal(t, "test-cluster", got[0].ScopeID)
+	require.NotNil(t, got[0].Kubernetes)
+	assert.Equal(t, "test-cluster", got[0].Kubernetes.ClusterID)
 }

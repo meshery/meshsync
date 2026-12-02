@@ -1,20 +1,31 @@
 package meshsync
 
 import (
+	"context"
+	"errors"
 	"reflect"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/meshery/meshkit/broker"
+	"github.com/meshery/meshkit/broker/channel"
 	configprovider "github.com/meshery/meshkit/config/provider"
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/logger"
+	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
+	"go.uber.org/goleak"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/tools/cache"
 )
 
 // TestSplitIntoMultipleSlices tests the splitIntoMultipleSlices function
@@ -193,6 +204,43 @@ func TestUpdatePipelineConfigRegistersBrokerEvents(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got[0].Events, crdPipelineEvents) {
 		t.Errorf("registered events = %v, want %v", got[0].Events, crdPipelineEvents)
+	}
+}
+
+// TestUpdatePipelineConfigBlacklist checks that the CRD watch honours the
+// watch-list blacklist: a blacklisted CRD gets no pipeline and no resync, while
+// a CRD outside the blacklist is still registered.
+func TestUpdatePipelineConfigBlacklist(t *testing.T) {
+	tests := []struct {
+		name          string
+		blackList     []string
+		wantChanged   bool
+		wantPipelines []string
+	}{
+		{"blacklisted CRD is skipped", []string{testCRDPipeline}, false, nil},
+		{"other CRD is registered", []string{"issuers.v1.cert-manager.io"}, true, []string{testCRDPipeline}},
+		{"no blacklist registers the CRD", nil, true, []string{testCRDPipeline}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newConfigTestHandler(t, config.PipelineConfigs{})
+			h.BlackList = tc.blackList
+
+			changed, err := h.updatePipelineConfig(watch.Added, testCRDGVR())
+			if err != nil {
+				t.Fatalf("updatePipelineConfig: %v", err)
+			}
+			if changed != tc.wantChanged {
+				t.Errorf("changed = %v, want %v", changed, tc.wantChanged)
+			}
+			var names []string
+			for _, p := range globalPipelines(t, h) {
+				names = append(names, p.Name)
+			}
+			if !reflect.DeepEqual(names, tc.wantPipelines) {
+				t.Errorf("registered pipelines = %v, want %v", names, tc.wantPipelines)
+			}
+		})
 	}
 }
 
@@ -650,5 +698,233 @@ func TestRun_ConcurrentReSyncRace(t *testing.T) {
 	case <-runDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("Run() did not exit after Stop was closed")
+	}
+}
+
+func TestListStoreObjectsFiltersOutputNamespaces(t *testing.T) {
+	store := cache.NewStore(cache.MetaNamespaceKeyFunc)
+	for _, namespace := range []string{"allowed", "excluded"} {
+		obj := &unstructured.Unstructured{Object: map[string]interface{}{
+			"apiVersion": "v1",
+			"kind":       "ConfigMap",
+		}}
+		obj.SetName("settings")
+		obj.SetNamespace(namespace)
+		if err := store.Add(obj); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if err := store.Add(&corev1.ConfigMap{
+		ObjectMeta: metav1.ObjectMeta{Name: "typed", Namespace: "allowed"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	h := &Handler{
+		stores: map[string]cache.Store{"configmaps": store},
+		outputFiltration: config.OutputFiltrationContainer{
+			NamespaceSet: config.NewOutputNamespaceSet("allowed"),
+		},
+	}
+	var namespaces []string
+	for _, obj := range h.listStoreObjects() {
+		namespaces = append(namespaces, obj.KubernetesResourceMeta.Namespace)
+	}
+	if !reflect.DeepEqual(namespaces, []string{"allowed"}) {
+		t.Fatalf("snapshot namespaces = %v, want [allowed]", namespaces)
+	}
+}
+
+const testRequestSubject = "meshery.meshsync.request.test"
+
+func newRequestListenerTestHandler(t *testing.T, br broker.Handler) (*Handler, channels.StopChannel) {
+	t.Helper()
+	cfg, err := configprovider.NewInMem(configprovider.Options{})
+	if err != nil {
+		t.Fatalf("NewInMem: %v", err)
+	}
+	if err := cfg.SetObject(config.ListenersKey, map[string]config.ListenerConfig{
+		config.RequestStream: {
+			ConnectionName: "meshsync-request-test",
+			SubscribeTo:    testRequestSubject,
+		},
+	}); err != nil {
+		t.Fatalf("SetObject listeners: %v", err)
+	}
+	stopCh := channels.NewStopChannel()
+	return &Handler{
+		Config: cfg,
+		Log:    newTestLogger(t),
+		Broker: br,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: stopCh,
+		},
+	}, stopCh
+}
+
+func waitForSubscription(t *testing.T, chBroker *channel.ChannelBrokerHandler) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if !chBroker.IsEmpty() {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for ListenToRequests to subscribe")
+}
+
+func waitForDone(t *testing.T, done <-chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ListenToRequests to exit")
+	}
+}
+
+func TestListenToRequestsUnsubscribesOnStop(t *testing.T) {
+	chBroker := channel.NewChannelBrokerHandler()
+	rec := &recordingBroker{Handler: chBroker}
+	h, stopCh := newRequestListenerTestHandler(t, rec)
+
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ListenToRequests()
+	}()
+
+	waitForSubscription(t, chBroker)
+
+	close(stopCh)
+	waitForDone(t, done)
+
+	if !slices.Contains(rec.subjects(), testRequestSubject) {
+		t.Fatalf("unsubscribed subjects = %v, want %q", rec.subjects(), testRequestSubject)
+	}
+	if !chBroker.IsEmpty() {
+		t.Fatalf("broker still holds subscriptions after ListenToRequests exit: %v", chBroker.ConnectedEndpoints())
+	}
+}
+
+func TestListenToRequestsRepeatedRestartsOnSharedBroker(t *testing.T) {
+	chBroker := channel.NewChannelBrokerHandler()
+	rec := &recordingBroker{Handler: chBroker}
+
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	for cycle := range 3 {
+		h, stopCh := newRequestListenerTestHandler(t, rec)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.ListenToRequests()
+		}()
+
+		waitForSubscription(t, chBroker)
+
+		// Publish an in-flight message right as shutdown fires to verify the
+		// buffered reqChan prevents the broker's forwarding goroutine from
+		// blocking before Unsubscribe takes effect.
+		_ = chBroker.Publish(testRequestSubject, &broker.Message{})
+		close(stopCh)
+		waitForDone(t, done)
+
+		if !chBroker.IsEmpty() {
+			t.Fatalf("cycle %d: broker still holds subscriptions: %v", cycle, chBroker.ConnectedEndpoints())
+		}
+	}
+
+	if got := len(rec.subjects()); got != 3 {
+		t.Fatalf("Unsubscribe called %d times across 3 cycles, want 3", got)
+	}
+}
+
+func TestListenToRequestsUnsubscribeErrorLogsAndExits(t *testing.T) {
+	chBroker := channel.NewChannelBrokerHandler()
+	rec := &recordingBroker{
+		Handler:  chBroker,
+		failWith: errors.New("broker unavailable"),
+	}
+	h, stopCh := newRequestListenerTestHandler(t, rec)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ListenToRequests()
+	}()
+
+	waitForSubscription(t, chBroker)
+
+	close(stopCh)
+	waitForDone(t, done)
+
+	// Clean up the underlying channel broker subscription since failWith
+	// prevented recordingBroker from delegating Unsubscribe.
+	_ = chBroker.Unsubscribe(testRequestSubject)
+
+	if !slices.Contains(rec.subjects(), testRequestSubject) {
+		t.Fatalf("Unsubscribe was not attempted for %q: got %v", testRequestSubject, rec.subjects())
+	}
+}
+
+func TestNewWithNilKubeClientDoesNotPanic(t *testing.T) {
+	log, err := logger.New("meshsync-test", logger.Options{})
+	if err != nil {
+		t.Fatalf("failed to create logger: %v", err)
+	}
+	h, err := New(nil, nil, log, nil, nil, nil, config.OutputFiltrationContainer{})
+	if err != nil {
+		t.Fatalf("New(nil kubeClient) returned unexpected error: %v", err)
+	}
+	if h == nil {
+		t.Fatal("expected non-nil Handler")
+	}
+	if got := h.ClusterID(); got != "" {
+		t.Fatalf("ClusterID() = %q, want empty string", got)
+	}
+}
+
+func TestNilKubeClientGuards(t *testing.T) {
+	cases := []struct {
+		name       string
+		kubeClient *mesherykube.Client
+	}{
+		{name: "nil kubeClient", kubeClient: nil},
+		{name: "nil inner clients", kubeClient: &mesherykube.Client{}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := &Handler{kubeClient: tc.kubeClient}
+
+			watcher, err := h.createCRDWatcher(context.Background())
+			if watcher != nil {
+				t.Fatalf("createCRDWatcher() watcher = %#v, want nil", watcher)
+			}
+			if err == nil {
+				t.Fatal("createCRDWatcher() expected error, got nil")
+			}
+			if code := meshkiterrors.GetCode(err); code != ErrNilClientCode {
+				t.Fatalf("createCRDWatcher() error code = %q, want %q (err: %v)", code, ErrNilClientCode, err)
+			}
+
+			logSessionID := "logs.default.pod.c.1"
+			h.addSession(logSessionID)
+			h.streamLogs(logSessionID, model.LogRequest{Namespace: "default", Name: "pod", Container: "c", ID: "1"}, config.ListenerConfig{})
+			if _, ok := h.getSession(logSessionID); ok {
+				t.Fatalf("streamLogs did not clean up session %q", logSessionID)
+			}
+
+			execSessionID := "exec.default.pod.c.1"
+			h.addSession(execSessionID)
+			h.streamSession(execSessionID, model.ExecRequest{Namespace: "default", Name: "pod", Container: "c", ID: "1"}, config.ListenerConfig{})
+			if _, ok := h.getSession(execSessionID); ok {
+				t.Fatalf("streamSession did not clean up session %q", execSessionID)
+			}
+		})
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"time"
 
 	"github.com/meshery/meshkit/broker"
@@ -88,7 +89,8 @@ func (h *Handler) updateInformer() error {
 // must not be invoked concurrently on the same Handler: debounce and discovery
 // lifecycle state live on the struct.
 func (h *Handler) Run() {
-	stopCh, resyncCh := h.getSystemChannels()
+	_, resyncCh := h.getSystemChannels()
+	stopCh := h.stopSignal()
 
 	debounceDur := h.DebounceDuration
 	if debounceDur <= 0 {
@@ -154,7 +156,7 @@ loop:
 // restartDiscovery drains the previous discovery pipeline and starts a fresh
 // one. It reports true when Stop was observed, telling the caller to break its
 // loop.
-func (h *Handler) restartDiscovery(stopCh channels.StopChannel) bool {
+func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 	// Signal previous discovery pipeline to stop
 	h.lifecycleMu.Lock()
 	if h.stopped {
@@ -232,22 +234,34 @@ func (h *Handler) ShutdownInformer() {
 	}
 }
 
+// requestChannelBuffer bounds how many broker requests can queue on reqChan so
+// a delivery already in flight at shutdown lands in the buffer instead of
+// blocking the broker's forwarding goroutine on an unread channel before
+// Unsubscribe takes effect (matching execInputChannelBuffer in exec.go).
+const requestChannelBuffer = 256
+
 func (h *Handler) ListenToRequests() {
 	listenerConfigs, err := h.loadListenerConfigs()
 	if err != nil {
 		h.Log.Error(err)
 	}
-	reqChan, err := h.initRequestListener(listenerConfigs)
+	reqChan, subject, err := h.initRequestListener(listenerConfigs)
 	if err != nil {
 		h.Log.Error(ErrSubscribeRequest(err))
+	} else {
+		defer h.unsubscribeRequestListener(subject)
 	}
 
 loop:
 	for {
 		select {
-		case <-h.channelPool[channels.Stop].(channels.StopChannel):
+		case <-h.stopSignal():
 			break loop
-		case request := <-reqChan:
+		case request, ok := <-reqChan:
+			if !ok {
+				h.Log.Info("Request channel closed; stopping ListenToRequests")
+				break loop
+			}
 			h.handleRequest(request, listenerConfigs)
 		}
 	}
@@ -264,24 +278,40 @@ func (h *Handler) loadListenerConfigs() (map[string]config.ListenerConfig, error
 
 func (h *Handler) initRequestListener(
 	listenerConfigs map[string]config.ListenerConfig,
-) (chan *broker.Message, error) {
-
-	reqChan := make(chan *broker.Message)
+) (chan *broker.Message, string, error) {
+	reqChan := make(chan *broker.Message, requestChannelBuffer)
 	cfg := listenerConfigs[config.RequestStream]
+	if h.Broker == nil {
+		return reqChan, "", fmt.Errorf("broker handler is nil")
+	}
 
 	h.Log.Debugf("Listening for requests in: %s", cfg.SubscribeTo)
-	return reqChan, h.Broker.SubscribeWithChannel(
+	return reqChan, cfg.SubscribeTo, h.Broker.SubscribeWithChannel(
 		cfg.SubscribeTo,
 		cfg.ConnectionName,
 		reqChan,
 	)
 }
 
+// unsubscribeRequestListener tears down the request-stream subscription on
+// shutdown so the broker stops delivering to reqChan and releases its
+// forwarding goroutine. Without this, repeated restarts on a shared broker
+// (such as embedded MeshSync in Meshery Server) leak subscriptions and
+// goroutines.
+func (h *Handler) unsubscribeRequestListener(subject string) {
+	if h.Broker == nil {
+		return
+	}
+	if err := h.Broker.Unsubscribe(subject); err != nil {
+		h.Log.Error(ErrSubscribeRequest(err))
+	}
+}
+
 func (h *Handler) handleRequest(
 	request *broker.Message,
 	listenerConfigs map[string]config.ListenerConfig,
 ) {
-	if request.Request == nil {
+	if request == nil || request.Request == nil {
 		h.Log.Error(ErrInvalidRequest)
 		return
 	}
@@ -348,9 +378,9 @@ func (h *Handler) handleInformerStoreRequest(request *broker.Message) {
 
 func (h *Handler) handleResyncRequest() {
 	h.Log.Debug("Resyncing")
-	stopCh, resyncCh := h.getSystemChannels()
+	_, resyncCh := h.getSystemChannels()
 	if resyncCh != nil {
-		if !resyncCh.ReSyncInformerWithStop(stopCh) {
+		if !resyncCh.ReSyncInformerWithStop(h.stopSignal()) {
 			h.Log.Debug("Dropping resync request: stop signal received")
 		}
 	}
@@ -396,10 +426,17 @@ func (h *Handler) listStoreObjects() []model.KubernetesResource {
 	}
 	parsedObjects := make([]model.KubernetesResource, 0)
 	for _, obj := range objects {
+		resource, ok := obj.(*unstructured.Unstructured)
+		if !ok {
+			continue
+		}
+		if !h.outputFiltration.NamespaceSet.Allows(resource.GetNamespace()) {
+			continue
+		}
 		parsedObjects = append(
 			parsedObjects,
 			model.ParseList(
-				*obj.(*unstructured.Unstructured),
+				*resource,
 				broker.Add,
 				h.clusterID,
 			),
@@ -454,7 +491,7 @@ loop:
 		// Wait before the next iteration, but wake immediately on a stop signal
 		// to ensure a fast shutdown.
 		select {
-		case <-h.channelPool[channels.Stop].(channels.StopChannel):
+		case <-h.stopSignal():
 			break loop
 		case <-time.After(delay):
 		}
@@ -488,7 +525,7 @@ func (h *Handler) watchCRDsIteration() error {
 
 	for {
 		select {
-		case <-h.channelPool[channels.Stop].(channels.StopChannel):
+		case <-h.stopSignal():
 			return nil
 		case event, ok := <-crdWatcher.ResultChan():
 			if !ok {
@@ -503,6 +540,9 @@ func (h *Handler) watchCRDsIteration() error {
 func (h *Handler) createCRDWatcher(
 	ctx context.Context,
 ) (watch.Interface, error) {
+	if h.kubeClient == nil || h.kubeClient.DynamicKubeClient == nil {
+		return nil, ErrNilClient()
+	}
 	return h.kubeClient.DynamicKubeClient.Resource(
 		schema.GroupVersionResource{
 			Group:    "apiextensions.k8s.io",
@@ -552,9 +592,9 @@ func (h *Handler) handleCRDEvent(event watch.Event) {
 	}
 
 	h.Log.Debug("Resyncing informer from watch crd")
-	stopCh, resyncCh := h.getSystemChannels()
+	_, resyncCh := h.getSystemChannels()
 	if resyncCh != nil {
-		if !resyncCh.ReSyncInformerWithStop(stopCh) {
+		if !resyncCh.ReSyncInformerWithStop(h.stopSignal()) {
 			h.Log.Debug("Dropping CRD resync: stop signal received")
 		}
 	}
@@ -601,8 +641,9 @@ func (h *Handler) updatePipelineConfig(
 		// existing CRD as ADDED, so registering unconditionally would accumulate
 		// duplicate pipeline configs - which in turn register duplicate informer
 		// event handlers and double-publish every resource. Only register (and
-		// resync for) resources we are not already watching.
-		if pipelines.Contains(name) {
+		// resync for) resources we are not already watching. A CRD named in the
+		// watch-list blacklist is never registered.
+		if pipelines.Contains(name) || slices.Contains(h.BlackList, name) {
 			return false, nil
 		}
 		pipelines = pipelines.Add(config.PipelineConfig{

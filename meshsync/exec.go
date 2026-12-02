@@ -28,7 +28,6 @@ import (
 	"github.com/google/uuid"
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/utils"
-	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
 	corev1 "k8s.io/api/core/v1"
@@ -54,8 +53,22 @@ type terminalSizeQueueAdapter struct {
 	queue term.TerminalSizeQueue
 }
 
+// newTerminalSizeQueueAdapter adapts queue for client-go. term.TTY.MonitorSize
+// returns a nil queue when its output is not a terminal; that has to stay an
+// untyped nil, because client-go only skips resize handling when the interface
+// itself is nil.
+func newTerminalSizeQueueAdapter(queue term.TerminalSizeQueue) remotecommand.TerminalSizeQueue {
+	if queue == nil {
+		return nil
+	}
+	return &terminalSizeQueueAdapter{queue: queue}
+}
+
 // Next implements remotecommand.TerminalSizeQueue by converting term.TerminalSize to remotecommand.TerminalSize
 func (a *terminalSizeQueueAdapter) Next() *remotecommand.TerminalSize {
+	if a == nil || a.queue == nil {
+		return nil
+	}
 	termSize := a.queue.Next()
 	if termSize == nil {
 		return nil
@@ -138,7 +151,7 @@ func (h *Handler) streamChannelPool() {
 	loop:
 		for {
 			select {
-			case <-h.channelPool[channels.Stop].(channels.StopChannel):
+			case <-h.stopSignal():
 				break loop
 			case <-ticker.C:
 				publish()
@@ -156,6 +169,14 @@ func (h *Handler) streamChannelPool() {
 //
 //nolint:cyclop
 func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.ListenerConfig) {
+	if h.kubeClient == nil || h.kubeClient.KubeClient == nil {
+		h.deleteSession(id)
+		if h.Log != nil {
+			h.Log.Error(ErrNilClient())
+		}
+		return
+	}
+
 	// Buffered (see execInputChannelBuffer) so a burst of stdin - or a delivery
 	// already in flight at teardown - lands in the buffer instead of blocking the
 	// broker's delivery goroutine on an unread channel in the window before
@@ -206,7 +227,7 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 		In:     stdin,
 		Raw:    true,
 	}
-	sizeQueue := &terminalSizeQueueAdapter{queue: t.MonitorSize(t.GetSize())}
+	sizeQueue := newTerminalSizeQueueAdapter(t.MonitorSize(t.GetSize()))
 
 	// TTY request GoRoutine
 	go func() {
@@ -309,7 +330,7 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 		case <-sessionCh:
 			h.Log.Debugf("Closing session %s", id)
 			return
-		case <-h.channelPool[channels.Stop].(channels.StopChannel):
+		case <-h.stopSignal():
 			h.Log.Debugf("Stopping session %s on global stop", id)
 			return
 		case <-done:
