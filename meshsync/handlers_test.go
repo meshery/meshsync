@@ -13,6 +13,7 @@ import (
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/broker/channel"
 	configprovider "github.com/meshery/meshkit/config/provider"
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/logger"
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/channels"
@@ -906,6 +907,9 @@ func TestNilKubeClientGuards(t *testing.T) {
 			}
 			if err == nil {
 				t.Fatal("createCRDWatcher() expected error, got nil")
+			}
+			if code := meshkiterrors.GetCode(err); code != ErrNilClientCode {
+				t.Fatalf("createCRDWatcher() error code = %q, want %q (err: %v)", code, ErrNilClientCode, err)
 			}
 
 			logSessionID := "logs.default.pod.c.1"
