@@ -10,11 +10,14 @@ import (
 
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/broker/channel"
+	configprovider "github.com/meshery/meshkit/config/provider"
 	meshkitutils "github.com/meshery/meshkit/utils"
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/meshsync"
 	libmeshsync "github.com/meshery/meshsync/pkg/lib/meshsync"
 	"github.com/stretchr/testify/assert"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 var meshsyncLibraryWithK8SClusterCustomBrokerTestCaseData []meshsyncLibraryWithK8SClusterCustomBrokerTestCaseStruct = []meshsyncLibraryWithK8SClusterCustomBrokerTestCaseStruct{
@@ -67,15 +70,46 @@ var meshsyncLibraryWithK8SClusterCustomBrokerTestCaseData []meshsyncLibraryWithK
 		finalHandler: func(t *testing.T, resultData map[string]any) {
 			kubeClient, err := mesherykube.New(nil)
 			assert.NoError(t, err)
-			if err == nil {
-				clusterID, err := kubeClient.ClusterID(context.TODO())
-				assert.NoError(t, err)
-				if err != nil {
-					return
-				}
-				t.Logf("clusterId = %s", clusterID)
-				assert.NotEmpty(t, clusterID)
+			if err != nil {
+				return
 			}
+
+			ctx := context.TODO()
+			namespace, err := kubeClient.KubeClient.CoreV1().Namespaces().Get(ctx, "kube-system", metav1.GetOptions{})
+			assert.NoError(t, err)
+			if err != nil {
+				return
+			}
+			expectedClusterID := string(namespace.UID)
+			assert.NotEmpty(t, expectedClusterID, "kube-system namespace must have a UID")
+
+			clusterID, err := kubeClient.ClusterID(ctx)
+			assert.NoError(t, err)
+			if err != nil {
+				return
+			}
+			t.Logf("clusterId = %s", clusterID)
+			assert.Equal(t, expectedClusterID, clusterID)
+
+			meshkitConfig, err := configprovider.NewInMem(configprovider.Options{})
+			assert.NoError(t, err)
+			if err != nil {
+				return
+			}
+			handler, err := meshsync.New(
+				meshkitConfig,
+				kubeClient,
+				nil,
+				nil,
+				nil,
+				nil,
+				config.OutputFiltrationContainer{},
+			)
+			assert.NoError(t, err)
+			if err != nil {
+				return
+			}
+			assert.Equal(t, expectedClusterID, handler.ClusterID())
 		},
 	},
 	{
