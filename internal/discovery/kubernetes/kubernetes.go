@@ -48,6 +48,7 @@ type Discoverer struct {
 	listenToRequests bool
 
 	listenerMu     sync.Mutex
+	crdsDone       chan struct{}
 	listenerDone   chan struct{}
 	shutdownCalled bool
 }
@@ -111,8 +112,18 @@ func (d *Discoverer) Watch(_ context.Context, stopCh <-chan struct{}, emit disco
 	// the combined stop signal.
 	d.handler.SetStopChannel(stopCh)
 
+	var crdsDone chan struct{}
 	if d.watchCRDs {
-		go d.handler.WatchCRDs()
+		d.listenerMu.Lock()
+		if !d.shutdownCalled {
+			crdsDone = make(chan struct{})
+			d.crdsDone = crdsDone
+			go func() {
+				defer close(crdsDone)
+				d.handler.WatchCRDs()
+			}()
+		}
+		d.listenerMu.Unlock()
 	}
 	var listenerDone chan struct{}
 	if d.listenToRequests {
@@ -134,21 +145,28 @@ func (d *Discoverer) Watch(_ context.Context, stopCh <-chan struct{}, emit disco
 	}
 
 	d.handler.Run()
+	if crdsDone != nil {
+		<-crdsDone
+	}
 	if listenerDone != nil {
 		<-listenerDone
 	}
 	return nil
 }
 
-// Shutdown waits for ListenToRequests (if started) to run its deferred
-// Unsubscribe and exit, and prevents a late Watch from starting a new listener.
-// Informer teardown remains driven by closing stopCh in Handler.Run so Shutdown
-// never contends on the Handler's lifecycle lock. Safe to call repeatedly.
+// Shutdown waits for WatchCRDs and ListenToRequests (if started) to exit, and
+// prevents a late Watch from starting new background loops. Informer teardown
+// remains driven by closing stopCh in Handler.Run so Shutdown never contends on
+// the Handler's lifecycle lock. Safe to call repeatedly.
 func (d *Discoverer) Shutdown() {
 	d.listenerMu.Lock()
 	d.shutdownCalled = true
+	crdsDone := d.crdsDone
 	done := d.listenerDone
 	d.listenerMu.Unlock()
+	if crdsDone != nil {
+		<-crdsDone
+	}
 	if done != nil {
 		<-done
 	}

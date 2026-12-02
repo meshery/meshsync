@@ -18,6 +18,7 @@ import (
 	"github.com/meshery/meshsync/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -315,4 +316,52 @@ func TestWatchWaitsForRequestListenerUnsubscribeBeforeReturning(t *testing.T) {
 	case <-time.After(20 * time.Second):
 		t.Fatal("Watch did not return after Unsubscribe completed")
 	}
+}
+
+func TestWatchWaitsForWatchCRDsBeforeReturning(t *testing.T) {
+	defer goleak.VerifyNone(
+		t,
+		goleak.IgnoreCurrent(),
+		goleak.IgnoreTopFunction("github.com/myntra/pipeline.(*buffer).drainBuffer"),
+	)
+
+	log, err := logger.New("test", logger.Options{Format: logger.SyslogLogFormat})
+	require.NoError(t, err)
+	cfg, err := configprovider.NewInMem(configprovider.Options{})
+	require.NoError(t, err)
+	require.NoError(t, cfg.SetObject(internalconfig.ResourcesKey, map[string]internalconfig.PipelineConfig{}))
+
+	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	chBroker := channel.NewChannelBrokerHandler()
+	stopCh := channels.NewStopChannel()
+
+	d, err := New(Options{
+		Config:     cfg,
+		KubeClient: &mesherykube.Client{DynamicKubeClient: dynamicClient},
+		Log:        log,
+		Broker:     chBroker,
+		WatchCRDs:  true,
+		ChannelPool: map[string]channels.GenericChannel{
+			channels.Stop:   stopCh,
+			channels.ReSync: channels.NewReSyncChannel(),
+		},
+	})
+	require.NoError(t, err)
+
+	rec := &recordingEmit{}
+	watchDone := make(chan error, 1)
+	go func() { watchDone <- d.Watch(context.Background(), stopCh, rec.emit) }()
+
+	// Give WatchCRDs a moment to start its watch iteration before stopping.
+	time.Sleep(50 * time.Millisecond)
+	close(stopCh)
+
+	select {
+	case err := <-watchDone:
+		require.NoError(t, err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("Watch did not return after stopCh closed")
+	}
+
+	d.Shutdown()
 }
