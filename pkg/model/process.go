@@ -28,12 +28,17 @@ func (s *K8SService) Process(data []byte, k8sresource *KubernetesResource, evtyp
 
 	urls := []string{}
 	endpoint, err := kubernetes.GetEndpoint(context.Background(), &kubernetes.ServiceOptions{}, k8sservice)
-	if err != nil {
+	// GetEndpoint can return the endpoint it has built together with an error,
+	// for example when the external (LoadBalancer) address is not reachable from
+	// this pod. The in-cluster endpoint is still valid then, so keep it and drop
+	// only the external address that could not be verified.
+	if err != nil && endpoint == nil {
 		return err
 	}
+	externalVerified := err == nil
 
 	if endpoint != nil {
-		if endpoint.External != nil {
+		if endpoint.External != nil && externalVerified {
 			url, err := s.validateURL(endpoint.External.Address, endpoint.External.Port)
 			if err == nil {
 				urls = append(urls, url)
