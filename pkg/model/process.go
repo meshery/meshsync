@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/meshery/meshkit/broker"
@@ -72,7 +74,9 @@ func (s *K8SService) validateURL(address string, port int32) (serviceurl string,
 	if strings.Contains(strings.ToLower(address), "none") {
 		return serviceurl, kubernetes.ErrEndpointNotFound
 	}
-	serviceurl = fmt.Sprintf("%s://%s:%d", protocol, address, port)
+	// JoinHostPort brackets IPv6 literals as RFC 3986 requires; without the
+	// brackets ParseRequestURI rejects the URL and the Service gets no URL.
+	serviceurl = fmt.Sprintf("%s://%s", protocol, net.JoinHostPort(address, strconv.Itoa(int(port))))
 	_, err = url.ParseRequestURI(serviceurl)
 	return serviceurl, err
 }
