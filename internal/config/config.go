@@ -39,6 +39,8 @@ func New(provider string) (config.Handler, error) {
 		if err != nil {
 			return nil, ErrInitConfig(err)
 		}
+	default:
+		return nil, ErrUnsupportedConfigProvider(provider)
 	}
 
 	return handler, nil
