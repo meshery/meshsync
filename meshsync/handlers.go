@@ -540,6 +540,9 @@ func (h *Handler) watchCRDsIteration() error {
 func (h *Handler) createCRDWatcher(
 	ctx context.Context,
 ) (watch.Interface, error) {
+	if h.kubeClient == nil || h.kubeClient.DynamicKubeClient == nil {
+		return nil, ErrNilClient()
+	}
 	return h.kubeClient.DynamicKubeClient.Resource(
 		schema.GroupVersionResource{
 			Group:    "apiextensions.k8s.io",
