@@ -28,10 +28,12 @@ func (s *K8SService) Process(data []byte, k8sresource *KubernetesResource, evtyp
 
 	urls := []string{}
 	endpoint, err := kubernetes.GetEndpoint(context.Background(), &kubernetes.ServiceOptions{}, k8sservice)
-	// GetEndpoint can return the endpoint it has built together with an error,
-	// for example when the external (LoadBalancer) address is not reachable from
-	// this pod. The in-cluster endpoint is still valid then, so keep it and drop
-	// only the external address that could not be verified.
+	// GetEndpoint can return the endpoint it has built together with an error.
+	// Any error returned with a non-nil endpoint drops the external address, not
+	// only ErrEndpointNotFound: MeshSync calls GetEndpoint with empty
+	// ServiceOptions, so an unreachable LoadBalancer address surfaces as
+	// ErrInvalidAPIServer from the empty APIServerURL fallback. The in-cluster
+	// endpoint is still kept, and it is checked by validateURL below.
 	if err != nil && endpoint == nil {
 		return err
 	}

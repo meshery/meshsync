@@ -74,10 +74,17 @@ func TestParseListServiceUnreachableLoadBalancerKeepsCapabilities(t *testing.T) 
 
 	urls := serviceURLs(t, kr)
 	want := fmt.Sprintf("http://10.96.0.10:%d", port)
+	wantExternal := fmt.Sprintf("http://127.0.0.1:%d", port)
+	found := false
 	for _, u := range urls {
+		if u == wantExternal {
+			t.Fatalf("capabilities.urls = %v, want it to exclude unverified external %q", urls, wantExternal)
+		}
 		if u == want {
-			return
+			found = true
 		}
 	}
-	t.Fatalf("capabilities.urls = %v, want it to contain %q", urls, want)
+	if !found {
+		t.Fatalf("capabilities.urls = %v, want it to contain %q", urls, want)
+	}
 }
