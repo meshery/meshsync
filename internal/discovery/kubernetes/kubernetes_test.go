@@ -18,10 +18,13 @@ import (
 	"github.com/meshery/meshsync/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/goleak"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 var podsGVR = schema.GroupVersionResource{Version: "v1", Resource: "pods"}
@@ -314,5 +317,115 @@ func TestWatchWaitsForRequestListenerUnsubscribeBeforeReturning(t *testing.T) {
 		require.NoError(t, err)
 	case <-time.After(20 * time.Second):
 		t.Fatal("Watch did not return after Unsubscribe completed")
+	}
+}
+
+type blockingStopWatch struct {
+	watch.Interface
+	stopOnce    sync.Once
+	stopStarted chan struct{}
+	release     chan struct{}
+}
+
+func (w *blockingStopWatch) Stop() {
+	w.stopOnce.Do(func() {
+		close(w.stopStarted)
+		<-w.release
+	})
+	w.Interface.Stop()
+}
+
+func awaitSignal(t *testing.T, ch <-chan struct{}, timeout time.Duration, msg string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(timeout):
+		t.Fatal(msg)
+	}
+}
+
+func TestWatchWaitsForWatchCRDsBeforeReturning(t *testing.T) {
+	defer goleak.VerifyNone(
+		t,
+		goleak.IgnoreCurrent(),
+		goleak.IgnoreTopFunction("github.com/myntra/pipeline.(*buffer).drainBuffer"),
+	)
+
+	log, err := logger.New("test", logger.Options{Format: logger.SyslogLogFormat})
+	require.NoError(t, err)
+	cfg, err := configprovider.NewInMem(configprovider.Options{})
+	require.NoError(t, err)
+	require.NoError(t, cfg.SetObject(internalconfig.ResourcesKey, map[string]internalconfig.PipelineConfig{}))
+
+	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	watchStarted := make(chan struct{})
+	var watchStartedOnce sync.Once
+	crdWatch := &blockingStopWatch{
+		Interface:   watch.NewFake(),
+		stopStarted: make(chan struct{}),
+		release:     make(chan struct{}),
+	}
+	dynamicClient.PrependWatchReactor("customresourcedefinitions", func(_ k8stesting.Action) (bool, watch.Interface, error) {
+		watchStartedOnce.Do(func() { close(watchStarted) })
+		return true, crdWatch, nil
+	})
+
+	chBroker := channel.NewChannelBrokerHandler()
+	stopCh := channels.NewStopChannel()
+
+	d, err := New(Options{
+		Config:     cfg,
+		KubeClient: &mesherykube.Client{DynamicKubeClient: dynamicClient},
+		Log:        log,
+		Broker:     chBroker,
+		WatchCRDs:  true,
+		ChannelPool: map[string]channels.GenericChannel{
+			channels.Stop:   stopCh,
+			channels.ReSync: channels.NewReSyncChannel(),
+		},
+	})
+	require.NoError(t, err)
+
+	rec := &recordingEmit{}
+	watchDone := make(chan error, 1)
+	go func() { watchDone <- d.Watch(context.Background(), stopCh, rec.emit) }()
+
+	awaitSignal(t, watchStarted, 5*time.Second, "WatchCRDs did not start watching customresourcedefinitions")
+
+	close(stopCh)
+
+	awaitSignal(t, crdWatch.stopStarted, 20*time.Second, "WatchCRDs did not stop watcher after stopCh closed")
+
+	shutdownDone := make(chan struct{})
+	go func() {
+		d.Shutdown()
+		close(shutdownDone)
+	}()
+
+	select {
+	case <-shutdownDone:
+		t.Fatal("Shutdown returned before WatchCRDs exited")
+	case err := <-watchDone:
+		t.Fatalf("Watch returned (err=%v) before WatchCRDs exited", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(crdWatch.release)
+
+	awaitSignal(t, shutdownDone, 5*time.Second, "Shutdown did not return after WatchCRDs exited")
+
+	// Shutdown is documented as safe to call repeatedly.
+	secondShutdownDone := make(chan struct{})
+	go func() {
+		d.Shutdown()
+		close(secondShutdownDone)
+	}()
+	awaitSignal(t, secondShutdownDone, 5*time.Second, "second Shutdown call blocked")
+
+	select {
+	case err := <-watchDone:
+		require.NoError(t, err)
+	case <-time.After(20 * time.Second):
+		t.Fatal("Watch did not return after WatchCRDs exited")
 	}
 }
