@@ -2,6 +2,7 @@ package meshsync
 
 import (
 	"testing"
+	"time"
 
 	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/logger"
@@ -20,11 +21,53 @@ func TestDefaultPlatformIsKubernetes(t *testing.T) {
 // TestDeprecatedDefautOptionsMatchesDefaultOptions keeps the deprecated,
 // misspelled name usable by existing callers with the same defaults.
 func TestDeprecatedDefautOptionsMatchesDefaultOptions(t *testing.T) {
-	assert.Equal(t, DefaultOptions.Platform, DefautOptions.Platform)
-	assert.Equal(t, DefaultOptions.StopAfterDuration, DefautOptions.StopAfterDuration)
-	assert.Equal(t, DefaultOptions.Version, DefautOptions.Version)
-	assert.Equal(t, DefaultOptions.PingEndpoint, DefautOptions.PingEndpoint)
-	assert.Equal(t, DefaultOptions.MeshkitConfigProvider, DefautOptions.MeshkitConfigProvider)
+	assert.Equal(t, DefaultOptions, DefautOptions)
+}
+
+// restoreDefaultOptions puts both default option variables back to their
+// package-initialization value when the test ends.
+func restoreDefaultOptions(t *testing.T) {
+	t.Helper()
+	t.Cleanup(func() {
+		DefaultOptions = initialDefaultOptions
+		DefautOptions = initialDefaultOptions
+	})
+}
+
+func TestStartingOptionsUsesDefaultOptionsByDefault(t *testing.T) {
+	restoreDefaultOptions(t)
+
+	assert.Equal(t, DefaultOptions, startingOptions())
+}
+
+// TestStartingOptionsHonorsChangesToDeprecatedName pins the behaviour callers
+// had before the rename: assigning to DefautOptions configures Run.
+func TestStartingOptionsHonorsChangesToDeprecatedName(t *testing.T) {
+	restoreDefaultOptions(t)
+	DefautOptions.OutputMode = config.OutputModeFile
+	DefautOptions.StopAfterDuration = 5 * time.Second
+
+	opts := startingOptions()
+
+	assert.Equal(t, config.OutputModeFile, opts.OutputMode)
+	assert.Equal(t, 5*time.Second, opts.StopAfterDuration)
+}
+
+func TestStartingOptionsHonorsChangesToDefaultOptions(t *testing.T) {
+	restoreDefaultOptions(t)
+	DefaultOptions.OutputMode = config.OutputModeBroker
+
+	assert.Equal(t, config.OutputModeBroker, startingOptions().OutputMode)
+}
+
+// TestStartingOptionsPrefersDefaultOptionsWhenBothChanged documents the
+// tie-break: the current name wins over the deprecated one.
+func TestStartingOptionsPrefersDefaultOptionsWhenBothChanged(t *testing.T) {
+	restoreDefaultOptions(t)
+	DefaultOptions.OutputMode = config.OutputModeBroker
+	DefautOptions.OutputMode = config.OutputModeFile
+
+	assert.Equal(t, config.OutputModeBroker, startingOptions().OutputMode)
 }
 
 func TestWithPlatform(t *testing.T) {

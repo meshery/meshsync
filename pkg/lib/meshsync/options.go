@@ -2,6 +2,7 @@ package meshsync
 
 import (
 	"context"
+	"reflect"
 	"time"
 
 	"github.com/meshery/meshkit/broker"
@@ -43,11 +44,30 @@ var DefaultOptions = Options{
 	MeshkitConfigProvider: mcp.ViperKey,
 }
 
-// DefautOptions is the original, misspelled name of DefaultOptions. It is
-// a copy of DefaultOptions, so changing it does not affect Run.
+// DefautOptions is the original, misspelled name of DefaultOptions. It
+// starts with the same value. Callers that still assign to it keep working:
+// when only DefautOptions has been changed, Run starts from it instead of
+// DefaultOptions (see startingOptions).
 //
 // Deprecated: use DefaultOptions.
 var DefautOptions = DefaultOptions
+
+// initialDefaultOptions is the value DefaultOptions and DefautOptions both
+// hold at package initialization. startingOptions compares against it to tell
+// which of the two names a caller has changed.
+var initialDefaultOptions = DefaultOptions
+
+// startingOptions returns the options Run starts from. That is DefaultOptions,
+// unless a caller changed only the deprecated DefautOptions, in which case it
+// is DefautOptions, so code written against the old name behaves as before.
+// If both were changed, DefaultOptions wins.
+func startingOptions() Options {
+	if reflect.DeepEqual(DefaultOptions, initialDefaultOptions) &&
+		!reflect.DeepEqual(DefautOptions, initialDefaultOptions) {
+		return DefautOptions
+	}
+	return DefaultOptions
+}
 
 // AllowedPlatforms lists the discovery platforms Run accepts.
 var AllowedPlatforms = []string{
