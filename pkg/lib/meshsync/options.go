@@ -28,10 +28,12 @@ type Options struct {
 	MeshkitConfigProvider string
 }
 
-var DefautOptions = Options{
+// DefaultOptions are the options Run starts from before applying the
+// OptionsSetter arguments it is given.
+var DefaultOptions = Options{
 	Platform:           model.PlatformKubernetes,
 	StopAfterDuration:  -1,    // -1 turns it off
-	KubeConfig:         nil,   // if nil, truies to detekt kube config by the means of github.com/meshery/meshkit/utils/kubernetes/client.go:DetectKubeConfig
+	KubeConfig:         nil,   // if nil, tries to detect kube config by the means of github.com/meshery/meshkit/utils/kubernetes/client.go:DetectKubeConfig
 	OutputExtendedFile: false, // if true, then extended output file is generated in addition to general one
 	BrokerHandler:      nil,   // if nil, will instantiate broker connection itself
 	Context:            context.Background(),
@@ -40,6 +42,12 @@ var DefautOptions = Options{
 	PingEndpoint:          ":8222/connz",
 	MeshkitConfigProvider: mcp.ViperKey,
 }
+
+// DefautOptions is the original, misspelled name of DefaultOptions. It is
+// a copy of DefaultOptions, so changing it does not affect Run.
+//
+// Deprecated: use DefaultOptions.
+var DefautOptions = DefaultOptions
 
 // AllowedPlatforms lists the discovery platforms Run accepts.
 var AllowedPlatforms = []string{

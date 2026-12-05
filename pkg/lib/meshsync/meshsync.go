@@ -33,7 +33,7 @@ import (
 //
 //nolint:cyclop
 func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
-	options := DefautOptions
+	options := DefaultOptions
 	for _, setOptions := range optsSetters {
 		// test case: "output mode channel: must not fail when has nil in options setter"
 		if setOptions != nil {

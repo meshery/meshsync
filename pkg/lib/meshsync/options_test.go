@@ -13,12 +13,22 @@ import (
 )
 
 func TestDefaultPlatformIsKubernetes(t *testing.T) {
-	assert.Equal(t, model.PlatformKubernetes, DefautOptions.Platform)
-	assert.Contains(t, AllowedPlatforms, DefautOptions.Platform)
+	assert.Equal(t, model.PlatformKubernetes, DefaultOptions.Platform)
+	assert.Contains(t, AllowedPlatforms, DefaultOptions.Platform)
+}
+
+// TestDeprecatedDefautOptionsMatchesDefaultOptions keeps the deprecated,
+// misspelled name usable by existing callers with the same defaults.
+func TestDeprecatedDefautOptionsMatchesDefaultOptions(t *testing.T) {
+	assert.Equal(t, DefaultOptions.Platform, DefautOptions.Platform)
+	assert.Equal(t, DefaultOptions.StopAfterDuration, DefautOptions.StopAfterDuration)
+	assert.Equal(t, DefaultOptions.Version, DefautOptions.Version)
+	assert.Equal(t, DefaultOptions.PingEndpoint, DefautOptions.PingEndpoint)
+	assert.Equal(t, DefaultOptions.MeshkitConfigProvider, DefautOptions.MeshkitConfigProvider)
 }
 
 func TestWithPlatform(t *testing.T) {
-	opts := DefautOptions
+	opts := DefaultOptions
 	WithPlatform("docker")(&opts)
 
 	assert.Equal(t, "docker", opts.Platform)
