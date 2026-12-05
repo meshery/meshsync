@@ -44,7 +44,7 @@ func newRegisterInformerStep(
 // Exec - step interface
 func (ri *RegisterInformer) Exec(request *pipeline.Request) *pipeline.Result {
 	gvr, _ := schema.ParseResourceArg(ri.config.Name)
-	if gvr == nil {
+	if gvr == nil || gvr.Resource == "" || gvr.Version == "" {
 		return &pipeline.Result{
 			Error: internalconfig.ErrInitConfig(fmt.Errorf("error parsing resource arg, gvr not found")),
 			Data:  nil,
