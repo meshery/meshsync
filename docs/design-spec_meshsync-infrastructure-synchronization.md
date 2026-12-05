@@ -449,7 +449,7 @@ The two subscriptions namely `operatorStatusSubscription and meshsyncStatusSubsc
 
  const operatorSubscription \= new GQLSubscription({ type : OPERATOR\_EVENT\_SUBSCRIPTION, contextIds : contexts, callbackFunction : operatorCallback })  
    const meshSyncSubscription \= new GQLSubscription({ type : MESHSYNC\_EVENT\_SUBSCRIPTION, contextIds : contexts, callbackFunction : meshSyncCallback })  
-Link: [https://github.com/meshery/meshery/blob/master/ui/pages/\_app.js\#L120-L121](https://github.com/meshery/meshery/blob/master/ui/pages/_app.js#L120-L121)
+Link: [https://github.com/meshery/meshery/blob/af9fb7aba1b4e7d879219822ae1c635b1c52d2be/ui/pages/\_app.js\#L120-L121](https://github.com/meshery/meshery/blob/af9fb7aba1b4e7d879219822ae1c635b1c52d2be/ui/pages/_app.js#L120-L121)
 
 Upon receipt, new subscription data is stored under global Redux variables located under: \`/ui/lib/store.js\`. These global state variables are intended for  use by any React component.  
    
@@ -1153,7 +1153,7 @@ The two subscriptions namely `operatorStatusSubscription and meshsyncStatusSubsc
 
  const operatorSubscription \= new GQLSubscription({ type : OPERATOR\_EVENT\_SUBSCRIPTION, contextIds : contexts, callbackFunction : operatorCallback })  
    const meshSyncSubscription \= new GQLSubscription({ type : MESHSYNC\_EVENT\_SUBSCRIPTION, contextIds : contexts, callbackFunction : meshSyncCallback })  
-Link: [https://github.com/meshery/meshery/blob/master/ui/pages/\_app.js\#L120-L121](https://github.com/meshery/meshery/blob/master/ui/pages/_app.js#L120-L121)
+Link: [https://github.com/meshery/meshery/blob/af9fb7aba1b4e7d879219822ae1c635b1c52d2be/ui/pages/\_app.js\#L120-L121](https://github.com/meshery/meshery/blob/af9fb7aba1b4e7d879219822ae1c635b1c52d2be/ui/pages/_app.js#L120-L121)
 
 Upon receipt, new subscription data is stored under global Redux variables located under: \`/ui/lib/store.js\`. These global state variables are intended for  use by any React component.  
    
