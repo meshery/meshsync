@@ -106,23 +106,36 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 		}
 		h.Log.Debug("Starting session")
 
-		err := h.Broker.Publish("active_sessions.exec", &broker.Message{
-			ObjectType: broker.ActiveExecObject,
-			Object:     h.getActiveChannels(),
-		})
-		if err != nil {
-			h.Log.Error(ErrGetObject(err))
+		if err := h.publishActiveChannels(); err != nil {
+			h.Log.Error(err)
 		}
 		go h.streamSession(id, req, cfg)
 	}
 
 	return nil
 }
-func (h *Handler) processActiveExecRequest() error {
-	go h.streamChannelPool()
 
+func (h *Handler) processActiveExecRequest() error {
+	// Start the periodic stream before immediate publication so a transient
+	// broker error does not leave periodic updates unstarted.
+	h.streamPoolOnce.Do(func() {
+		go h.streamChannelPool()
+	})
+
+	return h.publishActiveChannels()
+}
+
+func (h *Handler) publishActiveChannels() error {
+	err := h.Broker.Publish("active_sessions.exec", &broker.Message{
+		ObjectType: broker.ActiveExecObject,
+		Object:     h.getActiveChannels(),
+	})
+	if err != nil {
+		return ErrGetObject(err)
+	}
 	return nil
 }
+
 func (h *Handler) getActiveChannels() []*string {
 	ids := h.activeSessionIDs()
 	activeChannels := make([]*string, 0, len(ids))
@@ -134,31 +147,32 @@ func (h *Handler) getActiveChannels() []*string {
 }
 
 func (h *Handler) streamChannelPool() {
-	go func() {
+	var (
+		ticks <-chan time.Time
+		stop  func()
+	)
+	if h.streamPoolTicker != nil {
+		ticks, stop = h.streamPoolTicker()
+	} else {
 		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
+		ticks = ticker.C
+		stop = ticker.Stop
+	}
+	if stop != nil {
+		defer stop()
+	}
 
-		publish := func() {
-			err := h.Broker.Publish("active_sessions.exec", &broker.Message{
-				ObjectType: broker.ActiveExecObject,
-				Object:     h.getActiveChannels(),
-			})
-			if err != nil {
-				h.Log.Error(ErrGetObject(err))
+	for {
+		select {
+		case <-h.stopSignal():
+			h.Log.Debug("Stopping streamChannelPool")
+			return
+		case <-ticks:
+			if err := h.publishActiveChannels(); err != nil {
+				h.Log.Error(err)
 			}
 		}
-
-	loop:
-		for {
-			select {
-			case <-h.stopSignal():
-				break loop
-			case <-ticker.C:
-				publish()
-			}
-		}
-		h.Log.Debug("Stopping streamChannelPool")
-	}()
+	}
 }
 
 // streamSession wires up one exec session: its input subscription and teardown,
