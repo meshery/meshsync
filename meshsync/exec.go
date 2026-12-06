@@ -103,6 +103,12 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 			// A session for this id is already running.
 			continue
 		}
+		if !h.trackSession(func() {
+			h.streamSession(id, req, cfg)
+		}) {
+			h.deleteSession(id)
+			continue
+		}
 		h.Log.Debug("Starting session")
 
 		err := h.Broker.Publish("active_sessions.exec", &broker.Message{
@@ -112,9 +118,6 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 		if err != nil {
 			h.Log.Error(ErrGetObject(err))
 		}
-		h.trackSession(func() {
-			h.streamSession(id, req, cfg)
-		})
 	}
 
 	return nil
@@ -240,9 +243,6 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 	// TTY request GoRoutine
 	go func() {
 		defer childWg.Done()
-		var childWg sync.WaitGroup
-		childWg.Add(2)
-		defer childWg.Wait()
 
 		defer terminate()
 
