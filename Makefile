@@ -110,6 +110,7 @@ integration-tests-cleanup:
 .PHONY: integration-tests-run
 ## Run the integration tests against the meshsync binary
 integration-tests-run: build
+	./integration-tests/infrastructure/setup.sh wait_for_nats
 	RUN_INTEGRATION_TESTS=true \
 	MESHSYNC_BINARY_PATH=$(MESHSYNC_BINARY_TARGET_ABSOLUTE) \
 	SAVE_MESHSYNC_OUTPUT=true \
