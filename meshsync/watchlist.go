@@ -123,7 +123,8 @@ func (h *Handler) reloadWatchList(cr *unstructured.Unstructured) bool {
 
 	changed, err := h.applyWatchList(newCfg)
 	if err != nil {
-		h.Log.Error(ErrReloadWatchList(err))
+		// The watch-list is valid; storing the new discovery config failed.
+		h.Log.Error(ErrSetObject(err))
 		return false
 	}
 	if !changed {

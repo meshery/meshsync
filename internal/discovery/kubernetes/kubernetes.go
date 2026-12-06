@@ -34,7 +34,7 @@ type Options struct {
 	// BlackList is the watch-list blacklist the CRD watch honours.
 	BlackList []string
 	// WatchCRDs starts the CRD watch and the MeshSync CR watch alongside
-	// discovery (the MeshSync CRD is present in the cluster).
+	// discovery (the MeshSync CR was read at startup).
 	WatchCRDs bool
 	// WatchList is the MeshSync CR watch-list in effect at startup, the
 	// baseline the MeshSync CR watch compares changes against; nil when none

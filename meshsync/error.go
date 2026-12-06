@@ -32,12 +32,17 @@ var (
 	ErrNilClientCode        = "1016"
 	ErrReloadWatchListCode  = "1021"
 	ErrWatchMeshsyncCRCode  = "1022"
+	ErrSetObjectCode        = "1023"
 
 	ErrInvalidRequest = errors.New(ErrInvalidRequestCode, errors.Alert, []string{"Request is invalid"}, []string{}, []string{"Stale request on the broker"}, []string{"Make sure the request format is correctly configured"})
 )
 
 func ErrGetObject(err error) error {
 	return errors.New(ErrGetObjectCode, errors.Alert, []string{"Error getting config object"}, []string{err.Error()}, []string{"Config does not exist"}, []string{"Check that the application config is configured correctly, or restart the server"})
+}
+
+func ErrSetObject(err error) error {
+	return errors.New(ErrSetObjectCode, errors.Alert, []string{"Error setting config object; the current discovery config stays in effect"}, []string{err.Error()}, []string{"The configuration provider rejected the write"}, []string{"Check the MeshSync logs for the configuration provider's error and restart MeshSync if it persists"})
 }
 
 func ErrNewPipeline(err error) error {

@@ -18,7 +18,7 @@ MeshSync uses MeshKit's structured error framework exclusively - never `fmt.Erro
   }
   ```
 
-- Codes are unique across the whole component, not just the package. Current registries: `internal/config/error.go` (1000), `internal/pipeline/error.go` (1001-1003, 1014-1015), `meshsync/error.go` (1004-1013, 1016, 1021-1022), `internal/discovery/error.go` (1017-1020).
+- Codes are unique across the whole component, not just the package. Current registries: `internal/config/error.go` (1000), `internal/pipeline/error.go` (1001-1003, 1014-1015), `meshsync/error.go` (1004-1013, 1016, 1021-1023), `internal/discovery/error.go` (1017-1020).
 - Keep the short-description/probable-cause/remediation string literals as literals (the errorutil tool extracts them for the generated reference); the dynamic cause (`err.Error()`) goes only in the long description slot.
 
 ## The `errorutil` Workflow

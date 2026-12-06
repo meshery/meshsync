@@ -13,12 +13,14 @@ import (
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 )
 
 const (
@@ -76,11 +78,17 @@ func newWatchListTestHandler(t *testing.T, startup *config.MeshsyncConfig) *Hand
 	if err := cfg.SetObject(config.ResourcesKey, seed); err != nil {
 		t.Fatalf("failed to seed resources: %v", err)
 	}
+	// A non-nil Stop channel makes the resync send block until the test
+	// receives it; with none, ReSyncInformerWithStop drops the signal when the
+	// receiver is not ready yet.
+	stopCh := channels.NewStopChannel()
+	t.Cleanup(func() { close(stopCh) })
 	h := &Handler{
 		Config: cfg,
 		Log:    testLogger(t),
 		channelPool: map[string]channels.GenericChannel{
 			channels.ReSync: channels.NewReSyncChannel(),
+			channels.Stop:   stopCh,
 		},
 	}
 	if startup != nil {
@@ -320,6 +328,8 @@ func TestConcurrentCRDEventsAndWatchListReloads(t *testing.T) {
 func TestWatchMeshsyncCR(t *testing.T) {
 	cr := meshsyncCRObject(podsWhitelist, "", "")
 	h := newWatchListTestHandler(t, parseCR(t, cr))
+	// Replace the fixture's Stop channel (closed at cleanup) with one this test
+	// closes itself to end the watch loop.
 	stopCh := channels.NewStopChannel()
 	h.channelPool[channels.Stop] = stopCh
 
@@ -368,5 +378,25 @@ func TestWatchMeshsyncCR(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("WatchMeshsyncCR did not stop")
+	}
+}
+
+// TestStartDiscoveryClearsStoresWhenNothingIsWatched checks that a discovery
+// run with no informers (a reload that selects no kinds) replaces the previous
+// store snapshot instead of keeping stores for kinds no longer watched.
+func TestStartDiscoveryClearsStoresWhenNothingIsWatched(t *testing.T) {
+	h := newWatchListTestHandler(t, &config.MeshsyncConfig{})
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), nil)
+	h.informer = GetDynamicInformer(h.Config, client, func(*metav1.ListOptions) {})
+	h.setStores(map[string]cache.Store{"pods.v1.": cache.NewStore(cache.MetaNamespaceKeyFunc)})
+
+	pipelineCh := make(chan struct{})
+	defer close(pipelineCh)
+	h.startDiscovery(pipelineCh)
+
+	h.storesMu.RLock()
+	defer h.storesMu.RUnlock()
+	if len(h.stores) != 0 {
+		t.Errorf("stores = %v, want none after a discovery run with no informers", h.stores)
 	}
 }
