@@ -53,5 +53,7 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 		return
 	}
 
+	h.storesMu.Lock()
 	h.stores = data
+	h.storesMu.Unlock()
 }
