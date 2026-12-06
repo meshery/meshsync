@@ -76,7 +76,7 @@ wait_for_nats() {
     fi
     case "$status" in
       'running healthy') return 0 ;;
-      'running starting') sleep 1 ;;
+      'running starting'|'created'*|'restarting'*) sleep 1 ;;
       *) break ;;
     esac
   done
