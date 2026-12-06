@@ -1,7 +1,6 @@
 package meshsync
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -39,7 +38,11 @@ func (h *Handler) processLogRequest(obj interface{}, cfg config.ListenerConfig) 
 			continue
 		}
 		if _, created := h.addSession(id); created {
-			go h.streamLogs(id, req, cfg)
+			if !h.trackSession(func() {
+				h.streamLogs(id, req, cfg)
+			}) {
+				h.deleteSession(id)
+			}
 		}
 	}
 
@@ -58,7 +61,10 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 		return
 	}
 
-	resp, err := h.kubeClient.KubeClient.CoreV1().Pods(req.Namespace).GetLogs(req.Name, podLogOptions(req)).Stream(context.TODO())
+	ctx, cancel := h.stopContext()
+	defer cancel()
+
+	resp, err := h.kubeClient.KubeClient.CoreV1().Pods(req.Namespace).GetLogs(req.Name, podLogOptions(req)).Stream(ctx)
 	if err != nil {
 		h.Log.Error(ErrLogStream(err))
 		return
@@ -68,9 +74,16 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 	// done unblocks the waiter goroutine when the stream ends on its own (EOF or
 	// read error), so it is not leaked once streamLogs returns.
 	done := make(chan struct{})
-	defer close(done)
+	waiterDone := make(chan struct{})
+	defer func() {
+		close(done)
+		<-waiterDone
+	}()
 
-	go h.awaitLogStreamStop(id, resp, done)
+	go func() {
+		defer close(waiterDone)
+		h.awaitLogStreamStop(id, resp, done)
+	}()
 
 	for {
 		buf := make([]byte, 2000)

@@ -32,10 +32,14 @@ type Handler struct {
 	// channelPool holds the fixed system channels (Stop/OS/ReSync) and is
 	// read-only after construction. Dynamic exec/log-stream sessions live in
 	// sessions (guarded by sessionsMu), not here, so the two never race.
-	channelPool map[string]channels.GenericChannel
-	sessions    map[string]channels.StructChannel
-	sessionsMu  sync.Mutex
-	stores      map[string]cache.Store
+	channelPool           map[string]channels.GenericChannel
+	sessions              map[string]channels.StructChannel
+	sessionsMu            sync.Mutex
+	sessionsWg            sync.WaitGroup
+	streamChannelPoolOnce sync.Once
+	poolTickerInterval    time.Duration
+	stores                map[string]cache.Store
+	storesMu              sync.RWMutex
 	// emit receives every discovered resource. New sets it to the given
 	// output.Writer (via discovery.WriterEmitFunc); the Kubernetes Discoverer
 	// replaces it with its own EmitFunc before Run starts.
