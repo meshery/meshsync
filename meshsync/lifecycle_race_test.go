@@ -14,9 +14,15 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
-type noopBroker struct{ broker.Handler }
+type noopBroker struct {
+	broker.Handler
+	publishes atomic.Int64
+}
 
-func (noopBroker) Publish(string, *broker.Message) error { return nil }
+func (b *noopBroker) Publish(string, *broker.Message) error {
+	b.publishes.Add(1)
+	return nil
+}
 
 func newLifecycleTestHandler(t *testing.T) (*Handler, chan struct{}) {
 	t.Helper()
@@ -27,7 +33,7 @@ func newLifecycleTestHandler(t *testing.T) (*Handler, chan struct{}) {
 	stopCh := make(chan struct{})
 	h := &Handler{
 		Log:    log,
-		Broker: noopBroker{},
+		Broker: &noopBroker{},
 		channelPool: map[string]channels.GenericChannel{
 			channels.Stop:   channels.StopChannel(stopCh),
 			channels.ReSync: make(channels.ReSyncChannel),
@@ -56,9 +62,7 @@ func TestStoresConcurrentReadWriteRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < 50; j++ {
-				h.storesMu.Lock()
-				h.stores = map[string]cache.Store{"pods": store}
-				h.storesMu.Unlock()
+				h.setStores(map[string]cache.Store{"pods": store})
 			}
 		}()
 		wg.Add(1)
@@ -74,6 +78,8 @@ func TestStoresConcurrentReadWriteRace(t *testing.T) {
 
 func TestProcessActiveExecRequestDeduplicatesPool(t *testing.T) {
 	h, stopCh := newLifecycleTestHandler(t)
+	h.poolTickerInterval = 10 * time.Millisecond
+	br := h.Broker.(*noopBroker)
 
 	var wg sync.WaitGroup
 	for i := 0; i < 10; i++ {
@@ -87,6 +93,7 @@ func TestProcessActiveExecRequestDeduplicatesPool(t *testing.T) {
 	}
 	wg.Wait()
 
+	time.Sleep(55 * time.Millisecond)
 	close(stopCh)
 
 	done := make(chan struct{})
@@ -99,6 +106,11 @@ func TestProcessActiveExecRequestDeduplicatesPool(t *testing.T) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for streamChannelPool to stop")
+	}
+
+	got := br.publishes.Load()
+	if got < 1 || got >= 15 {
+		t.Fatalf("expected single pool to publish 1..14 times in 55ms, got %d", got)
 	}
 }
 

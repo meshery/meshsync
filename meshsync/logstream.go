@@ -38,9 +38,11 @@ func (h *Handler) processLogRequest(obj interface{}, cfg config.ListenerConfig) 
 			continue
 		}
 		if _, created := h.addSession(id); created {
-			h.trackSession(func() {
+			if !h.trackSession(func() {
 				h.streamLogs(id, req, cfg)
-			})
+			}) {
+				h.deleteSession(id)
+			}
 		}
 	}
 

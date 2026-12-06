@@ -140,7 +140,11 @@ func (h *Handler) getActiveChannels() []*string {
 }
 
 func (h *Handler) streamChannelPool() {
-	ticker := time.NewTicker(10 * time.Second)
+	interval := h.poolTickerInterval
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	publish := func() {

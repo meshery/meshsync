@@ -37,6 +37,7 @@ type Handler struct {
 	sessionsMu            sync.Mutex
 	sessionsWg            sync.WaitGroup
 	streamChannelPoolOnce sync.Once
+	poolTickerInterval    time.Duration
 	stores                map[string]cache.Store
 	storesMu              sync.RWMutex
 	// emit receives every discovered resource. New sets it to the given
