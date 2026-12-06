@@ -30,6 +30,8 @@ var (
 	ErrInvalidRequestCode   = "1012"
 	ErrExecTerminalCode     = "1013"
 	ErrNilClientCode        = "1016"
+	ErrReloadWatchListCode  = "1021"
+	ErrWatchMeshsyncCRCode  = "1022"
 
 	ErrInvalidRequest = errors.New(ErrInvalidRequestCode, errors.Alert, []string{"Request is invalid"}, []string{}, []string{"Stale request on the broker"}, []string{"Make sure the request format is correctly configured"})
 )
@@ -68,6 +70,14 @@ func ErrExecTerminal(err error) error {
 
 func ErrCopyBuffer(err error) error {
 	return errors.New(ErrCopyBufferCode, errors.Alert, []string{"Error while copying log buffer"}, []string{err.Error()}, []string{}, []string{})
+}
+
+func ErrReloadWatchList(err error) error {
+	return errors.New(ErrReloadWatchListCode, errors.Alert, []string{"Error reloading the MeshSync watch-list; the current watch-list stays in effect"}, []string{err.Error()}, []string{"spec.watch-list in the MeshSync custom resource is invalid, for example malformed JSON or both whitelist and blacklist set"}, []string{"Fix spec.watch-list in the meshery-meshsync custom resource; MeshSync applies it as soon as it is valid"})
+}
+
+func ErrWatchMeshsyncCR(err error) error {
+	return errors.New(ErrWatchMeshsyncCRCode, errors.Alert, []string{"Error watching the MeshSync custom resource"}, []string{err.Error()}, []string{"The watch expired or the Kubernetes API server returned an error"}, []string{"No action is usually needed: MeshSync re-establishes the watch and rereads the custom resource"})
 }
 
 func ErrNilClient() error {

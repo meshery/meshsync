@@ -457,27 +457,32 @@ func (h *Handler) listStoreObjects() []model.KubernetesResource {
 }
 
 const (
-	// watchCRDsBaseDelay is the pause between CRD watch iterations under normal
+	// watchBaseDelay is the pause between watch iterations under normal
 	// conditions - the API server routinely closes long-lived watches and we
 	// simply re-establish them.
-	watchCRDsBaseDelay = 2 * time.Second
-	// watchCRDsMaxDelay caps the exponential backoff applied to failing or
+	watchBaseDelay = 2 * time.Second
+	// watchMaxDelay caps the exponential backoff applied to failing or
 	// immediately-collapsing watches so a persistently unreachable API server is
 	// retried at a steady, bounded rate instead of in a tight loop.
-	watchCRDsMaxDelay = 2 * time.Minute
+	watchMaxDelay = 2 * time.Minute
 )
 
 func (h *Handler) WatchCRDs() {
-	h.Log.Debug("meshsync::Handler::WatchCRDs: starting WatchCRDs")
+	h.runWatchLoop("WatchCRDs", h.watchCRDsIteration)
+}
 
-	backoff := watchCRDsBaseDelay
+// runWatchLoop runs iteration until the stop signal fires, re-establishing the
+// watch after each iteration. iteration returns nil when the stop channel is
+// closed or the API server closes a healthy watch, and an error when the watch
+// could not be established or reported an error.
+func (h *Handler) runWatchLoop(name string, iteration func() error) {
+	h.Log.Debugf("meshsync::Handler::%s: starting %s", name, name)
+
+	backoff := watchBaseDelay
 loop:
 	for {
-		// watchCRDsIteration returns nil when the stop channel is closed or the
-		// API server closes a healthy watch; it returns an error when the watch
-		// could not be established.
 		start := time.Now()
-		err := h.watchCRDsIteration()
+		err := iteration()
 		lasted := time.Since(start)
 
 		var delay time.Duration
@@ -486,17 +491,17 @@ loop:
 		// immediately (e.g. RBAC denial, API server churn), is backed off
 		// exponentially with jitter; a watch that stayed up and cycled normally
 		// resets the backoff so routine re-establishment is not penalised.
-		if err == nil && lasted >= watchCRDsBaseDelay {
-			backoff = watchCRDsBaseDelay
-			delay = watchCRDsBaseDelay
+		if err == nil && lasted >= watchBaseDelay {
+			backoff = watchBaseDelay
+			delay = watchBaseDelay
 		} else {
 			if err != nil {
-				h.Log.Warnf("meshsync::Handler::WatchCRDs: watch iteration failed, backing off %s: %v", backoff, err)
+				h.Log.Warnf("meshsync::Handler::%s: watch iteration failed, backing off %s: %v", name, backoff, err)
 			} else {
-				h.Log.Debugf("meshsync::Handler::WatchCRDs: watch collapsed after %s, backing off %s", lasted, backoff)
+				h.Log.Debugf("meshsync::Handler::%s: watch collapsed after %s, backing off %s", name, lasted, backoff)
 			}
 			delay = jitter(backoff)
-			backoff = min(backoff*2, watchCRDsMaxDelay)
+			backoff = min(backoff*2, watchMaxDelay)
 		}
 
 		// Wait before the next iteration, but wake immediately on a stop signal
@@ -507,7 +512,7 @@ loop:
 		case <-time.After(delay):
 		}
 	}
-	h.Log.Debug("meshsync::Handler::WatchCRDs: stopping WatchCRDs")
+	h.Log.Debugf("meshsync::Handler::%s: stopping %s", name, name)
 }
 
 // jitter returns a duration in [d/2, d] to spread out watch re-establishment
@@ -637,6 +642,11 @@ func (h *Handler) updatePipelineConfig(
 	eventType watch.EventType,
 	gvr *schema.GroupVersionResource,
 ) (changed bool, err error) {
+	// The MeshSync CR watch rewrites the same config (see applyWatchList), so
+	// the whole read-modify-write runs under configMu; otherwise one writer
+	// could overwrite the other's change.
+	h.configMu.Lock()
+	defer h.configMu.Unlock()
 
 	existing := make(map[string]config.PipelineConfigs)
 	if err := h.Config.GetObject(config.ResourcesKey, &existing); err != nil {
@@ -648,6 +658,9 @@ func (h *Handler) updatePipelineConfig(
 
 	switch eventType {
 	case watch.Added:
+		// Remember every CRD, blacklisted or not, so a watch-list reload can
+		// register CRDs the new watch-list no longer blacklists.
+		h.rememberCRDLocked(name)
 		// Adding is idempotent. A freshly (re)established CRD watch re-lists every
 		// existing CRD as ADDED, so registering unconditionally would accumulate
 		// duplicate pipeline configs - which in turn register duplicate informer
@@ -657,14 +670,9 @@ func (h *Handler) updatePipelineConfig(
 		if pipelines.Contains(name) || slices.Contains(h.BlackList, name) {
 			return false, nil
 		}
-		pipelines = pipelines.Add(config.PipelineConfig{
-			Name:      name,
-			PublishTo: config.DefaultPublishingSubject,
-			// Dynamically discovered CRD pipelines watch the canonical default
-			// event set; keep them sourced from one place to avoid drift.
-			Events: config.DefaultEvents,
-		})
+		pipelines = pipelines.Add(crdPipelineConfig(name))
 	case watch.Deleted:
+		delete(h.knownCRDs, name)
 		if !pipelines.Contains(name) {
 			return false, nil
 		}

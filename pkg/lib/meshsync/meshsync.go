@@ -91,16 +91,20 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 	// The running version is still advertised over the broker (meshsync-meta).
 
 	// pass configs from crd to default configs
+	pipelines := config.Pipelines
 	if crdConfigs != nil {
-		// Assign the CRD-derived pipelines whenever a config was produced, even
+		// Use the CRD-derived pipelines whenever a config was produced, even
 		// if the watch-list filtered down to zero pipelines: an explicit
 		// whitelist/blacklist that matches nothing means "watch nothing" and must
 		// not silently fall back to the full default set. The default pipelines
 		// apply only when there was no CRD config at all (crdConfigs == nil), e.g.
-		// a CRD read/parse error; in that case config.Pipelines keeps its package
-		// default, whose Events are backfilled in config's init() so it still
-		// publishes rather than silently dropping everything.
-		config.Pipelines = crdConfigs.Pipelines
+		// a CRD read/parse error; their Events are backfilled in config's init()
+		// so they still publish rather than silently dropping everything.
+		//
+		// config.Pipelines itself is left untouched: it is the template every
+		// watch-list is filtered from, and the MeshSync CR watch re-parses the
+		// watch-list against it on every change.
+		pipelines = crdConfigs.Pipelines
 
 		if len(crdConfigs.Listeners) > 0 {
 			config.Listeners = crdConfigs.Listeners
@@ -109,7 +113,7 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 
 	cfg.SetKey(config.BrokerURL, os.Getenv("BROKER_URL"))
 
-	err = cfg.SetObject(config.ResourcesKey, config.Pipelines)
+	err = cfg.SetObject(config.ResourcesKey, pipelines)
 	if err != nil {
 		return err
 	}
@@ -243,7 +247,11 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 				config.NewOutputResourceSet(options.OnlyK8sResources),
 			),
 			BlackList: blackList,
+			// WatchCRDs also starts the MeshSync CR watch, which hot-reloads
+			// the watch-list; crdConfigs is the watch-list in effect now (nil
+			// when the CR could not be read or parsed at startup).
 			WatchCRDs: useCRDFlag,
+			WatchList: crdConfigs,
 			// even so the config param name starts with OutputMode
 			// it is not only output but also input
 			// in that case if  OutputMode is not OutputModeBroker
