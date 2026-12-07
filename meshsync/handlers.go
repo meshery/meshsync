@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/meshery/meshkit/broker"
-	"github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
@@ -575,15 +574,14 @@ func (h *Handler) handleCRDEvent(event watch.Event) {
 		return
 	}
 
-	if len(crd.Spec.Versions) == 0 {
-		h.Log.Debugf(
-			"Handler::WatchCRDs::processEvent: event.Object has empty spec.Versions [%s]",
-			string(data),
-		)
-	}
-
-	gvr := tmpGetGVRForCustomResources(crd)
+	gvr := resolveCRDGVR(crd)
 	if gvr == nil {
+		if h.Log != nil {
+			h.Log.Debugf(
+				"Handler::WatchCRDs::processEvent: skipping CRD without group or plural [%s]",
+				string(data),
+			)
+		}
 		return
 	}
 
@@ -611,13 +609,32 @@ func (h *Handler) handleCRDEvent(event watch.Event) {
 	}
 }
 
-func parseCRDEvent(event watch.Event) (*kubernetes.CRDItem, []byte, error) {
+type crdEventObject struct {
+	Spec crdEventSpec `json:"spec"`
+}
+
+type crdEventSpec struct {
+	Group    string           `json:"group"`
+	Names    crdEventNames    `json:"names"`
+	Versions []crdVersionSpec `json:"versions"`
+}
+
+type crdEventNames struct {
+	Plural string `json:"plural"`
+}
+
+type crdVersionSpec struct {
+	Name   string `json:"name"`
+	Served *bool  `json:"served,omitempty"`
+}
+
+func parseCRDEvent(event watch.Event) (*crdEventObject, []byte, error) {
 	data, err := json.Marshal(event.Object)
 	if err != nil {
 		return nil, nil, err
 	}
 
-	crd := &kubernetes.CRDItem{}
+	crd := &crdEventObject{}
 	if err := json.Unmarshal(data, crd); err != nil {
 		return nil, nil, err
 	}
@@ -625,53 +642,34 @@ func parseCRDEvent(event watch.Event) (*kubernetes.CRDItem, []byte, error) {
 	return crd, data, nil
 }
 
-// updatePipelineConfig reflects a CRD watch event in the discovery pipeline
-// config. It returns changed=true only when the set of watched resources was
-// actually mutated (a resource registered or removed), so callers can skip the
-// expensive informer resync for events that leave discovery untouched - notably
-// MODIFIED events, which controllers such as cert-manager's cainjector emit
-// continuously as they rewrite unrelated CRD fields (e.g. the conversion webhook
-// caBundle). The GVR is derived solely from group/version/plural, none of which
-// a MODIFIED event alters, so such events never change what we watch.
+// updatePipelineConfig reconciles a CRD watch event in the discovery pipeline
+// config by CRD identity (group and plural). It returns changed=true only when
+// the set of watched resources was actually mutated, so callers skip the
+// expensive informer resync for steady-state MODIFIED events whose selected
+// served version is unchanged (such as cert-manager cainjector caBundle
+// rewrites). When a CRD's first served version changes, no served version
+// remains, or the CRD is deleted, any existing pipeline for that (group, plural)
+// is updated or removed accordingly.
 func (h *Handler) updatePipelineConfig(
 	eventType watch.EventType,
 	gvr *schema.GroupVersionResource,
 ) (changed bool, err error) {
+	if gvr == nil || gvr.Group == "" || gvr.Resource == "" {
+		return false, nil
+	}
 
 	existing := make(map[string]config.PipelineConfigs)
 	if err := h.Config.GetObject(config.ResourcesKey, &existing); err != nil {
 		return false, err
 	}
 
-	pipelines := existing[config.GlobalResourceKey]
-	name := fmt.Sprintf("%s.%s.%s", gvr.Resource, gvr.Version, gvr.Group)
-
-	switch eventType {
-	case watch.Added:
-		// Adding is idempotent. A freshly (re)established CRD watch re-lists every
-		// existing CRD as ADDED, so registering unconditionally would accumulate
-		// duplicate pipeline configs - which in turn register duplicate informer
-		// event handlers and double-publish every resource. Only register (and
-		// resync for) resources we are not already watching. A CRD named in the
-		// watch-list blacklist is never registered.
-		if pipelines.Contains(name) || slices.Contains(h.BlackList, name) {
-			return false, nil
-		}
-		pipelines = pipelines.Add(config.PipelineConfig{
-			Name:      name,
-			PublishTo: config.DefaultPublishingSubject,
-			// Dynamically discovered CRD pipelines watch the canonical default
-			// event set; keep them sourced from one place to avoid drift.
-			Events: config.DefaultEvents,
-		})
-	case watch.Deleted:
-		if !pipelines.Contains(name) {
-			return false, nil
-		}
-		pipelines = pipelines.Delete(config.PipelineConfig{Name: name})
-	default:
-		// MODIFIED, BOOKMARK, ERROR: the watched-resource set is unchanged, so
-		// there is nothing to persist and no reason to resync.
+	pipelines, changed := reconcileCRDPipeline(
+		existing[config.GlobalResourceKey],
+		eventType,
+		gvr,
+		h.BlackList,
+	)
+	if !changed {
 		return false, nil
 	}
 
@@ -680,6 +678,86 @@ func (h *Handler) updatePipelineConfig(
 		return false, err
 	}
 	return true, nil
+}
+
+func reconcileCRDPipeline(
+	pipelines config.PipelineConfigs,
+	eventType watch.EventType,
+	gvr *schema.GroupVersionResource,
+	blackList []string,
+) (config.PipelineConfigs, bool) {
+	switch eventType {
+	case watch.Added, watch.Modified:
+		targetName := ""
+		if gvr.Version != "" {
+			targetName = fmt.Sprintf("%s.%s.%s", gvr.Resource, gvr.Version, gvr.Group)
+		}
+		return syncCRDPipeline(pipelines, gvr, targetName, blackList)
+	case watch.Deleted:
+		return deleteCRDPipelines(pipelines, gvr)
+	default:
+		// BOOKMARK, ERROR: the watched-resource set is unchanged, so
+		// there is nothing to persist and no reason to resync.
+		return pipelines, false
+	}
+}
+
+func sameCRDIdentity(pipelineName string, gvr *schema.GroupVersionResource) bool {
+	parsed, _ := schema.ParseResourceArg(pipelineName)
+	return parsed != nil && parsed.Group == gvr.Group && parsed.Resource == gvr.Resource
+}
+
+func deleteCRDPipelines(
+	pipelines config.PipelineConfigs,
+	gvr *schema.GroupVersionResource,
+) (config.PipelineConfigs, bool) {
+	kept := make(config.PipelineConfigs, 0, len(pipelines))
+	changed := false
+	for _, p := range pipelines {
+		if sameCRDIdentity(p.Name, gvr) {
+			changed = true
+			continue
+		}
+		kept = append(kept, p)
+	}
+	return kept, changed
+}
+
+func syncCRDPipeline(
+	pipelines config.PipelineConfigs,
+	gvr *schema.GroupVersionResource,
+	targetName string,
+	blackList []string,
+) (config.PipelineConfigs, bool) {
+	kept := make(config.PipelineConfigs, 0, len(pipelines)+1)
+	changed := false
+	hasTarget := false
+
+	for _, p := range pipelines {
+		if sameCRDIdentity(p.Name, gvr) {
+			if targetName != "" && p.Name == targetName && !hasTarget {
+				hasTarget = true
+				kept = append(kept, p)
+				continue
+			}
+			changed = true
+			continue
+		}
+		kept = append(kept, p)
+	}
+
+	if targetName != "" && !hasTarget && !slices.Contains(blackList, targetName) {
+		kept = append(kept, config.PipelineConfig{
+			Name:      targetName,
+			PublishTo: config.DefaultPublishingSubject,
+			// Dynamically discovered CRD pipelines watch the canonical default
+			// event set; keep them sourced from one place to avoid drift.
+			Events: config.DefaultEvents,
+		})
+		changed = true
+	}
+
+	return kept, changed
 }
 
 // TODO: move this to meshkit
@@ -705,21 +783,29 @@ func splitIntoMultipleSlices(s []model.KubernetesResource, maxItmsPerSlice int) 
 	return result
 }
 
-// TODO: this is temp fix, original is here
-// https://github.com/meshery/meshkit/blob/master/utils/kubernetes/crd.go#L49C6-L49C30
-// it is panics if crd.Spec.Versions is empty
-func tmpGetGVRForCustomResources(crd *kubernetes.CRDItem) *schema.GroupVersionResource {
-	if crd == nil {
+// resolveCRDGVR extracts a GroupVersionResource from a CRD watch payload
+// according to the apiextensions.k8s.io/v1 CRD schema. Both spec.group and
+// spec.names.plural must be present to identify the CRD; Version is populated
+// with the first served version name, or left empty when no served version
+// exists so callers can still remove stale pipelines for that (group, plural).
+func resolveCRDGVR(crd *crdEventObject) *schema.GroupVersionResource {
+	if crd == nil || crd.Spec.Group == "" || crd.Spec.Names.Plural == "" {
 		return nil
-	}
-
-	if len(crd.Spec.Versions) > 0 {
-		return kubernetes.GetGVRForCustomResources(crd)
 	}
 
 	return &schema.GroupVersionResource{
 		Group:    crd.Spec.Group,
-		Version:  "",
-		Resource: crd.Spec.Names.ResourceName,
+		Version:  selectCRDVersion(crd.Spec.Versions),
+		Resource: crd.Spec.Names.Plural,
 	}
+}
+
+func selectCRDVersion(versions []crdVersionSpec) string {
+	for _, v := range versions {
+		if v.Name == "" || (v.Served != nil && !*v.Served) {
+			continue
+		}
+		return v.Name
+	}
+	return ""
 }

@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/meshery/meshkit/logger"
+	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/myntra/pipeline"
 	"github.com/sirupsen/logrus"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -109,5 +110,42 @@ func TestStartInformersExec_ClosedStopChan(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Exec blocked on a closed stopChan; WaitForCacheSync must unblock on stop")
+	}
+}
+
+func TestRegisterInformerExec_Validation(t *testing.T) {
+	log := newTestLogger(t)
+	factory, _ := newSeededFactory(t)
+
+	tests := []struct {
+		name     string
+		resource string
+		wantErr  bool
+	}{
+		{name: "valid core resource with empty group", resource: "secrets.v1.", wantErr: false},
+		{name: "valid grouped resource", resource: "widgets.v1.meshsync.test", wantErr: false},
+		{name: "empty resource arg", resource: "", wantErr: true},
+		{name: "missing version segment", resource: "widgets..meshsync.test", wantErr: true},
+		{name: "missing resource segment", resource: ".v1.meshsync.test", wantErr: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			step := newRegisterInformerStep(
+				log,
+				factory,
+				internalconfig.PipelineConfig{Name: tc.resource},
+				nil,
+				"",
+				internalconfig.OutputFiltrationContainer{},
+			)
+			res := step.Exec(&pipeline.Request{})
+			if tc.wantErr && res.Error == nil {
+				t.Fatalf("Exec(%q) succeeded, want error for incomplete GVR", tc.resource)
+			}
+			if !tc.wantErr && res.Error != nil {
+				t.Fatalf("Exec(%q) returned unexpected error: %v", tc.resource, res.Error)
+			}
+		})
 	}
 }
