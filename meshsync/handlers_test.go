@@ -950,12 +950,14 @@ func TestPublishMeshSyncMetaUsesConfigServerVersion(t *testing.T) {
 		t.Fatalf("logger.New: %v", err)
 	}
 
-	makeHandler := func(seededVersion string) (*Handler, *metaCaptureBroker) {
+	makeHandler := func(seededVersion string, rawServerJSON string) (*Handler, *metaCaptureBroker) {
 		cfg, err := configprovider.NewInMem(configprovider.Options{})
 		if err != nil {
 			t.Fatalf("NewInMem: %v", err)
 		}
-		if seededVersion != "" {
+		if rawServerJSON != "" {
+			cfg.SetKey(config.ServerKey, rawServerJSON)
+		} else if seededVersion != "" {
 			if err := cfg.SetObject(config.ServerKey, map[string]string{"version": seededVersion}); err != nil {
 				t.Fatalf("SetObject: %v", err)
 			}
@@ -968,13 +970,15 @@ func TestPublishMeshSyncMetaUsesConfigServerVersion(t *testing.T) {
 		}, br
 	}
 
-	h1, br1 := makeHandler("v1.2.3")
-	h2, br2 := makeHandler("v9.9.9")
-	hFallback, brFallback := makeHandler("")
+	h1, br1 := makeHandler("v1.2.3", "")
+	h2, br2 := makeHandler("v9.9.9", "")
+	hFallback, brFallback := makeHandler("", "")
+	hMalformed, brMalformed := makeHandler("", "{invalid")
 
 	h1.publishMeshSyncMeta()
 	h2.publishMeshSyncMeta()
 	hFallback.publishMeshSyncMeta()
+	hMalformed.publishMeshSyncMeta()
 
 	for name, tc := range map[string]struct {
 		br   *metaCaptureBroker
@@ -983,6 +987,7 @@ func TestPublishMeshSyncMetaUsesConfigServerVersion(t *testing.T) {
 		"first run config version":  {br: br1, want: "v1.2.3"},
 		"second run config version": {br: br2, want: "v9.9.9"},
 		"default fallback version":  {br: brFallback, want: config.Server["version"]},
+		"malformed config fallback": {br: brMalformed, want: config.Server["version"]},
 	} {
 		t.Run(name, func(t *testing.T) {
 			if tc.br.subject != "meshsync-meta" {

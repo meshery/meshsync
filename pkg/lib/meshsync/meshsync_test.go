@@ -227,21 +227,20 @@ func snapshotStartupGlobals() startupConfigSnapshot {
 	}
 }
 
-func waitForBarrier(t *testing.T, wg *sync.WaitGroup, timeout time.Duration, onTimeout func(), msg string) {
+func awaitN[T any](t *testing.T, ch <-chan T, count int, timeout time.Duration, msg string) []T {
 	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(timeout):
-		if onTimeout != nil {
-			onTimeout()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	items := make([]T, 0, count)
+	for range count {
+		select {
+		case item := <-ch:
+			items = append(items, item)
+		case <-timer.C:
+			t.Fatal(msg)
 		}
-		t.Fatal(msg)
 	}
+	return items
 }
 
 func TestConcurrentEmbeddedRunsDoNotRaceOnStartupConfig(t *testing.T) {
@@ -254,14 +253,13 @@ func TestConcurrentEmbeddedRunsDoNotRaceOnStartupConfig(t *testing.T) {
 
 	orig := snapshotStartupGlobals()
 
-	var arrived sync.WaitGroup
-	arrived.Add(workers)
+	arrived := make(chan struct{}, workers)
 	release := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(closeRelease)
 
-	var errsMu sync.Mutex
-	errs := make([]error, 0, workers)
-	var done sync.WaitGroup
-	done.Add(workers)
+	errsCh := make(chan error, workers)
 
 	for i := range workers {
 		var crdHits atomic.Int32
@@ -269,10 +267,12 @@ func TestConcurrentEmbeddedRunsDoNotRaceOnStartupConfig(t *testing.T) {
 			// determineUseCRDFlag fetches the CRD once, then getMeshsyncCRDConfigs
 			// fetches it again right before Run enters startup config setup.
 			if crdHits.Add(1) == 2 {
-				arrived.Done()
+				arrived <- struct{}{}
+				timer := time.NewTimer(5 * time.Second)
+				defer timer.Stop()
 				select {
 				case <-release:
-				case <-time.After(5 * time.Second):
+				case <-timer.C:
 				}
 			}
 		})
@@ -282,8 +282,7 @@ func TestConcurrentEmbeddedRunsDoNotRaceOnStartupConfig(t *testing.T) {
 		version := fmt.Sprintf("v0.0.%d", i+1)
 
 		go func() {
-			defer done.Done()
-			err := Run(
+			errsCh <- Run(
 				log,
 				WithPlatform(unregistered),
 				WithOutputMode(config.OutputModeBroker),
@@ -292,15 +291,12 @@ func TestConcurrentEmbeddedRunsDoNotRaceOnStartupConfig(t *testing.T) {
 				WithKubeConfig(kubeCfg),
 				WithVersion(version),
 			)
-			errsMu.Lock()
-			errs = append(errs, err)
-			errsMu.Unlock()
 		}()
 	}
 
-	waitForBarrier(t, &arrived, 5*time.Second, func() { close(release) }, "timed out waiting for concurrent Run calls to reach CRD lookup")
-	close(release)
-	waitForBarrier(t, &done, 10*time.Second, nil, "timed out waiting for concurrent Run calls to finish")
+	awaitN(t, arrived, workers, 5*time.Second, "timed out waiting for concurrent Run calls to reach CRD lookup")
+	closeRelease()
+	errs := awaitN(t, errsCh, workers, 10*time.Second, "timed out waiting for concurrent Run calls to finish")
 
 	require.Len(t, errs, workers)
 	for _, err := range errs {
