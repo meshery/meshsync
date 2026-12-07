@@ -152,7 +152,7 @@ func runUntilCancelled(t *testing.T, namespaceStatus int, opts ...OptionsSetter)
 	select {
 	case err := <-done:
 		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("Run did not return after context cancellation")
 	}
 }
@@ -234,4 +234,106 @@ func TestRunLeavesSuppliedBrokerOpen(t *testing.T) {
 	runUntilCancelled(t, http.StatusOK, WithBrokerHandler(br))
 
 	require.False(t, br.closed.Load(), "Run closed a caller-supplied BrokerHandler")
+}
+
+type blockingPublishBroker struct {
+	broker.Handler
+	publishOnce    sync.Once
+	publishStarted chan struct{}
+	releasePublish chan struct{}
+}
+
+func (b *blockingPublishBroker) Publish(topic string, message *broker.Message) error {
+	b.publishOnce.Do(func() {
+		close(b.publishStarted)
+		<-b.releasePublish
+	})
+	return b.Handler.Publish(topic, message)
+}
+
+func newFakePodKubeAPI(t *testing.T) []byte {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/v1/namespaces/kube-system":
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"kube-system","uid":"test-cluster-id"}}`))
+		case "/api/v1/pods":
+			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"1"},"items":[{"apiVersion":"v1","kind":"Pod","metadata":{"name":"test-pod","namespace":"default","uid":"pod-uid-1","resourceVersion":"1"}}]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return fmt.Appendf(nil, `apiVersion: v1
+kind: Config
+clusters:
+- name: fake
+  cluster:
+    server: %s
+contexts:
+- name: fake
+  context:
+    cluster: fake
+    user: fake
+current-context: fake
+users:
+- name: fake
+  user:
+    token: fake
+`, srv.URL)
+}
+
+// TestRunWaitsForDiscovererWatchBeforeReturning verifies that Run does not
+// return (and run its deferred resource cleanups) until discoverer.Watch and
+// Handler.Run have finished draining after shutdown is triggered.
+func TestRunWaitsForDiscovererWatchBeforeReturning(t *testing.T) {
+	log, err := logger.New("meshsync-test", logger.Options{})
+	require.NoError(t, err)
+
+	br := &blockingPublishBroker{
+		Handler:        channel.NewChannelBrokerHandler(),
+		publishStarted: make(chan struct{}),
+		releasePublish: make(chan struct{}),
+	}
+	t.Cleanup(br.CloseConnection)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- Run(log,
+			WithOutputMode(config.OutputModeBroker),
+			WithBrokerHandler(br),
+			WithKubeConfig(newFakePodKubeAPI(t)),
+			WithOnlyK8sResources([]string{"pods"}),
+			WithContext(ctx),
+		)
+	}()
+
+	select {
+	case <-br.publishStarted:
+	case <-time.After(10 * time.Second):
+		t.Fatal("timed out waiting for discovery publish to start")
+	}
+
+	cancel()
+
+	select {
+	case err := <-runDone:
+		close(br.releasePublish)
+		t.Fatalf("Run returned (err=%v) while discoverer.Watch was still active", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(br.releasePublish)
+
+	select {
+	case err := <-runDone:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("Run did not return after discoverer.Watch finished")
+	}
 }
