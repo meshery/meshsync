@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/broker/channel"
@@ -195,6 +196,180 @@ func TestStreamSessionSurvivesTerminalResizeQueue(t *testing.T) {
 	case <-serverDone:
 	case <-time.After(3 * time.Second):
 		t.Fatal("exec server handler did not return")
+	}
+}
+
+// Regression: exec output is read in 1KB chunks, and a character spanning a
+// read boundary was published as two invalid halves that JSON encoding turns
+// into two U+FFFD replacement characters.
+func TestStreamSessionKeepsUTF8CharactersWholeAcrossReads(t *testing.T) {
+	output := strings.Repeat("a", 1*KB-1) + "é ✓ 😀 done\r\n"
+
+	release := make(chan struct{})
+	serverDone := make(chan struct{})
+	h := newExecTestHarness(t, newExecSPDYHandler(t, output, release, serverDone))
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseServer)
+
+	req := model.ExecRequest{ID: "req-utf8", Namespace: "default", Name: "web-0", Container: "app"}
+	id := fmt.Sprintf("exec.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
+
+	msgCh := make(chan *broker.Message, 32)
+	if err := h.Broker.SubscribeWithChannel(id, "", msgCh); err != nil {
+		t.Fatalf("SubscribeWithChannel: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Broker.Unsubscribe(id) })
+
+	if err := h.processExecRequest(model.ExecRequests{"1": req}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+
+	if raw, wire := collectExecOutput(t, msgCh, len(output)); raw != output || wire != output {
+		t.Fatalf("exec output differs from what the container wrote")
+	}
+
+	stop := req
+	stop.Stop = true
+	if err := h.processExecRequest(model.ExecRequests{"stop": stop}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("stop session: %v", err)
+	}
+	waitForSessionAbsent(t, h, id)
+
+	releaseServer()
+	select {
+	case <-serverDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("exec server handler did not return")
+	}
+}
+
+// collectExecOutput receives exec output messages until they carry wantBytes,
+// checking that each is valid UTF-8. It returns the output as published and as
+// a NATS consumer decodes it from JSON.
+func collectExecOutput(t *testing.T, msgCh <-chan *broker.Message, wantBytes int) (raw, wire string) {
+	t.Helper()
+	var rawText, wireText strings.Builder
+	deadline := time.After(3 * time.Second)
+	for rawText.Len() < wantBytes {
+		select {
+		case msg := <-msgCh:
+			out, ok := msg.Object.(string)
+			if msg.ObjectType != broker.ExecOutputObject || !ok {
+				t.Fatalf("unexpected message %v %#v", msg.ObjectType, msg.Object)
+			}
+			if !utf8.ValidString(out) {
+				t.Fatalf("published invalid UTF-8 ending in % x", []byte(out[max(0, len(out)-3):]))
+			}
+			rawText.WriteString(out)
+			wireText.WriteString(decodeWireText(t, msg))
+		case <-deadline:
+			t.Fatalf("timed out after %d of %d bytes", rawText.Len(), wantBytes)
+		}
+	}
+	return rawText.String(), wireText.String()
+}
+
+// Regression: an incomplete UTF-8 sequence held back at the end of the output
+// is published when the session is stopped, not discarded. The fake API server
+// keeps the stream open until released (after the stop), so the stream cannot
+// end on its own: the held byte can only come from the stop's teardown.
+func TestStreamSessionPublishesHeldBytesOnStop(t *testing.T) {
+	release := make(chan struct{})
+	serverDone := make(chan struct{})
+	h := newExecTestHarness(t, newExecSPDYHandler(t, "ok\xc3", release, serverDone))
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseServer)
+
+	req := model.ExecRequest{ID: "req-held", Namespace: "default", Name: "web-0", Container: "app"}
+	id := fmt.Sprintf("exec.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
+
+	msgCh := make(chan *broker.Message, 32)
+	if err := h.Broker.SubscribeWithChannel(id, "", msgCh); err != nil {
+		t.Fatalf("SubscribeWithChannel: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Broker.Unsubscribe(id) })
+
+	if err := h.processExecRequest(model.ExecRequests{"1": req}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+
+	if out := receiveExecOutput(t, msgCh); out != "ok" {
+		t.Fatalf("first output = %q, want %q", out, "ok")
+	}
+	// While the session runs, the incomplete byte must stay held back.
+	expectNoExecOutput(t, msgCh, 200*time.Millisecond)
+	if _, ok := h.getSession(id); !ok {
+		t.Fatal("session ended before the stop request")
+	}
+
+	stop := req
+	stop.Stop = true
+	if err := h.processExecRequest(model.ExecRequests{"stop": stop}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("stop session: %v", err)
+	}
+	if out := receiveExecOutputSkippingErrors(t, msgCh); out != "\xc3" {
+		t.Fatalf("output published on stop = %q, want %q", out, "\xc3")
+	}
+	waitForSessionAbsent(t, h, id)
+
+	releaseServer()
+	select {
+	case <-serverDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("exec server handler did not return")
+	}
+}
+
+// receiveExecOutput returns the next exec output message's text.
+func receiveExecOutput(t *testing.T, msgCh <-chan *broker.Message) string {
+	t.Helper()
+	select {
+	case msg := <-msgCh:
+		out, ok := msg.Object.(string)
+		if msg.ObjectType != broker.ExecOutputObject || !ok {
+			t.Fatalf("unexpected message %v %#v", msg.ObjectType, msg.Object)
+		}
+		return out
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for exec output")
+		return ""
+	}
+}
+
+// receiveExecOutputSkippingErrors returns the next exec output message's text,
+// skipping ErrorObject messages: on stop the TTY goroutine publishes the
+// cancelled stream's error ("context canceled") on the same subject, in no fixed
+// order relative to the output flushed during teardown.
+func receiveExecOutputSkippingErrors(t *testing.T, msgCh <-chan *broker.Message) string {
+	t.Helper()
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case msg := <-msgCh:
+			if msg.ObjectType == broker.ErrorObject {
+				continue
+			}
+			out, ok := msg.Object.(string)
+			if msg.ObjectType != broker.ExecOutputObject || !ok {
+				t.Fatalf("unexpected message %v %#v", msg.ObjectType, msg.Object)
+			}
+			return out
+		case <-deadline:
+			t.Fatal("timed out waiting for exec output")
+			return ""
+		}
+	}
+}
+
+// expectNoExecOutput fails if a message arrives within d.
+func expectNoExecOutput(t *testing.T, msgCh <-chan *broker.Message, d time.Duration) {
+	t.Helper()
+	select {
+	case msg := <-msgCh:
+		t.Fatalf("unexpected message before stop: %v %q", msg.ObjectType, msg.Object)
+	case <-time.After(d):
 	}
 }
 

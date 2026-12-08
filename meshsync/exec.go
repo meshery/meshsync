@@ -294,28 +294,18 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 	// TTY stdout streaming Goroutine
 	go func() {
 		defer childWg.Done()
-		rdr := bufio.NewReader(getStdout)
-		// Reused across iterations: string(data[:n]) copies the bytes on publish,
-		// so a single buffer is safe and avoids a 1KB allocation per read.
-		data := make([]byte, 1*KB)
-		for {
-			n, err := rdr.Read(data)
-			if n > 0 {
-				// Publish only the bytes actually read to avoid emitting the
-				// unused trailing NUL padding of the buffer.
-				if pubErr := h.Broker.Publish(id, &broker.Message{
-					ObjectType: broker.ExecOutputObject,
-					Object:     string(data[:n]),
-				}); pubErr != nil {
-					h.Log.Error(ErrExecTerminal(pubErr))
-				}
+		// forwardChunks keeps UTF-8 characters whole across 1KB reads. EOF or a
+		// closed pipe (session terminated) ends the reader, so its error is not
+		// logged. No cleanup on EOF alone as it can be a false positive
+		// mid-session.
+		_ = forwardChunks(bufio.NewReader(getStdout), 1*KB, func(out string) {
+			if pubErr := h.Broker.Publish(id, &broker.Message{
+				ObjectType: broker.ExecOutputObject,
+				Object:     out,
+			}); pubErr != nil {
+				h.Log.Error(ErrExecTerminal(pubErr))
 			}
-			if err != nil {
-				// EOF or a closed pipe (session terminated) ends the reader. No
-				// cleanup on EOF alone as it can be a false positive mid-session.
-				return
-			}
-		}
+		})
 	}()
 
 	for {
