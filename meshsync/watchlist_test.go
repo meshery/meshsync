@@ -1,0 +1,402 @@
+package meshsync
+
+import (
+	"fmt"
+	"slices"
+	"sync"
+	"testing"
+	"time"
+
+	configprovider "github.com/meshery/meshkit/config/provider"
+	meshkiterrors "github.com/meshery/meshkit/errors"
+	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
+	"github.com/meshery/meshsync/internal/channels"
+	"github.com/meshery/meshsync/internal/config"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
+)
+
+const (
+	podsWhitelist         = `[{"Resource":"pods.v1.","Events":["ADDED","MODIFIED","DELETED"]}]`
+	podsAndNamespacesList = `[{"Resource":"pods.v1.","Events":["ADDED","MODIFIED","DELETED"]},{"Resource":"namespaces.v1.","Events":["ADDED","MODIFIED","DELETED"]}]`
+	testIssuerPipeline    = "issuers.v1.cert-manager.io"
+)
+
+var meshsyncGVR = schema.GroupVersionResource{Group: "meshery.io", Version: "v1alpha1", Resource: "meshsyncs"}
+
+// meshsyncCRObject builds the MeshSync custom resource with the given
+// watch-list JSON strings. A non-empty status mimics the operator's status
+// writes, which never touch spec.
+func meshsyncCRObject(whitelist, blacklist, status string) *unstructured.Unstructured {
+	obj := map[string]interface{}{
+		"apiVersion": "meshery.io/v1alpha1",
+		"kind":       "MeshSync",
+		"metadata":   map[string]interface{}{"name": "meshery-meshsync", "namespace": "meshery"},
+		"spec": map[string]interface{}{
+			"watch-list": map[string]interface{}{
+				"data": map[string]interface{}{
+					"whitelist": whitelist,
+					"blacklist": blacklist,
+				},
+			},
+		},
+	}
+	if status != "" {
+		obj["status"] = map[string]interface{}{"publishing-to": status}
+	}
+	return &unstructured.Unstructured{Object: obj}
+}
+
+func parseCR(t *testing.T, cr *unstructured.Unstructured) *config.MeshsyncConfig {
+	t.Helper()
+	cfg, err := config.ParseMeshsyncCR(cr)
+	if err != nil {
+		t.Fatalf("ParseMeshsyncCR: %v", err)
+	}
+	return cfg
+}
+
+// newWatchListTestHandler returns a Handler whose ResourcesKey and watch-list
+// are what Run would have seeded from the given startup CR config.
+func newWatchListTestHandler(t *testing.T, startup *config.MeshsyncConfig) *Handler {
+	t.Helper()
+	cfg, err := configprovider.NewInMem(configprovider.Options{})
+	if err != nil {
+		t.Fatalf("failed to create in-mem config: %v", err)
+	}
+	seed := config.Pipelines
+	if startup != nil {
+		seed = startup.Pipelines
+	}
+	if err := cfg.SetObject(config.ResourcesKey, seed); err != nil {
+		t.Fatalf("failed to seed resources: %v", err)
+	}
+	// A non-nil Stop channel makes the resync send block until the test
+	// receives it; with none, ReSyncInformerWithStop drops the signal when the
+	// receiver is not ready yet.
+	stopCh := channels.NewStopChannel()
+	t.Cleanup(func() { close(stopCh) })
+	h := &Handler{
+		Config: cfg,
+		Log:    testLogger(t),
+		channelPool: map[string]channels.GenericChannel{
+			channels.ReSync: channels.NewReSyncChannel(),
+			channels.Stop:   stopCh,
+		},
+	}
+	if startup != nil {
+		h.BlackList = startup.BlackList
+	}
+	h.SetWatchList(startup)
+	return h
+}
+
+func allPipelineNames(t *testing.T, h *Handler) []string {
+	t.Helper()
+	existing := make(map[string]config.PipelineConfigs)
+	if err := h.Config.GetObject(config.ResourcesKey, &existing); err != nil {
+		t.Fatalf("GetObject: %v", err)
+	}
+	names := make([]string, 0)
+	for _, pipelines := range existing {
+		for _, p := range pipelines {
+			names = append(names, p.Name)
+		}
+	}
+	slices.Sort(names)
+	return names
+}
+
+// assertWatched checks that every pipeline in watched is configured and none in
+// unwatched is.
+func assertWatched(t *testing.T, h *Handler, when string, watched, unwatched []string) {
+	t.Helper()
+	names := allPipelineNames(t, h)
+	for _, name := range watched {
+		if !slices.Contains(names, name) {
+			t.Errorf("%s: %s is not watched; pipelines = %v", when, name, names)
+		}
+	}
+	for _, name := range unwatched {
+		if slices.Contains(names, name) {
+			t.Errorf("%s: %s is watched but should not be", when, name)
+		}
+	}
+}
+
+// crResyncSignaled runs handleMeshsyncCREvent and reports whether it requested
+// an informer resync, plus the error it returned.
+func crResyncSignaled(t *testing.T, h *Handler, event watch.Event) (bool, error) {
+	t.Helper()
+	var err error
+	done := make(chan struct{})
+	go func() {
+		err = h.handleMeshsyncCREvent(event)
+		close(done)
+	}()
+
+	resyncCh := h.channelPool[channels.ReSync].(channels.ReSyncChannel)
+	select {
+	case <-resyncCh:
+		<-done
+		return true, err
+	case <-done:
+		return false, err
+	case <-time.After(2 * time.Second):
+		t.Fatal("handleMeshsyncCREvent did not complete in time")
+		return false, nil
+	}
+}
+
+// TestHandleMeshsyncCREvent checks that only a real watch-list change rewrites
+// the discovery config and resyncs; replays, status writes, invalid
+// watch-lists and a deleted CR all leave the running config alone.
+func TestHandleMeshsyncCREvent(t *testing.T) {
+	pods := meshsyncCRObject(podsWhitelist, "", "")
+	podsNames := []string{"pods.v1."}
+
+	tests := []struct {
+		name       string
+		startup    *unstructured.Unstructured
+		event      watch.Event
+		wantResync bool
+		wantNames  []string
+	}{
+		{
+			name:       "added replay of the same watch-list",
+			startup:    pods,
+			event:      watch.Event{Type: watch.Added, Object: meshsyncCRObject(podsWhitelist, "", "")},
+			wantResync: false,
+			wantNames:  podsNames,
+		},
+		{
+			name:       "status-only update",
+			startup:    pods,
+			event:      watch.Event{Type: watch.Modified, Object: meshsyncCRObject(podsWhitelist, "", "meshery-broker")},
+			wantResync: false,
+			wantNames:  podsNames,
+		},
+		{
+			name:       "whitelist change",
+			startup:    pods,
+			event:      watch.Event{Type: watch.Modified, Object: meshsyncCRObject(podsAndNamespacesList, "", "")},
+			wantResync: true,
+			wantNames:  []string{"namespaces.v1.", "pods.v1."},
+		},
+		{
+			name:       "malformed watch-list keeps the running config",
+			startup:    pods,
+			event:      watch.Event{Type: watch.Modified, Object: meshsyncCRObject(`[{"Resource":`, "", "")},
+			wantResync: false,
+			wantNames:  podsNames,
+		},
+		{
+			name:       "whitelist and blacklist both set keeps the running config",
+			startup:    pods,
+			event:      watch.Event{Type: watch.Modified, Object: meshsyncCRObject(podsAndNamespacesList, `["secrets.v1."]`, "")},
+			wantResync: false,
+			wantNames:  podsNames,
+		},
+		{
+			name:       "deleted cr keeps the running config",
+			startup:    pods,
+			event:      watch.Event{Type: watch.Deleted, Object: meshsyncCRObject(podsAndNamespacesList, "", "")},
+			wantResync: false,
+			wantNames:  podsNames,
+		},
+		{
+			name:       "first valid watch-list applies when none was read at startup",
+			startup:    nil,
+			event:      watch.Event{Type: watch.Added, Object: meshsyncCRObject(podsWhitelist, "", "")},
+			wantResync: true,
+			wantNames:  podsNames,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var startup *config.MeshsyncConfig
+			if tc.startup != nil {
+				startup = parseCR(t, tc.startup)
+			}
+			h := newWatchListTestHandler(t, startup)
+
+			resynced, err := crResyncSignaled(t, h, tc.event)
+			if err != nil {
+				t.Fatalf("handleMeshsyncCREvent() error = %v", err)
+			}
+			if resynced != tc.wantResync {
+				t.Errorf("resync signaled = %v, want %v", resynced, tc.wantResync)
+			}
+			if got := allPipelineNames(t, h); !slices.Equal(got, tc.wantNames) {
+				t.Errorf("pipelines = %v, want %v", got, tc.wantNames)
+			}
+		})
+	}
+}
+
+// TestHandleMeshsyncCREventWatchError checks that a watch ERROR event, such as
+// 410 Gone, ends the iteration so the watch is re-established.
+func TestHandleMeshsyncCREventWatchError(t *testing.T) {
+	h := newWatchListTestHandler(t, nil)
+	gone := apierrors.NewResourceExpired("too old resource version")
+	status := gone.Status()
+
+	err := h.handleMeshsyncCREvent(watch.Event{Type: watch.Error, Object: &status})
+	if err == nil {
+		t.Fatal("handleMeshsyncCREvent() error = nil, want an error")
+	}
+	if got := meshkiterrors.GetCode(err); got != ErrWatchMeshsyncCRCode {
+		t.Errorf("error code = %q, want %q", got, ErrWatchMeshsyncCRCode)
+	}
+}
+
+// TestApplyWatchListKeepsRuntimeCRDs checks that a reload keeps the CRDs the
+// CRD watch registered at runtime, drops the ones the new blacklist names, and
+// registers ones the new blacklist no longer names.
+func TestApplyWatchListKeepsRuntimeCRDs(t *testing.T) {
+	startup := parseCR(t, meshsyncCRObject("", fmt.Sprintf(`[%q]`, testIssuerPipeline), ""))
+	h := newWatchListTestHandler(t, startup)
+
+	issuerGVR := &schema.GroupVersionResource{Group: testCRDGroup, Version: testCRDVersion, Resource: "issuers"}
+	for _, gvr := range []*schema.GroupVersionResource{testCRDGVR(), issuerGVR} {
+		if _, err := h.updatePipelineConfig(watch.Added, gvr); err != nil {
+			t.Fatalf("updatePipelineConfig: %v", err)
+		}
+	}
+	assertWatched(t, h, "before reload", []string{testCRDPipeline}, []string{testIssuerPipeline})
+
+	// Blacklist certificates instead of issuers.
+	changed, err := h.applyWatchList(parseCR(t, meshsyncCRObject("", fmt.Sprintf(`[%q]`, testCRDPipeline), "")))
+	if err != nil || !changed {
+		t.Fatalf("applyWatchList() = %v, %v; want true, nil", changed, err)
+	}
+	assertWatched(t, h, "after reload", []string{testIssuerPipeline, "pods.v1."}, []string{testCRDPipeline})
+	if !slices.Equal(h.BlackList, []string{testCRDPipeline}) {
+		t.Errorf("BlackList = %v, want [%s]", h.BlackList, testCRDPipeline)
+	}
+}
+
+// TestConcurrentCRDEventsAndWatchListReloads runs CRD registrations and
+// watch-list reloads at the same time. Every CRD must survive: without
+// configMu a reload's write could overwrite a registration made between its
+// read and its write. Run with -race.
+func TestConcurrentCRDEventsAndWatchListReloads(t *testing.T) {
+	const crds = 50
+	h := newWatchListTestHandler(t, parseCR(t, meshsyncCRObject(podsWhitelist, "", "")))
+	lists := []*config.MeshsyncConfig{
+		parseCR(t, meshsyncCRObject(podsAndNamespacesList, "", "")),
+		parseCR(t, meshsyncCRObject(podsWhitelist, "", "")),
+	}
+
+	var wg sync.WaitGroup
+	for i := range crds {
+		wg.Go(func() {
+			gvr := &schema.GroupVersionResource{Group: "example.com", Version: "v1", Resource: fmt.Sprintf("widgets%d", i)}
+			if _, err := h.updatePipelineConfig(watch.Added, gvr); err != nil {
+				t.Errorf("updatePipelineConfig: %v", err)
+			}
+		})
+	}
+	wg.Go(func() {
+		for i := range crds {
+			if _, err := h.applyWatchList(lists[i%2]); err != nil {
+				t.Errorf("applyWatchList: %v", err)
+			}
+		}
+	})
+	wg.Wait()
+
+	names := allPipelineNames(t, h)
+	for i := range crds {
+		if want := fmt.Sprintf("widgets%d.v1.example.com", i); !slices.Contains(names, want) {
+			t.Errorf("CRD pipeline %s was lost", want)
+		}
+	}
+}
+
+// TestWatchMeshsyncCR drives the watch loop end to end through a fake dynamic
+// client: it watches only the MeshSync CR, resyncs on a watch-list change and
+// stops on the stop signal.
+func TestWatchMeshsyncCR(t *testing.T) {
+	cr := meshsyncCRObject(podsWhitelist, "", "")
+	h := newWatchListTestHandler(t, parseCR(t, cr))
+	// Replace the fixture's Stop channel (closed at cleanup) with one this test
+	// closes itself to end the watch loop.
+	stopCh := channels.NewStopChannel()
+	h.channelPool[channels.Stop] = stopCh
+
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{meshsyncGVR: "MeshSyncList"},
+	)
+	fakeWatch := watch.NewFake()
+	watched := make(chan k8stesting.WatchActionImpl, 1)
+	client.PrependWatchReactor("meshsyncs", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		watched <- action.(k8stesting.WatchActionImpl)
+		return true, fakeWatch, nil
+	})
+	h.kubeClient = &mesherykube.Client{DynamicKubeClient: client}
+
+	done := make(chan struct{})
+	go func() {
+		h.WatchMeshsyncCR()
+		close(done)
+	}()
+
+	action := <-watched
+	if ns := action.GetNamespace(); ns != "meshery" {
+		t.Errorf("watch namespace = %q, want meshery", ns)
+	}
+	if sel := action.GetWatchRestrictions().Fields.String(); sel != "metadata.name=meshery-meshsync" {
+		t.Errorf("watch field selector = %q, want metadata.name=meshery-meshsync", sel)
+	}
+
+	// The replay on connect changes nothing; the edit after it must resync.
+	fakeWatch.Add(cr)
+	fakeWatch.Modify(meshsyncCRObject(podsAndNamespacesList, "", ""))
+
+	resyncCh := h.channelPool[channels.ReSync].(channels.ReSyncChannel)
+	select {
+	case <-resyncCh:
+	case <-time.After(2 * time.Second):
+		t.Fatal("no resync after a watch-list change")
+	}
+	if got := allPipelineNames(t, h); !slices.Equal(got, []string{"namespaces.v1.", "pods.v1."}) {
+		t.Errorf("pipelines = %v, want [namespaces.v1. pods.v1.]", got)
+	}
+
+	close(stopCh)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WatchMeshsyncCR did not stop")
+	}
+}
+
+// TestStartDiscoveryClearsStoresWhenNothingIsWatched checks that a discovery
+// run with no informers (a reload that selects no kinds) replaces the previous
+// store snapshot instead of keeping stores for kinds no longer watched.
+func TestStartDiscoveryClearsStoresWhenNothingIsWatched(t *testing.T) {
+	h := newWatchListTestHandler(t, &config.MeshsyncConfig{})
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), nil)
+	h.informer = GetDynamicInformer(h.Config, client, func(*metav1.ListOptions) {})
+	h.setStores(map[string]cache.Store{"pods.v1.": cache.NewStore(cache.MetaNamespaceKeyFunc)})
+
+	pipelineCh := make(chan struct{})
+	defer close(pipelineCh)
+	h.startDiscovery(pipelineCh)
+
+	h.storesMu.RLock()
+	defer h.storesMu.RUnlock()
+	if len(h.stores) != 0 {
+		t.Errorf("stores = %v, want none after a discovery run with no informers", h.stores)
+	}
+}

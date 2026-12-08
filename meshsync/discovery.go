@@ -46,6 +46,13 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 		return
 	}
 
+	if result.Data == nil {
+		// No informer was registered: the watch-list (or the output resource
+		// filter) selects nothing. Replace the previous snapshot so stores of
+		// kinds no longer watched are not served to informer-store requests.
+		h.setStores(map[string]cache.Store{})
+		return
+	}
 	data, ok := result.Data.(map[string]cache.Store)
 	if !ok || data == nil {
 		// handle error: type mismatch or nil

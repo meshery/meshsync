@@ -47,7 +47,19 @@ type Handler struct {
 	outputFiltration internalconfig.OutputFiltrationContainer
 
 	// BlackList is the watch-list blacklist; the CRD watch skips the CRDs it names.
+	// Once Run starts, it is read and written only under configMu.
 	BlackList []string
+
+	// configMu serialises every read-modify-write of the ResourcesKey pipelines,
+	// BlackList, knownCRDs and watchList, which the CRD watch and the MeshSync
+	// CR watch both change.
+	configMu sync.Mutex
+	// knownCRDs holds the pipeline name of every CRD the CRD watch has seen,
+	// including blacklisted ones.
+	knownCRDs map[string]struct{}
+	// watchList is the MeshSync CR watch-list in effect; nil when none was
+	// read at startup.
+	watchList *internalconfig.MeshsyncConfig
 
 	// Debounce and discovery lifecycle fields
 	DebounceDuration  time.Duration

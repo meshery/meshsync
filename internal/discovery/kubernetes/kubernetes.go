@@ -33,9 +33,13 @@ type Options struct {
 
 	// BlackList is the watch-list blacklist the CRD watch honours.
 	BlackList []string
-	// WatchCRDs starts the CRD watch alongside discovery (the MeshSync CRD
-	// is present in the cluster).
+	// WatchCRDs starts the CRD watch and the MeshSync CR watch alongside
+	// discovery (the MeshSync CR was read at startup).
 	WatchCRDs bool
+	// WatchList is the MeshSync CR watch-list in effect at startup, the
+	// baseline the MeshSync CR watch compares changes against; nil when none
+	// was read.
+	WatchList *internalconfig.MeshsyncConfig
 	// ListenToRequests starts the broker request listeners (broker output
 	// mode only).
 	ListenToRequests bool
@@ -70,6 +74,7 @@ func New(opts Options) (*Discoverer, error) {
 		return nil, err
 	}
 	h.BlackList = opts.BlackList
+	h.SetWatchList(opts.WatchList)
 
 	return &Discoverer{
 		handler:          h,
@@ -99,12 +104,12 @@ func (d *Discoverer) Discover(_ context.Context, _ discovery.EmitFunc) error {
 
 // Watch runs Kubernetes discovery and blocks until it stops.
 //
-// It starts the CRD watch and the broker request listeners when enabled, then
-// runs meshsync.Handler.Run. Discovery, the CRD watch, the request listeners
-// and any exec/log-stream sessions all stop when stopCh closes or when the
-// channel pool's Stop channel closes, whichever comes first. Watch never closes
-// the pool's Stop channel, so its owner can still close it without a double
-// close. ctx is not used.
+// It starts the CRD and MeshSync CR watches and the broker request listeners
+// when enabled, then runs meshsync.Handler.Run. Discovery, both watches, the
+// request listeners and any exec/log-stream sessions all stop when stopCh
+// closes or when the channel pool's Stop channel closes, whichever comes
+// first. Watch never closes the pool's Stop channel, so its owner can still
+// close it without a double close. ctx is not used.
 func (d *Discoverer) Watch(_ context.Context, stopCh <-chan struct{}, emit discovery.EmitFunc) error {
 	d.handler.SetEmitFunc(emit)
 	// Register stopCh before any Handler goroutine starts, so every loop sees
@@ -113,6 +118,7 @@ func (d *Discoverer) Watch(_ context.Context, stopCh <-chan struct{}, emit disco
 
 	if d.watchCRDs {
 		go d.handler.WatchCRDs()
+		go d.handler.WatchMeshsyncCR()
 	}
 	var listenerDone chan struct{}
 	if d.listenToRequests {

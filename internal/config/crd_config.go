@@ -10,7 +10,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
 )
 
@@ -30,6 +32,13 @@ func GetMeshsyncCRDConfigs(dyClient dynamic.Interface) (*MeshsyncConfig, error) 
 		return nil, ErrInitConfig(err)
 	}
 
+	return ParseMeshsyncCR(crd)
+}
+
+// ParseMeshsyncCR turns a MeshSync custom resource into a MeshsyncConfig. It is
+// shared by the one-off read at startup and the MeshSync CR watch, so both
+// apply exactly the same parsing and whitelist/blacklist validation.
+func ParseMeshsyncCR(crd *unstructured.Unstructured) (*MeshsyncConfig, error) {
 	if crd == nil {
 		return nil, ErrInitConfig(errors.New("custom Resource is nil"))
 	}
@@ -68,6 +77,29 @@ func GetMeshsyncCRD(dyClient dynamic.Interface) (*unstructured.Unstructured, err
 	// initialize the group version resource to access the custom resource
 	gvr := schema.GroupVersionResource{Version: version, Group: group, Resource: resource}
 	return dyClient.Resource(gvr).Namespace(namespace).Get(context.TODO(), crName, metav1.GetOptions{})
+}
+
+// WatchMeshsyncCR opens a watch on the MeshSync custom resource alone. With no
+// resourceVersion set, the API server first replays the current object as an
+// ADDED event, so a fresh watch never starts from a stale (410 Gone) version.
+func WatchMeshsyncCR(ctx context.Context, dyClient dynamic.Interface) (watch.Interface, error) {
+	gvr := schema.GroupVersionResource{Version: version, Group: group, Resource: resource}
+	return dyClient.Resource(gvr).Namespace(namespace).Watch(ctx, metav1.ListOptions{
+		FieldSelector: fields.OneTermEqualSelector("metadata.name", crName).String(),
+	})
+}
+
+// SameWatchList reports whether two configs carry the same watch-list, i.e. the
+// same whitelist and blacklist. Pipelines and listeners are derived from or
+// unrelated to the watch-list, so they are not compared.
+func SameWatchList(a, b *MeshsyncConfig) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return slices.Equal(a.BlackList, b.BlackList) &&
+		slices.EqualFunc(a.WhiteList, b.WhiteList, func(x, y ResourceConfig) bool {
+			return x.Resource == y.Resource && slices.Equal(x.Events, y.Events)
+		})
 }
 
 func GetMeshsyncCRDConfigsLocal() (*MeshsyncConfig, error) {
