@@ -928,3 +928,74 @@ func TestNilKubeClientGuards(t *testing.T) {
 		})
 	}
 }
+
+type metaCaptureBroker struct {
+	noopBroker
+	mu       sync.Mutex
+	subject  string
+	messages []*broker.Message
+}
+
+func (b *metaCaptureBroker) Publish(subject string, msg *broker.Message) error {
+	b.mu.Lock()
+	b.subject = subject
+	b.messages = append(b.messages, msg)
+	b.mu.Unlock()
+	return b.noopBroker.Publish(subject, msg)
+}
+
+func TestPublishMeshSyncMetaUsesConfigServerVersion(t *testing.T) {
+	log, err := logger.New("test", logger.Options{Format: logger.SyslogLogFormat})
+	if err != nil {
+		t.Fatalf("logger.New: %v", err)
+	}
+
+	makeHandler := func(seededVersion string, rawServerJSON string) (*Handler, *metaCaptureBroker) {
+		cfg, err := configprovider.NewInMem(configprovider.Options{})
+		if err != nil {
+			t.Fatalf("NewInMem: %v", err)
+		}
+		if rawServerJSON != "" {
+			cfg.SetKey(config.ServerKey, rawServerJSON)
+		} else if seededVersion != "" {
+			if err := cfg.SetObject(config.ServerKey, map[string]string{"version": seededVersion}); err != nil {
+				t.Fatalf("SetObject: %v", err)
+			}
+		}
+		br := &metaCaptureBroker{}
+		return &Handler{
+			Config: cfg,
+			Log:    log,
+			Broker: br,
+		}, br
+	}
+
+	h1, br1 := makeHandler("v1.2.3", "")
+	h2, br2 := makeHandler("v9.9.9", "")
+	hFallback, brFallback := makeHandler("", "")
+	hMalformed, brMalformed := makeHandler("", "{invalid")
+
+	h1.publishMeshSyncMeta()
+	h2.publishMeshSyncMeta()
+	hFallback.publishMeshSyncMeta()
+	hMalformed.publishMeshSyncMeta()
+
+	for name, tc := range map[string]struct {
+		br   *metaCaptureBroker
+		want string
+	}{
+		"first run config version":  {br: br1, want: "v1.2.3"},
+		"second run config version": {br: br2, want: "v9.9.9"},
+		"default fallback version":  {br: brFallback, want: config.Server["version"]},
+		"malformed config fallback": {br: brMalformed, want: config.Server["version"]},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if tc.br.subject != "meshsync-meta" {
+				t.Fatalf("subject = %q, want %q", tc.br.subject, "meshsync-meta")
+			}
+			if len(tc.br.messages) != 1 || tc.br.messages[0].Object != tc.want {
+				t.Fatalf("published = %#v, want version %q", tc.br.messages, tc.want)
+			}
+		})
+	}
+}

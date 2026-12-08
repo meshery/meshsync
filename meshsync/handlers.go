@@ -413,10 +413,24 @@ func (h *Handler) handleActiveExecRequest() {
 	}
 }
 
+func (h *Handler) serverVersion() string {
+	if h.Config != nil {
+		serverCfg := make(map[string]string)
+		if err := h.Config.GetObject(config.ServerKey, &serverCfg); err != nil {
+			if h.Log != nil {
+				h.Log.Debugf("falling back to default server version: %v", err)
+			}
+		} else if serverCfg["version"] != "" {
+			return serverCfg["version"]
+		}
+	}
+	return config.Server["version"]
+}
+
 func (h *Handler) publishMeshSyncMeta() {
 	h.Log.Debug("Publishing MeshSync metadata to the subject")
 	err := h.Broker.Publish("meshsync-meta", &broker.Message{
-		Object: config.Server["version"],
+		Object: h.serverVersion(),
 	})
 	if err != nil {
 		h.Log.Error(err)

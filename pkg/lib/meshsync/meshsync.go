@@ -4,6 +4,7 @@ package meshsync
 import (
 	"context"
 	"fmt"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -78,8 +79,9 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 		return err
 	}
 
-	config.Server["version"] = options.Version
-	err = cfg.SetObject(config.ServerKey, config.Server)
+	serverCfg := maps.Clone(config.Server)
+	serverCfg["version"] = options.Version
+	err = cfg.SetObject(config.ServerKey, serverCfg)
 	if err != nil {
 		return err
 	}
@@ -90,7 +92,10 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 	// controller and can roll the Deployment to the reporter's own version.
 	// The running version is still advertised over the broker (meshsync-meta).
 
-	// pass configs from crd to default configs
+	// Keep package-level defaults immutable so concurrent embedded Run calls
+	// neither race on globals nor overwrite another cluster's watch list.
+	pipelines := config.Pipelines
+	listeners := config.Listeners
 	if crdConfigs != nil {
 		// Assign the CRD-derived pipelines whenever a config was produced, even
 		// if the watch-list filtered down to zero pipelines: an explicit
@@ -100,21 +105,21 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 		// a CRD read/parse error; in that case config.Pipelines keeps its package
 		// default, whose Events are backfilled in config's init() so it still
 		// publishes rather than silently dropping everything.
-		config.Pipelines = crdConfigs.Pipelines
+		pipelines = crdConfigs.Pipelines
 
 		if len(crdConfigs.Listeners) > 0 {
-			config.Listeners = crdConfigs.Listeners
+			listeners = crdConfigs.Listeners
 		}
 	}
 
 	cfg.SetKey(config.BrokerURL, os.Getenv("BROKER_URL"))
 
-	err = cfg.SetObject(config.ResourcesKey, config.Pipelines)
+	err = cfg.SetObject(config.ResourcesKey, pipelines)
 	if err != nil {
 		return err
 	}
 
-	err = cfg.SetObject(config.ListenersKey, config.Listeners)
+	err = cfg.SetObject(config.ListenersKey, listeners)
 	if err != nil {
 		return err
 	}
