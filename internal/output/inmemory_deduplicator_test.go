@@ -87,3 +87,14 @@ func TestInMemoryDeduplicatorWriter(t *testing.T) {
 	assert.Contains(t, uidMap, "uid-2")
 	assert.Equal(t, 2, noUIDCount)
 }
+
+func TestInMemoryDeduplicatorWriter_NilUnderlyingWriter(t *testing.T) {
+	writer := NewInMemoryDeduplicatorWriter(nil)
+	assert.NoError(t, writer.Write(model.KubernetesResource{
+		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{UID: "uid-1"},
+	}, broker.Add, config.PipelineConfig{}))
+
+	err := writer.Flush()
+	assert.Error(t, err)
+	assert.Contains(t, err.Error(), "nil underlying writer")
+}
