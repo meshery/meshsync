@@ -2,13 +2,15 @@ package meshsync
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"unicode/utf8"
 )
 
 // forwardChunks reads r until Read returns an error and hands the data to
 // publish as strings. It is the read loop shared by log streams and exec
-// output. It returns nil when r ends with io.EOF and the read error otherwise.
+// output. It returns nil when r ends with io.EOF (or an error wrapping it) and
+// the read error otherwise.
 //
 // Two rules apply:
 //
@@ -34,7 +36,7 @@ func forwardChunks(r io.Reader, size int, publish func(string)) error {
 			if s := text.flush(); s != "" {
 				publish(s)
 			}
-			if err == io.EOF {
+			if errors.Is(err, io.EOF) {
 				return nil
 			}
 			return err

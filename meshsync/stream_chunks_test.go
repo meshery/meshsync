@@ -2,6 +2,7 @@ package meshsync
 
 import (
 	"encoding/json"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -11,6 +12,10 @@ import (
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshsync/pkg/model"
 )
+
+// errWrappedEOF is io.EOF wrapped by a reader that breaks the io.Reader contract,
+// which requires a plain io.EOF.
+var errWrappedEOF = fmt.Errorf("read: %w", io.EOF)
 
 // readStep is one scripted Read result.
 type readStep struct {
@@ -70,6 +75,15 @@ func TestForwardChunksPublishesDataBeforeError(t *testing.T) {
 			name:   "data returned with io.EOF",
 			reader: iotest.DataErrReader(strings.NewReader("only-line\n")),
 			want:   []string{"only-line\n"},
+		},
+		{
+			name:   "data returned with a wrapped io.EOF",
+			reader: &scriptedReader{steps: []readStep{{data: "tail", err: errWrappedEOF}}},
+			want:   []string{"tail"},
+		},
+		{
+			name:   "wrapped io.EOF without data",
+			reader: &scriptedReader{steps: []readStep{{err: errWrappedEOF}}},
 		},
 		{
 			name:    "data returned with a read error",
@@ -230,6 +244,11 @@ func TestForwardChunksPublishesHeldBytesWhenStreamEnds(t *testing.T) {
 			steps:   []readStep{{data: "ok\xf0\x9f"}, {err: io.ErrUnexpectedEOF}},
 			want:    []string{"ok", "\xf0\x9f"},
 			wantErr: io.ErrUnexpectedEOF,
+		},
+		{
+			name:  "wrapped EOF in a separate read",
+			steps: []readStep{{data: "ok\xe2\x9c"}, {err: errWrappedEOF}},
+			want:  []string{"ok", "\xe2\x9c"},
 		},
 		{
 			// Stop and shutdown close the stream, which surfaces as a read error.
