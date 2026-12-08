@@ -4,9 +4,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/broker/channel"
@@ -161,7 +163,7 @@ func newLogStreamTestHarness(t *testing.T, releaseSecondLine <-chan struct{}) (*
 
 	var streamCount atomic.Int32
 	streamReqs := make(chan struct{}, 8)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	h, msgCh := newLogStreamServerHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		streamCount.Add(1)
 		select {
 		case streamReqs <- struct{}{}:
@@ -183,6 +185,16 @@ func newLogStreamTestHarness(t *testing.T, releaseSecondLine <-chan struct{}) (*
 		case <-r.Context().Done():
 		}
 	}))
+	return h, msgCh, &streamCount, streamReqs
+}
+
+// newLogStreamServerHarness returns a Handler whose Kubernetes client reads pod
+// logs from apiServer, and a channel receiving everything published on
+// testLogSubject.
+func newLogStreamServerHarness(t *testing.T, apiServer http.Handler) (*Handler, chan *broker.Message) {
+	t.Helper()
+
+	srv := httptest.NewServer(apiServer)
 	t.Cleanup(srv.Close)
 
 	clientset, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
@@ -208,7 +220,110 @@ func newLogStreamTestHarness(t *testing.T, releaseSecondLine <-chan struct{}) (*
 			channels.Stop: stopCh,
 		},
 	}
-	return h, msgCh, &streamCount, streamReqs
+	return h, msgCh
+}
+
+// runLogRequestToEnd serves body as a complete (non-follow) pod log, runs one
+// log request to the end of the stream, and returns the published messages.
+// With flush set the body is sent chunked and the end of the response arrives
+// later, so the client reads the data and io.EOF separately; without it the
+// body has a Content-Length and its last bytes can arrive together with io.EOF.
+func runLogRequestToEnd(t *testing.T, body string, flush bool) []*broker.Message {
+	t.Helper()
+	h, msgCh := newLogStreamServerHarness(t, completeLogServer(body, flush))
+	req := model.LogRequest{ID: "req-eof", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
+	if err := h.processLogRequest(model.LogRequests{"1": req}, config.ListenerConfig{PublishTo: testLogSubject}); err != nil {
+		t.Fatalf("processLogRequest: %v", err)
+	}
+	h.sessionsWg.Wait()
+
+	msgs := collectLogMessages(t, msgCh, len(body))
+	for _, msg := range msgs {
+		obj, ok := msg.Object.(*model.LogObject)
+		if !ok || msg.ObjectType != broker.LogStreamObject || msg.EventType != broker.Add ||
+			obj.ID != req.ID || obj.Primary != req.Name || obj.Secondary != req.Container {
+			t.Fatalf("message fields changed: %+v (object %+v)", msg, msg.Object)
+		}
+	}
+	return msgs
+}
+
+// completeLogServer serves body as a whole pod log and ends the response. With
+// flush set it sends the body first and ends the response 50ms later.
+func completeLogServer(body string, flush bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = fmt.Fprint(w, body)
+		if flush {
+			if flusher, ok := w.(http.Flusher); ok {
+				flusher.Flush()
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
+}
+
+// collectLogMessages receives log messages until they carry wantBytes of data,
+// then waits briefly to catch any unexpected extra message. The broker forwards
+// asynchronously, so the stream having ended is not enough to stop receiving.
+func collectLogMessages(t *testing.T, msgCh <-chan *broker.Message, wantBytes int) []*broker.Message {
+	t.Helper()
+	var msgs []*broker.Message
+	received := 0
+	deadline := time.After(3 * time.Second)
+	for received < wantBytes {
+		select {
+		case msg := <-msgCh:
+			msgs = append(msgs, msg)
+			if obj, ok := msg.Object.(*model.LogObject); ok {
+				received += len(obj.Data)
+			}
+		case <-deadline:
+			t.Fatalf("timed out after %d of %d bytes in %d message(s)", received, wantBytes, len(msgs))
+		}
+	}
+	select {
+	case msg := <-msgCh:
+		t.Fatalf("unexpected extra message: %+v", msg)
+	case <-time.After(100 * time.Millisecond):
+	}
+	return msgs
+}
+
+// Regression: a complete short log, whose bytes arrive together with io.EOF,
+// used to publish nothing.
+func TestStreamLogsPublishesFinalBytesReturnedWithEOF(t *testing.T) {
+	msgs := runLogRequestToEnd(t, "only-line\n", false)
+	if len(msgs) != 1 || msgs[0].Object.(*model.LogObject).Data != "only-line\n" {
+		t.Fatalf("published %d message(s), want one with %q", len(msgs), "only-line\n")
+	}
+}
+
+// Regression: a character spanning the 2000-byte read boundary used to be split
+// into two invalid halves that reached the consumer as two U+FFFD characters, and with
+// a Content-Length body the tail after the first read was lost entirely.
+func TestStreamLogsKeepsUTF8CharactersWholeAcrossReads(t *testing.T) {
+	body := strings.Repeat("a", logStreamReadSize-1) + "é line-end\nsecond line ✓ 😀\n"
+	for _, flush := range []bool{false, true} {
+		t.Run(fmt.Sprintf("flush=%v", flush), func(t *testing.T) {
+			msgs := runLogRequestToEnd(t, body, flush)
+			var raw, wire strings.Builder
+			for _, msg := range msgs {
+				data := msg.Object.(*model.LogObject).Data
+				if !utf8.ValidString(data) {
+					t.Fatalf("published invalid UTF-8 ending in % x", []byte(data[max(0, len(data)-3):]))
+				}
+				raw.WriteString(data)
+				wire.WriteString(decodeWireText(t, msg))
+			}
+			if raw.String() != body {
+				t.Fatalf("published text differs from the pod log")
+			}
+			if wire.String() != body {
+				t.Fatalf("text after JSON encoding differs from the pod log: %q", wire.String()[logStreamReadSize-5:])
+			}
+		})
+	}
 }
 
 func waitForLogIDs(t *testing.T, msgCh <-chan *broker.Message, want map[string]string) {

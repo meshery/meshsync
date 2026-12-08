@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/tools/cache"
 )
 
 func (h *Handler) getSystemChannels() (channels.StopChannel, channels.ReSyncChannel) {
@@ -114,6 +115,10 @@ func (h *Handler) Run() {
 		h.Log.Debug("Run: Final discovery goroutine completed.")
 
 		h.ShutdownInformer()
+
+		h.Log.Debug("Run: Waiting for active session goroutines to complete...")
+		h.sessionsWg.Wait()
+		h.Log.Debug("Run: Active session goroutines completed.")
 	}()
 
 	var debounceTimer *time.Timer
@@ -421,7 +426,13 @@ func (h *Handler) publishMeshSyncMeta() {
 
 func (h *Handler) listStoreObjects() []model.KubernetesResource {
 	objects := make([]interface{}, 0)
+	h.storesMu.RLock()
+	stores := make([]cache.Store, 0, len(h.stores))
 	for _, v := range h.stores {
+		stores = append(stores, v)
+	}
+	h.storesMu.RUnlock()
+	for _, v := range stores {
 		objects = append(objects, v.List()...)
 	}
 	parsedObjects := make([]model.KubernetesResource, 0)

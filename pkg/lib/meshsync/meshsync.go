@@ -33,7 +33,7 @@ import (
 //
 //nolint:cyclop
 func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
-	options := DefautOptions
+	options := startingOptions()
 	for _, setOptions := range optsSetters {
 		// test case: "output mode channel: must not fail when has nil in options setter"
 		if setOptions != nil {
@@ -258,7 +258,9 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 
 	// Start the main meshsync run
 	stopCh := chPool[channels.Stop].(channels.StopChannel)
+	watchDone := make(chan struct{})
 	go func() {
+		defer close(watchDone)
 		if errWatch := discoverer.Watch(
 			options.Context,
 			stopCh,
@@ -279,6 +281,7 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 	// as there are many goroutines which wait for channels.Stop to be closed to stop their execution
 	close(stopCh)
 	discoverer.Shutdown()
+	<-watchDone
 	log.Info("meshsync: shutting down")
 
 	return nil

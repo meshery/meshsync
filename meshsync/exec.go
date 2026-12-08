@@ -16,7 +16,6 @@ package meshsync
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -104,6 +103,12 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 			// A session for this id is already running.
 			continue
 		}
+		if !h.trackSession(func() {
+			h.streamSession(id, req, cfg)
+		}) {
+			h.deleteSession(id)
+			continue
+		}
 		h.Log.Debug("Starting session")
 
 		err := h.Broker.Publish("active_sessions.exec", &broker.Message{
@@ -113,13 +118,14 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 		if err != nil {
 			h.Log.Error(ErrGetObject(err))
 		}
-		go h.streamSession(id, req, cfg)
 	}
 
 	return nil
 }
 func (h *Handler) processActiveExecRequest() error {
-	go h.streamChannelPool()
+	h.streamChannelPoolOnce.Do(func() {
+		h.trackSession(h.streamChannelPool)
+	})
 
 	return nil
 }
@@ -134,31 +140,33 @@ func (h *Handler) getActiveChannels() []*string {
 }
 
 func (h *Handler) streamChannelPool() {
-	go func() {
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
+	interval := h.poolTickerInterval
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 
-		publish := func() {
-			err := h.Broker.Publish("active_sessions.exec", &broker.Message{
-				ObjectType: broker.ActiveExecObject,
-				Object:     h.getActiveChannels(),
-			})
-			if err != nil {
-				h.Log.Error(ErrGetObject(err))
-			}
+	publish := func() {
+		err := h.Broker.Publish("active_sessions.exec", &broker.Message{
+			ObjectType: broker.ActiveExecObject,
+			Object:     h.getActiveChannels(),
+		})
+		if err != nil {
+			h.Log.Error(ErrGetObject(err))
 		}
+	}
 
-	loop:
-		for {
-			select {
-			case <-h.stopSignal():
-				break loop
-			case <-ticker.C:
-				publish()
-			}
+loop:
+	for {
+		select {
+		case <-h.stopSignal():
+			break loop
+		case <-ticker.C:
+			publish()
 		}
-		h.Log.Debug("Stopping streamChannelPool")
-	}()
+	}
+	h.Log.Debug("Stopping streamChannelPool")
 }
 
 // streamSession wires up one exec session: its input subscription and teardown,
@@ -214,6 +222,10 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 			h.deleteSession(id)
 		})
 	}
+	var childWg sync.WaitGroup
+	childWg.Add(2)
+	defer childWg.Wait()
+
 	defer terminate()
 
 	if err := h.Broker.SubscribeWithChannel(inputSubject, generateID(), subCh); err != nil {
@@ -229,8 +241,13 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 	}
 	sizeQueue := newTerminalSizeQueueAdapter(t.MonitorSize(t.GetSize()))
 
+	ctx, cancel := h.stopContext()
+	defer cancel()
+
 	// TTY request GoRoutine
 	go func() {
+		defer childWg.Done()
+
 		defer terminate()
 
 		fn := func() error {
@@ -253,7 +270,7 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 				return postErr
 			}
 
-			return exec.StreamWithContext(context.TODO(), remotecommand.StreamOptions{
+			return exec.StreamWithContext(ctx, remotecommand.StreamOptions{
 				Stdin:             stdin,
 				Stdout:            stdout,
 				Stderr:            stdout,
@@ -276,28 +293,19 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 
 	// TTY stdout streaming Goroutine
 	go func() {
-		rdr := bufio.NewReader(getStdout)
-		// Reused across iterations: string(data[:n]) copies the bytes on publish,
-		// so a single buffer is safe and avoids a 1KB allocation per read.
-		data := make([]byte, 1*KB)
-		for {
-			n, err := rdr.Read(data)
-			if n > 0 {
-				// Publish only the bytes actually read to avoid emitting the
-				// unused trailing NUL padding of the buffer.
-				if pubErr := h.Broker.Publish(id, &broker.Message{
-					ObjectType: broker.ExecOutputObject,
-					Object:     string(data[:n]),
-				}); pubErr != nil {
-					h.Log.Error(ErrExecTerminal(pubErr))
-				}
+		defer childWg.Done()
+		// forwardChunks keeps UTF-8 characters whole across 1KB reads. EOF or a
+		// closed pipe (session terminated) ends the reader, so its error is not
+		// logged. No cleanup on EOF alone as it can be a false positive
+		// mid-session.
+		_ = forwardChunks(bufio.NewReader(getStdout), 1*KB, func(out string) {
+			if pubErr := h.Broker.Publish(id, &broker.Message{
+				ObjectType: broker.ExecOutputObject,
+				Object:     out,
+			}); pubErr != nil {
+				h.Log.Error(ErrExecTerminal(pubErr))
 			}
-			if err != nil {
-				// EOF or a closed pipe (session terminated) ends the reader. No
-				// cleanup on EOF alone as it can be a false positive mid-session.
-				return
-			}
-		}
+		})
 	}()
 
 	for {

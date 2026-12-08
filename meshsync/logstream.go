@@ -1,7 +1,6 @@
 package meshsync
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -39,7 +38,11 @@ func (h *Handler) processLogRequest(obj interface{}, cfg config.ListenerConfig) 
 			continue
 		}
 		if _, created := h.addSession(id); created {
-			go h.streamLogs(id, req, cfg)
+			if !h.trackSession(func() {
+				h.streamLogs(id, req, cfg)
+			}) {
+				h.deleteSession(id)
+			}
 		}
 	}
 
@@ -58,7 +61,10 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 		return
 	}
 
-	resp, err := h.kubeClient.KubeClient.CoreV1().Pods(req.Namespace).GetLogs(req.Name, podLogOptions(req)).Stream(context.TODO())
+	ctx, cancel := h.stopContext()
+	defer cancel()
+
+	resp, err := h.kubeClient.KubeClient.CoreV1().Pods(req.Namespace).GetLogs(req.Name, podLogOptions(req)).Stream(ctx)
 	if err != nil {
 		h.Log.Error(ErrLogStream(err))
 		return
@@ -68,27 +74,21 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 	// done unblocks the waiter goroutine when the stream ends on its own (EOF or
 	// read error), so it is not leaked once streamLogs returns.
 	done := make(chan struct{})
-	defer close(done)
+	waiterDone := make(chan struct{})
+	defer func() {
+		close(done)
+		<-waiterDone
+	}()
 
-	go h.awaitLogStreamStop(id, resp, done)
+	go func() {
+		defer close(waiterDone)
+		h.awaitLogStreamStop(id, resp, done)
+	}()
 
-	for {
-		buf := make([]byte, 2000)
-		numBytes, err := resp.Read(buf)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			// A non-EOF read error ends the stream; breaking avoids an infinite
-			// read/log loop on a failed stream.
-			h.Log.Error(ErrCopyBuffer(err))
-			break
-		}
-		if numBytes == 0 {
-			continue
-		}
-
-		message := string(buf[:numBytes])
+	// forwardChunks publishes the bytes of every Read, including the final ones
+	// returned together with io.EOF, before acting on its error. A non-EOF read
+	// error ends the stream.
+	if err := forwardChunks(resp, logStreamReadSize, func(message string) {
 		if pubErr := h.Broker.Publish(cfg.PublishTo, &broker.Message{
 			ObjectType: broker.LogStreamObject,
 			EventType:  broker.Add,
@@ -101,8 +101,15 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 		}); pubErr != nil {
 			h.Log.Error(ErrCopyBuffer(pubErr))
 		}
+	}); err != nil {
+		h.Log.Error(ErrCopyBuffer(err))
 	}
 }
+
+// logStreamReadSize is the size of each read from a pod log stream, and so the
+// largest log message published (plus at most utf8.UTFMax-1 bytes carried over
+// to keep a character whole).
+const logStreamReadSize = 2000
 
 // awaitLogStreamStop closes resp when the session receives an explicit stop
 // signal or the process is shutting down (channels.Stop), and returns without
