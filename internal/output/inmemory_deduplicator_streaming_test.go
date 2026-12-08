@@ -1,7 +1,9 @@
 package output
 
 import (
+	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -161,4 +163,102 @@ func TestInMemoryDeduplicatorStreamingWriter_ConcurrentWrites(t *testing.T) {
 	wg.Wait()
 
 	assert.Equal(t, goroutines, mock.count())
+}
+
+type coordinatedMockWriter struct {
+	calls     atomic.Int32
+	started   chan struct{}
+	release   chan struct{}
+	failFirst bool
+}
+
+func (w *coordinatedMockWriter) Write(_ model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
+	call := w.calls.Add(1)
+	if call == 1 {
+		close(w.started)
+		<-w.release
+		if w.failFirst {
+			return fmt.Errorf("first write failed")
+		}
+	}
+	return nil
+}
+
+func TestInMemoryDeduplicatorStreamingWriter_ConcurrentSameUIDDeduplicates(t *testing.T) {
+	inner := &coordinatedMockWriter{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	writer := NewInMemoryDeduplicatorStreamingWriter(inner)
+	cfg := config.PipelineConfig{}
+	res := resourceWithUID("uid-same", "100")
+
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- writer.Write(res, broker.Add, cfg)
+	}()
+
+	select {
+	case <-inner.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first write to start")
+	}
+
+	secondDone := make(chan error, 1)
+	go func() {
+		secondDone <- writer.Write(res, broker.Add, cfg)
+	}()
+
+	select {
+	case err := <-secondDone:
+		close(inner.release)
+		t.Fatalf("second concurrent write for same UID returned early (err=%v) before first finished", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(inner.release)
+
+	require.NoError(t, <-firstDone)
+	require.NoError(t, <-secondDone)
+	assert.Equal(t, int32(1), inner.calls.Load(), "concurrent first writes for the same UID must write only once")
+}
+
+func TestInMemoryDeduplicatorStreamingWriter_ConcurrentSameUIDRetriesAfterFailure(t *testing.T) {
+	inner := &coordinatedMockWriter{
+		started:   make(chan struct{}),
+		release:   make(chan struct{}),
+		failFirst: true,
+	}
+	writer := NewInMemoryDeduplicatorStreamingWriter(inner)
+	cfg := config.PipelineConfig{}
+	res := resourceWithUID("uid-same-fail", "100")
+
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- writer.Write(res, broker.Add, cfg)
+	}()
+
+	select {
+	case <-inner.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first write to start")
+	}
+
+	secondDone := make(chan error, 1)
+	go func() {
+		secondDone <- writer.Write(res, broker.Add, cfg)
+	}()
+
+	select {
+	case err := <-secondDone:
+		close(inner.release)
+		t.Fatalf("second concurrent write for same UID returned early (err=%v) before first finished", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(inner.release)
+
+	require.Error(t, <-firstDone)
+	require.NoError(t, <-secondDone)
+	assert.Equal(t, int32(2), inner.calls.Load(), "waiting caller must retry after the in-flight write fails")
 }
