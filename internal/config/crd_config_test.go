@@ -44,6 +44,8 @@ func TestWhiteListResources(t *testing.T) {
 	if len(meshsyncConfig.WhiteList) == 0 {
 		t.Errorf("WhiteListed resources not correctly deserialized")
 	}
+	// The watch-list wire format uses "DELETE", not broker.Delete ("DELETED"),
+	// so this expectation cannot use the broker constant like Add/Update above.
 	const testWhiteListDeleteEvent = "DELETE"
 	expectedWhiteList := []ResourceConfig{
 		{Resource: testNamespacesPipeline, Events: []string{string(broker.Add), testWhiteListDeleteEvent}},
