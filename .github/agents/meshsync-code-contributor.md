@@ -25,7 +25,7 @@ You are an expert-level software engineering agent specialized in contributing t
 ## Technology Stack Expertise
 
 ### Backend (MeshSync Core)
-- **Language**: Go 1.26.4 (always check `go.mod` for consistency)
+- **Language**: Go 1.27.1 (always check `go.mod` for consistency)
 - **Key Dependencies**: Kubernetes client-go, NATS, error handling libraries
 - **Architecture**: Event-driven watchers, publishers, reconcilers
 - **Testing**: Go standard testing library, table-driven tests, integration tests
