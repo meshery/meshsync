@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"flag"
+	"io"
 	"testing"
 )
 
@@ -19,9 +20,11 @@ func TestRunVersionFlag(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			oldCommandLine := flag.CommandLine
 			oldVersion, oldCommit := version, commitsha
+			oldPrintVersion := printVersion
 			defer func() {
 				flag.CommandLine = oldCommandLine
 				version, commitsha = oldVersion, oldCommit
+				printVersion = oldPrintVersion
 			}()
 
 			flag.CommandLine = flag.NewFlagSet(serviceName, flag.ContinueOnError)
@@ -43,9 +46,11 @@ func TestRunVersionFlag(t *testing.T) {
 func TestRunVersionFlagPrintsBuildValues(t *testing.T) {
 	oldCommandLine := flag.CommandLine
 	oldVersion, oldCommit := version, commitsha
+	oldPrintVersion := printVersion
 	defer func() {
 		flag.CommandLine = oldCommandLine
 		version, commitsha = oldVersion, oldCommit
+		printVersion = oldPrintVersion
 	}()
 
 	flag.CommandLine = flag.NewFlagSet(serviceName, flag.ContinueOnError)
@@ -59,6 +64,24 @@ func TestRunVersionFlagPrintsBuildValues(t *testing.T) {
 	}
 	if got, want := out.String(), "meshsync version=v1.0.4 commit=1a2b3c4d\n"; got != want {
 		t.Fatalf("output = %q, want %q", got, want)
+	}
+}
+
+func TestRunRejectsUnknownFlag(t *testing.T) {
+	oldCommandLine := flag.CommandLine
+	oldPrintVersion := printVersion
+	defer func() {
+		flag.CommandLine = oldCommandLine
+		printVersion = oldPrintVersion
+	}()
+
+	flag.CommandLine = flag.NewFlagSet(serviceName, flag.ContinueOnError)
+	flag.CommandLine.SetOutput(io.Discard)
+	printVersion = false
+
+	var out bytes.Buffer
+	if code := run([]string{"--not-a-flag"}, &out); code != 2 {
+		t.Fatalf("run() = %d, want 2", code)
 	}
 }
 

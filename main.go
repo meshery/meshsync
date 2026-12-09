@@ -39,7 +39,9 @@ func main() {
 }
 
 func run(args []string, stdout io.Writer) int {
-	parseFlags(args)
+	if err := parseFlags(args); err != nil {
+		return 2
+	}
 	if printVersion {
 		fmt.Fprintf(stdout, "meshsync version=%s commit=%s\n", versionLabel(version), versionLabel(commitsha))
 		return 0
@@ -87,7 +89,7 @@ func versionLabel(value string) string {
 	return value
 }
 
-func parseFlags(args []string) {
+func parseFlags(args []string) error {
 	notUsedBrokerURL := ""
 	flag.StringVar(
 		&notUsedBrokerURL,
@@ -136,7 +138,9 @@ func parseFlags(args []string) {
 	)
 
 	// Parse the command=line flags to get the output mode
-	flag.CommandLine.Parse(args)
+	if err := flag.CommandLine.Parse(args); err != nil {
+		return err
+	}
 
 	outputNamespacesString = strings.TrimSpace((outputNamespacesString))
 	if outputNamespacesString != "" {
@@ -147,4 +151,5 @@ func parseFlags(args []string) {
 	if outputResourcesString != "" {
 		outputResources = strings.Split(outputResourcesString, ",")
 	}
+	return nil
 }
