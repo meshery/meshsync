@@ -41,22 +41,26 @@ func (s *K8SService) Process(data []byte, k8sresource *KubernetesResource, evtyp
 
 	if endpoint != nil {
 		if endpoint.External != nil && externalVerified {
-			url, err := s.validateURL(endpoint.External.Address, endpoint.External.Port)
-			if err == nil {
-				urls = append(urls, url)
-			}
+			urls = s.appendValidatedURL(urls, endpoint.External.Address, endpoint.External.Port)
 		}
 		if endpoint.Internal != nil {
-			url, err := s.validateURL(endpoint.Internal.Address, endpoint.Internal.Port)
-			if err == nil {
-				urls = append(urls, url)
-			}
+			urls = s.appendValidatedURL(urls, endpoint.Internal.Address, endpoint.Internal.Port)
 		}
 	}
 
-	if k8sresource.ComponentMetadata == nil {
-		k8sresource.ComponentMetadata = make(map[string]interface{})
+	setServiceCapabilities(k8sresource, urls)
+
+	return nil
+}
+
+func (s *K8SService) appendValidatedURL(urls []string, address string, port int32) []string {
+	if validated, err := s.validateURL(address, port); err == nil {
+		return append(urls, validated)
 	}
+	return urls
+}
+
+func setServiceCapabilities(k8sresource *KubernetesResource, urls []string) {
 	k8sresource.ComponentMetadata = map[string]interface{}{
 		"capabilities": map[string]interface{}{
 			// indicates that this svc can be upgraded to "Meshery Connection".
@@ -64,8 +68,6 @@ func (s *K8SService) Process(data []byte, k8sresource *KubernetesResource, evtyp
 			"urls":       urls,
 		},
 	}
-
-	return nil
 }
 
 func (s *K8SService) validateURL(address string, port int32) (serviceurl string, err error) {
