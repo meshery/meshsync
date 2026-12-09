@@ -78,7 +78,18 @@ mod-tidy:
 .PHONY: lint-install
 ## Install the pinned golangci-lint version
 lint-install:
-	go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
+	@expected="$(GOLANGCI_LINT_VERSION)"; \
+	expected="$${expected#v}"; \
+	installed=""; \
+	if [ -x "$(GOBIN)/golangci-lint" ] && [ ! -d "$(GOBIN)/golangci-lint" ] && version_output="$$("$(GOBIN)/golangci-lint" version 2>/dev/null)"; then \
+		installed="$$(printf '%s\n' "$$version_output" | sed -n '1s/^golangci-lint has version v\{0,1\}\([^[:space:]]\{1,\}\)\([[:space:]].*\)\{0,1\}$$/\1/p')"; \
+	fi; \
+	if [ "$$installed" = "$$expected" ]; then \
+		echo "golangci-lint $(GOLANGCI_LINT_VERSION) is already installed"; \
+	else \
+		echo "go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)"; \
+		go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION); \
+	fi
 
 .PHONY: lint-run
 ## Lint the codebase with the pinned golangci-lint version
