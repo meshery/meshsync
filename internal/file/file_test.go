@@ -1,3 +1,17 @@
+// Copyright Meshery Authors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
 package file
 
 import (
@@ -28,6 +42,10 @@ func TestYAMLWriter(t *testing.T) {
 	require.NoError(t, err)
 	require.Greater(t, n, 0)
 	require.NoError(t, w.Close())
+	require.NoError(t, w.Close())
+
+	_, err = w.Write(map[string]string{"kind": "Service"})
+	require.ErrorIs(t, err, errNilYAMLWriter)
 
 	content, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -35,11 +53,10 @@ func TestYAMLWriter(t *testing.T) {
 }
 
 func TestGenerateUniqueFileNameForSnapshot(t *testing.T) {
-	_, err := GenerateUniqueFileNameForSnapshot("")
-	require.Error(t, err)
-
-	_, err = GenerateUniqueFileNameForSnapshot(".")
-	require.Error(t, err)
+	for _, invalid := range []string{"", ".", "...", "yaml/../../tmp/x", `yaml\x`, "ya ml"} {
+		_, err := GenerateUniqueFileNameForSnapshot(invalid)
+		require.Error(t, err, "expected error for format %q", invalid)
+	}
 
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -50,7 +67,8 @@ func TestGenerateUniqueFileNameForSnapshot(t *testing.T) {
 
 	require.NoError(t, os.WriteFile(first, []byte("x"), 0o600))
 
-	second, err := GenerateUniqueFileNameForSnapshot(".yaml")
+	second, err := GenerateUniqueFileNameForSnapshot("..yaml")
 	require.NoError(t, err)
 	require.True(t, strings.HasSuffix(second, "-01.yaml"))
+	require.False(t, strings.Contains(second, "..yaml"))
 }

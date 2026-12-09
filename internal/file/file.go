@@ -9,9 +9,9 @@ import (
 )
 
 func GenerateUniqueFileNameForSnapshot(format string) (string, error) {
-	format = strings.TrimPrefix(strings.TrimSpace(format), ".")
-	if format == "" {
-		return "", errors.New("snapshot format must not be empty")
+	format = strings.TrimLeft(strings.TrimSpace(format), ".")
+	if format == "" || strings.ContainsAny(format, "/\\ \t\r\n") {
+		return "", errors.New("snapshot format must be a non-empty extension without path separators or whitespace")
 	}
 
 	// Get the current date and time

@@ -61,5 +61,7 @@ func (w *YAMLWriter) Close() error {
 	if w.writeCloser == nil {
 		return nil
 	}
-	return w.writeCloser.Close()
+	err := w.writeCloser.Close()
+	w.writeCloser = nil
+	return err
 }
