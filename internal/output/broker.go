@@ -25,7 +25,7 @@ func (s *BrokerWriter) Write(
 	evtype broker.EventType,
 	config config.PipelineConfig,
 ) error {
-	if s == nil || s.br == nil {
+	if s == nil || isNil(s.br) {
 		return errNilBrokerHandler
 	}
 	return s.br.Publish(

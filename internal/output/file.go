@@ -26,7 +26,7 @@ func (s *FileWriter) Write(
 	evtype broker.EventType,
 	config config.PipelineConfig,
 ) error {
-	if s == nil || s.fw == nil {
+	if s == nil || isNil(s.fw) {
 		return errNilFileWriter
 	}
 	_, err := s.fw.Write(obj)

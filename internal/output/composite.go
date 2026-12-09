@@ -16,7 +16,7 @@ type CompositeWriter struct {
 func NewCompositeWriter(writer ...Writer) *CompositeWriter {
 	filtered := make([]Writer, 0, len(writer))
 	for _, w := range writer {
-		if w != nil {
+		if !isNil(w) {
 			filtered = append(filtered, w)
 		}
 	}
@@ -37,7 +37,7 @@ func (w *CompositeWriter) Write(
 	errs := make([]error, 0, len(w.writersPool))
 
 	for _, writer := range w.writersPool {
-		if writer == nil {
+		if isNil(writer) {
 			continue
 		}
 		if err := writer.Write(obj, evtype, config); err != nil {

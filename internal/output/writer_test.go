@@ -58,6 +58,10 @@ func TestProcessorWrite(t *testing.T) {
 	proc := NewProcessor()
 	require.ErrorIs(t, proc.Write(obj, broker.Add, cfg), errNilOutputWriter)
 
+	var typedNilCW *CompositeWriter
+	proc.SetOutput(typedNilCW)
+	require.ErrorIs(t, proc.Write(obj, broker.Add, cfg), errNilOutputWriter)
+
 	wantErr := errors.New("write failed")
 	stub := &stubWriter{err: wantErr}
 	proc.SetOutput(stub)
@@ -73,6 +77,8 @@ func TestFileWriterWrite(t *testing.T) {
 	var nilWriter *FileWriter
 	require.ErrorIs(t, nilWriter.Write(obj, broker.Add, cfg), errNilFileWriter)
 	require.ErrorIs(t, NewFileWriter(nil).Write(obj, broker.Add, cfg), errNilFileWriter)
+	var typedNilFW *stubFileWriter
+	require.ErrorIs(t, NewFileWriter(typedNilFW).Write(obj, broker.Add, cfg), errNilFileWriter)
 
 	fw := &stubFileWriter{}
 	require.NoError(t, NewFileWriter(fw).Write(obj, broker.Add, cfg))
@@ -91,6 +97,8 @@ func TestBrokerWriterWrite(t *testing.T) {
 	var nilWriter *BrokerWriter
 	require.ErrorIs(t, nilWriter.Write(obj, broker.Add, cfg), errNilBrokerHandler)
 	require.ErrorIs(t, NewBrokerWriter(nil).Write(obj, broker.Add, cfg), errNilBrokerHandler)
+	var typedNilBH *stubBrokerHandler
+	require.ErrorIs(t, NewBrokerWriter(typedNilBH).Write(obj, broker.Add, cfg), errNilBrokerHandler)
 
 	bh := &stubBrokerHandler{}
 	require.NoError(t, NewBrokerWriter(bh).Write(obj, broker.Delete, cfg))
@@ -118,7 +126,8 @@ func TestCompositeWriterWrite(t *testing.T) {
 	wOK := &stubWriter{}
 	wB := &stubWriter{err: errB}
 
-	cw := NewCompositeWriter(nil, wA, wOK, wB)
+	var typedNilDedup *ContentDeduplicatorWriter
+	cw := NewCompositeWriter(nil, typedNilDedup, wA, wOK, wB)
 	err := cw.Write(obj, broker.Update, cfg)
 	require.ErrorIs(t, err, errA)
 	require.ErrorIs(t, err, errB)

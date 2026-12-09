@@ -1,6 +1,8 @@
 package output
 
 import (
+	"reflect"
+
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
@@ -12,4 +14,17 @@ type Writer interface {
 		evtype broker.EventType,
 		config config.PipelineConfig,
 	) error
+}
+
+func isNil(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
 }

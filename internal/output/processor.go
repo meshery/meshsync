@@ -30,7 +30,7 @@ func (p *Processor) Write(
 	evtype broker.EventType,
 	config config.PipelineConfig,
 ) error {
-	if p == nil || p.output == nil {
+	if p == nil || isNil(p.output) {
 		return errNilOutputWriter
 	}
 	return p.output.Write(obj, evtype, config)
