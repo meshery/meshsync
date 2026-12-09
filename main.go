@@ -3,6 +3,7 @@ package main
 import (
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"strings"
 	"time"
@@ -25,6 +26,7 @@ var (
 
 // command line input params
 var (
+	printVersion      bool
 	outputMode        string
 	outputFileName    string
 	outputNamespaces  []string
@@ -33,7 +35,15 @@ var (
 )
 
 func main() {
-	parseFlags()
+	os.Exit(run(os.Args[1:], os.Stdout))
+}
+
+func run(args []string, stdout io.Writer) int {
+	parseFlags(args)
+	if printVersion {
+		fmt.Fprintf(stdout, "meshsync version=%s commit=%s\n", versionLabel(version), versionLabel(commitsha))
+		return 0
+	}
 	viper.SetDefault("BUILD", version)
 	viper.SetDefault("COMMITSHA", commitsha)
 
@@ -49,8 +59,8 @@ func main() {
 		EnableCallerInfo: logLevel == int(logrus.DebugLevel),
 	})
 	if errLoggerNew != nil {
-		fmt.Println(errLoggerNew)
-		os.Exit(1)
+		fmt.Fprintln(stdout, errLoggerNew)
+		return 1
 	}
 
 	if err := libmeshsync.Run(
@@ -65,11 +75,19 @@ func main() {
 		libmeshsync.WithMeshkitConfigProvider(provider),
 	); err != nil {
 		log.Error(err)
-		os.Exit(1)
+		return 1
 	}
+	return 0
 }
 
-func parseFlags() {
+func versionLabel(value string) string {
+	if value == "" || value == "Not Set" {
+		return "unknown"
+	}
+	return value
+}
+
+func parseFlags(args []string) {
 	notUsedBrokerURL := ""
 	flag.StringVar(
 		&notUsedBrokerURL,
@@ -110,8 +128,15 @@ func parseFlags() {
 		"stop meshsync execution after specified duration, excepts value which is parsable by time.ParseDuration,  f.e. 8s",
 	)
 
+	flag.BoolVar(
+		&printVersion,
+		"version",
+		false,
+		"print the build version and commit and exit",
+	)
+
 	// Parse the command=line flags to get the output mode
-	flag.Parse()
+	flag.CommandLine.Parse(args)
 
 	outputNamespacesString = strings.TrimSpace((outputNamespacesString))
 	if outputNamespacesString != "" {
