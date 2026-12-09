@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/meshery/meshkit/broker"
+	"github.com/meshery/meshkit/utils"
 	"github.com/meshery/meshkit/utils/kubernetes"
 	v1 "k8s.io/api/core/v1"
 )
@@ -26,7 +27,6 @@ func (s *K8SService) Process(data []byte, k8sresource *KubernetesResource, evtyp
 		return err
 	}
 
-	urls := []string{}
 	endpoint, err := kubernetes.GetEndpoint(context.Background(), &kubernetes.ServiceOptions{}, k8sservice)
 	// GetEndpoint can return the endpoint it has built together with an error.
 	// Any error returned with a non-nil endpoint drops the external address, not
@@ -37,26 +37,9 @@ func (s *K8SService) Process(data []byte, k8sresource *KubernetesResource, evtyp
 	if err != nil && endpoint == nil {
 		return err
 	}
-	externalVerified := err == nil
 
-	if endpoint != nil {
-		if endpoint.External != nil && externalVerified {
-			url, err := s.validateURL(endpoint.External.Address, endpoint.External.Port)
-			if err == nil {
-				urls = append(urls, url)
-			}
-		}
-		if endpoint.Internal != nil {
-			url, err := s.validateURL(endpoint.Internal.Address, endpoint.Internal.Port)
-			if err == nil {
-				urls = append(urls, url)
-			}
-		}
-	}
+	urls := s.extractServiceURLs(endpoint, err == nil)
 
-	if k8sresource.ComponentMetadata == nil {
-		k8sresource.ComponentMetadata = make(map[string]interface{})
-	}
 	k8sresource.ComponentMetadata = map[string]interface{}{
 		"capabilities": map[string]interface{}{
 			// indicates that this svc can be upgraded to "Meshery Connection".
@@ -66,6 +49,24 @@ func (s *K8SService) Process(data []byte, k8sresource *KubernetesResource, evtyp
 	}
 
 	return nil
+}
+
+func (s *K8SService) extractServiceURLs(endpoint *utils.Endpoint, externalVerified bool) []string {
+	urls := []string{}
+	if endpoint == nil {
+		return urls
+	}
+	if endpoint.External != nil && externalVerified {
+		if url, err := s.validateURL(endpoint.External.Address, endpoint.External.Port); err == nil {
+			urls = append(urls, url)
+		}
+	}
+	if endpoint.Internal != nil {
+		if url, err := s.validateURL(endpoint.Internal.Address, endpoint.Internal.Port); err == nil {
+			urls = append(urls, url)
+		}
+	}
+	return urls
 }
 
 func (s *K8SService) validateURL(address string, port int32) (serviceurl string, err error) {
