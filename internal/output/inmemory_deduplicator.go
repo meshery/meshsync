@@ -62,6 +62,10 @@ func (w *InMemoryDeduplicatorWriter) Write(
 }
 
 func (w *InMemoryDeduplicatorWriter) Flush() error {
+	if w.realWritter == nil {
+		return errors.New("in-memory deduplicator writer: nil underlying writer")
+	}
+
 	w.mu.Lock()
 	// Quickly copy the data and reset the maps under lock.
 	storageToFlush := w.storage
