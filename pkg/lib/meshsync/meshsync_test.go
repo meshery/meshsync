@@ -13,6 +13,7 @@ import (
 // TestBrokerHost verifies that the host part of a broker URL is extracted
 // correctly regardless of scheme, credentials (userinfo) or port.
 func TestBrokerHost(t *testing.T) {
+	const wantHost = "host"
 	testCases := []struct {
 		name      string
 		input     string
@@ -22,22 +23,22 @@ func TestBrokerHost(t *testing.T) {
 		{
 			name:     "host and port without scheme",
 			input:    "host:4222",
-			expected: "host",
+			expected: wantHost,
 		},
 		{
 			name:     "scheme prefixed",
 			input:    "nats://host:4222",
-			expected: "host",
+			expected: wantHost,
 		},
 		{
 			name:     "token as userinfo",
 			input:    "nats://TOKEN@host:4222",
-			expected: "host",
+			expected: wantHost,
 		},
 		{
 			name:     "user and password with tls scheme",
 			input:    "tls://user:pass@host:4222",
-			expected: "host",
+			expected: wantHost,
 		},
 		{
 			name:     "ipv6 literal",
@@ -46,8 +47,8 @@ func TestBrokerHost(t *testing.T) {
 		},
 		{
 			name:     "bare host",
-			input:    "host",
-			expected: "host",
+			input:    wantHost,
+			expected: wantHost,
 		},
 		{
 			name:      "empty string",

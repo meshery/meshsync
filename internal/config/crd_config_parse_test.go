@@ -3,7 +3,16 @@ package config
 import (
 	"testing"
 
+	"github.com/meshery/meshkit/broker"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+)
+
+const (
+	testWatchListKey       = "watch-list"
+	testWhitelistKey       = "whitelist"
+	testBlacklistKey       = "blacklist"
+	testNamespacesPipeline = "namespaces.v1."
+	testPodsPipeline       = "pods.v1."
 )
 
 // meshsyncCR builds a MeshSync custom resource whose spec.watch-list carries
@@ -14,10 +23,10 @@ func meshsyncCR(whitelist, blacklist string) *unstructured.Unstructured {
 		"kind":       "MeshSync",
 		"metadata":   map[string]interface{}{"name": "meshery-meshsync", "namespace": "meshery"},
 		"spec": map[string]interface{}{
-			"watch-list": map[string]interface{}{
+			testWatchListKey: map[string]interface{}{
 				"data": map[string]interface{}{
-					"whitelist": whitelist,
-					"blacklist": blacklist,
+					testWhitelistKey: whitelist,
+					testBlacklistKey: blacklist,
 				},
 			},
 		},
@@ -44,7 +53,7 @@ func TestParseMeshsyncCR(t *testing.T) {
 		{
 			name:      "whitelist",
 			cr:        meshsyncCR(`[{"Resource":"pods.v1.","Events":["ADDED"]},{"Resource":"namespaces.v1.","Events":["ADDED"]}]`, ""),
-			wantNames: []string{"pods.v1.", "namespaces.v1."},
+			wantNames: []string{testPodsPipeline, testNamespacesPipeline},
 		},
 		{
 			name:    "malformed whitelist json",
@@ -111,14 +120,15 @@ func TestParseMeshsyncCRWidensWhitelist(t *testing.T) {
 	if err != nil {
 		t.Fatalf("wide: %v", err)
 	}
-	if names := pipelineNames(wide); !names["configmaps.v1."] || !names["pods.v1."] {
+	if names := pipelineNames(wide); !names["configmaps.v1."] || !names[testPodsPipeline] {
 		t.Errorf("wide whitelist gave %v, want pods.v1. and configmaps.v1.", names)
 	}
 }
 
 func TestSameWatchList(t *testing.T) {
-	pods := []ResourceConfig{{Resource: "pods.v1.", Events: []string{"ADDED"}}}
-	podsModified := []ResourceConfig{{Resource: "pods.v1.", Events: []string{"MODIFIED"}}}
+	const testSecretsPipeline = "secrets.v1."
+	pods := []ResourceConfig{{Resource: testPodsPipeline, Events: []string{string(broker.Add)}}}
+	podsModified := []ResourceConfig{{Resource: testPodsPipeline, Events: []string{string(broker.Update)}}}
 
 	tests := []struct {
 		name string
@@ -129,9 +139,9 @@ func TestSameWatchList(t *testing.T) {
 		{"one nil", &MeshsyncConfig{}, nil, false},
 		{"same whitelist", &MeshsyncConfig{WhiteList: pods}, &MeshsyncConfig{WhiteList: pods}, true},
 		{"whitelist events differ", &MeshsyncConfig{WhiteList: pods}, &MeshsyncConfig{WhiteList: podsModified}, false},
-		{"same blacklist", &MeshsyncConfig{BlackList: []string{"secrets.v1."}}, &MeshsyncConfig{BlackList: []string{"secrets.v1."}}, true},
-		{"blacklist differs", &MeshsyncConfig{BlackList: []string{"secrets.v1."}}, &MeshsyncConfig{BlackList: []string{"pods.v1."}}, false},
-		{"whitelist to blacklist", &MeshsyncConfig{WhiteList: pods}, &MeshsyncConfig{BlackList: []string{"secrets.v1."}}, false},
+		{"same blacklist", &MeshsyncConfig{BlackList: []string{testSecretsPipeline}}, &MeshsyncConfig{BlackList: []string{testSecretsPipeline}}, true},
+		{"blacklist differs", &MeshsyncConfig{BlackList: []string{testSecretsPipeline}}, &MeshsyncConfig{BlackList: []string{testPodsPipeline}}, false},
+		{"whitelist to blacklist", &MeshsyncConfig{WhiteList: pods}, &MeshsyncConfig{BlackList: []string{testSecretsPipeline}}, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

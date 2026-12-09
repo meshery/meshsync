@@ -21,14 +21,15 @@ import (
 )
 
 const (
-	testLogNamespace = "default"
-	testLogPod       = "web-0"
-	testLogContainer = "app"
-	testLogSubject   = "logs.test"
-	testViewer1ID    = "viewer-1"
-	testViewer2ID    = "viewer-2"
-	testFirstLine    = "line-1\n"
-	testSecondLine   = "line-2\n"
+	testLogNamespace   = "default"
+	testLogPod         = "web-0"
+	testLogContainer   = "app"
+	testLogSubject     = "logs.test"
+	testViewer1ID      = "viewer-1"
+	testViewer2ID      = "viewer-2"
+	testFirstLine      = "line-1\n"
+	testSecondLine     = "line-2\n"
+	testStopRequestKey = "stop"
 )
 
 func TestPodLogOptionsTailLines(t *testing.T) {
@@ -152,7 +153,7 @@ func TestProcessLogRequestDeduplicatesSameRequestID(t *testing.T) {
 
 	stop := viewer
 	stop.Stop = true
-	if err := h.processLogRequest(model.LogRequests{"stop": stop}, cfg); err != nil {
+	if err := h.processLogRequest(model.LogRequests{testStopRequestKey: stop}, cfg); err != nil {
 		t.Fatalf("stop viewer: %v", err)
 	}
 	waitForSessionAbsent(t, h, logSessionID(viewer))

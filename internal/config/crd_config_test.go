@@ -26,12 +26,12 @@ func TestWhiteListResources(t *testing.T) {
 			Kind:       "ConfigMap",
 		},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "watch-list",
-			Namespace: "default",
+			Name:      testWatchListKey,
+			Namespace: metav1.NamespaceDefault,
 		},
 		Data: map[string]string{
-			"blacklist": "",
-			"whitelist": "[{\"Resource\":\"namespaces.v1.\",\"Events\":[\"ADDED\",\"DELETE\"]},{\"Resource\":\"replicasets.v1.apps\",\"Events\":[\"ADDED\",\"DELETE\"]},{\"Resource\":\"pods.v1.\",\"Events\":[\"MODIFIED\"]}]",
+			testBlacklistKey: "",
+			testWhitelistKey: "[{\"Resource\":\"namespaces.v1.\",\"Events\":[\"ADDED\",\"DELETE\"]},{\"Resource\":\"replicasets.v1.apps\",\"Events\":[\"ADDED\",\"DELETE\"]},{\"Resource\":\"pods.v1.\",\"Events\":[\"MODIFIED\"]}]",
 		},
 	}
 
@@ -44,10 +44,11 @@ func TestWhiteListResources(t *testing.T) {
 	if len(meshsyncConfig.WhiteList) == 0 {
 		t.Errorf("WhiteListed resources not correctly deserialized")
 	}
+	const testWhiteListDeleteEvent = "DELETE"
 	expectedWhiteList := []ResourceConfig{
-		{Resource: "namespaces.v1.", Events: []string{"ADDED", "DELETE"}},
-		{Resource: "replicasets.v1.apps", Events: []string{"ADDED", "DELETE"}},
-		{Resource: "pods.v1.", Events: []string{"MODIFIED"}},
+		{Resource: testNamespacesPipeline, Events: []string{string(broker.Add), testWhiteListDeleteEvent}},
+		{Resource: "replicasets.v1.apps", Events: []string{string(broker.Add), testWhiteListDeleteEvent}},
+		{Resource: testPodsPipeline, Events: []string{string(broker.Update)}},
 	}
 
 	if !reflect.DeepEqual(meshsyncConfig.WhiteList, expectedWhiteList) {
@@ -76,12 +77,12 @@ func TestBlackListResources(t *testing.T) {
 			Kind:       "ConfigMap",
 		},
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "watch-list",
-			Namespace: "default",
+			Name:      testWatchListKey,
+			Namespace: metav1.NamespaceDefault,
 		},
 		Data: map[string]string{
-			"blacklist": "[\"namespaces.v1.\",\"replicasets.v1.apps\",\"pods.v1.\"]",
-			"whitelist": "",
+			testBlacklistKey: "[\"namespaces.v1.\",\"replicasets.v1.apps\",\"pods.v1.\"]",
+			testWhitelistKey: "",
 		},
 	}
 
@@ -95,7 +96,7 @@ func TestBlackListResources(t *testing.T) {
 		t.Errorf("Blacklisted resources not correctly deserialized")
 	}
 
-	expectedBlackList := []string{"namespaces.v1.", "replicasets.v1.apps", "pods.v1."}
+	expectedBlackList := []string{testNamespacesPipeline, "replicasets.v1.apps", testPodsPipeline}
 	if !reflect.DeepEqual(meshsyncConfig.BlackList, expectedBlackList) {
 		t.Error("BlackListed resources not equal")
 	}
@@ -143,10 +144,10 @@ func TestDefaultEventsMatchBrokerWireTypes(t *testing.T) {
 // wire types or publishItem drops the resource entirely.
 func TestBlackListResourcesUseBrokerEvents(t *testing.T) {
 	watchList := corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "watch-list", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: testWatchListKey, Namespace: metav1.NamespaceDefault},
 		Data: map[string]string{
-			"blacklist": `["namespaces.v1."]`,
-			"whitelist": "",
+			testBlacklistKey: `["namespaces.v1."]`,
+			testWhitelistKey: "",
 		},
 	}
 

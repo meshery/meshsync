@@ -11,8 +11,18 @@ import (
 	"github.com/meshery/meshsync/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/tools/cache"
+)
+
+const (
+	testPodsPipelineName = "pods.v1."
+	k8sKeyAPIVersion     = "apiVersion"
+	k8sKeyKind           = "kind"
+	k8sKeyMetadata       = "metadata"
+	k8sKeyName           = "name"
+	testKindPod          = "Pod"
 )
 
 // recordingWriter is a test double for output.Writer that records every
@@ -43,7 +53,7 @@ func newTestRegisterInformer(t *testing.T) (*RegisterInformer, *recordingWriter)
 		log:  log,
 		emit: discovery.WriterEmitFunc(writer),
 		config: internalconfig.PipelineConfig{
-			Name:   "pods.v1.",
+			Name:   testPodsPipelineName,
 			Events: []string{string(broker.Delete)},
 		},
 		clusterID: "test-cluster",
@@ -54,10 +64,10 @@ func newTestRegisterInformer(t *testing.T) (*RegisterInformer, *recordingWriter)
 func newUnstructuredPod(name, namespace string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{
 		Object: map[string]interface{}{
-			"apiVersion": "v1",
-			"kind":       "Pod",
-			"metadata": map[string]interface{}{
-				"name":      name,
+			k8sKeyAPIVersion: "v1",
+			k8sKeyKind:       testKindPod,
+			k8sKeyMetadata: map[string]interface{}{
+				k8sKeyName:  name,
 				"namespace": namespace,
 			},
 		},
@@ -77,7 +87,7 @@ func newUpdateTestRegisterInformer(t *testing.T) (*RegisterInformer, *recordingW
 		log:  log,
 		emit: discovery.WriterEmitFunc(writer),
 		config: internalconfig.PipelineConfig{
-			Name:   "pods.v1.",
+			Name:   testPodsPipelineName,
 			Events: []string{string(broker.Update)},
 		},
 		clusterID: "test-cluster",
@@ -98,8 +108,8 @@ func TestUpdateFunc_SuppressesEqualResourceVersion(t *testing.T) {
 	ri, writer := newUpdateTestRegisterInformer(t)
 	handlers := ri.GetEventHandlers()
 
-	old := newUnstructuredPodWithRV("pod", "default", "12345")
-	updated := newUnstructuredPodWithRV("pod", "default", "12345")
+	old := newUnstructuredPodWithRV("pod", metav1.NamespaceDefault, "12345")
+	updated := newUnstructuredPodWithRV("pod", metav1.NamespaceDefault, "12345")
 
 	handlers.UpdateFunc(old, updated)
 
@@ -112,8 +122,8 @@ func TestUpdateFunc_PublishesChangedResourceVersion(t *testing.T) {
 	ri, writer := newUpdateTestRegisterInformer(t)
 	handlers := ri.GetEventHandlers()
 
-	old := newUnstructuredPodWithRV("pod", "default", "12345")
-	updated := newUnstructuredPodWithRV("pod", "default", "12346")
+	old := newUnstructuredPodWithRV("pod", metav1.NamespaceDefault, "12345")
+	updated := newUnstructuredPodWithRV("pod", metav1.NamespaceDefault, "12346")
 
 	handlers.UpdateFunc(old, updated)
 
@@ -129,8 +139,8 @@ func TestUpdateFunc_OpaqueResourceVersion(t *testing.T) {
 	ri, writer := newUpdateTestRegisterInformer(t)
 	handlers := ri.GetEventHandlers()
 
-	old := newUnstructuredPodWithRV("pod", "default", "W/abc")
-	updated := newUnstructuredPodWithRV("pod", "default", "W/def")
+	old := newUnstructuredPodWithRV("pod", metav1.NamespaceDefault, "W/abc")
+	updated := newUnstructuredPodWithRV("pod", metav1.NamespaceDefault, "W/def")
 
 	handlers.UpdateFunc(old, updated)
 
@@ -149,7 +159,7 @@ func TestDeleteFunc_Tombstone(t *testing.T) {
 
 	tombstone := cache.DeletedFinalStateUnknown{
 		Key: "default/tombstoned-pod",
-		Obj: newUnstructuredPod("tombstoned-pod", "default"),
+		Obj: newUnstructuredPod("tombstoned-pod", metav1.NamespaceDefault),
 	}
 
 	assert.NotPanics(t, func() {
@@ -158,7 +168,7 @@ func TestDeleteFunc_Tombstone(t *testing.T) {
 
 	require.Len(t, writer.written, 1, "the wrapped object should be published exactly once")
 	assert.Equal(t, broker.Delete, writer.events[0])
-	assert.Equal(t, "Pod", writer.written[0].Kind)
+	assert.Equal(t, testKindPod, writer.written[0].Kind)
 	assert.Equal(t, "test-cluster", writer.written[0].ClusterID)
 	require.NotNil(t, writer.written[0].KubernetesResourceMeta)
 	assert.Equal(t, "tombstoned-pod", writer.written[0].KubernetesResourceMeta.Name)
@@ -212,7 +222,7 @@ func TestDeleteFunc_UnexpectedType(t *testing.T) {
 func TestPublishItemWritesUnchangedPayload(t *testing.T) {
 	ri, writer := newTestRegisterInformer(t)
 	ri.config.Events = []string{string(broker.Add)}
-	pod := newUnstructuredPod("web", "default")
+	pod := newUnstructuredPod("web", metav1.NamespaceDefault)
 
 	require.NoError(t, ri.publishItem(pod, broker.Add, ri.config))
 
@@ -229,12 +239,12 @@ func TestPublishItem_NamespaceFilterBeforeConversion(t *testing.T) {
 	ri, writer := newTestRegisterInformer(t)
 	ri.config.Events = []string{string(broker.Add)}
 	ri.outputFiltration = internalconfig.NewOutputFiltrationContainer(
-		internalconfig.NewOutputNamespaceSet("default"),
+		internalconfig.NewOutputNamespaceSet(metav1.NamespaceDefault),
 		nil,
 	)
 
 	filtered := newRealisticUnstructuredPod("sys", "kube-system", 1)
-	allowed := newRealisticUnstructuredPod("web", "default", 2)
+	allowed := newRealisticUnstructuredPod("web", metav1.NamespaceDefault, 2)
 
 	require.NoError(t, ri.publishItem(filtered, broker.Add, ri.config))
 	assert.Empty(t, writer.written, "an object in a filtered-out namespace must not be emitted")
@@ -261,14 +271,14 @@ func TestPublishItem_NamespaceFilterBeforeConversion(t *testing.T) {
 // emitted for any event type or object shape.
 func TestEventHandlers_NamespaceFilterEdgeCases(t *testing.T) {
 	clusterScoped := &unstructured.Unstructured{Object: map[string]interface{}{
-		"apiVersion": "v1",
-		"kind":       "Node",
-		"metadata":   map[string]interface{}{"name": "node-1"},
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       "Node",
+		k8sKeyMetadata:   map[string]interface{}{k8sKeyName: "node-1"},
 	}}
 	malformedMeta := &unstructured.Unstructured{Object: map[string]interface{}{
-		"apiVersion": "v1",
-		"kind":       "Pod",
-		"metadata":   "not-a-map",
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       testKindPod,
+		k8sKeyMetadata:   "not-a-map",
 	}}
 	nilObjectMap := &unstructured.Unstructured{}
 
@@ -290,52 +300,52 @@ func TestEventHandlers_NamespaceFilterEdgeCases(t *testing.T) {
 		},
 		{
 			name:       "filter: ADD in allowed namespace is emitted",
-			namespaces: []string{"default"},
-			fire:       func(h cache.ResourceEventHandlerFuncs) { h.AddFunc(newUnstructuredPod("p", "default")) },
+			namespaces: []string{metav1.NamespaceDefault},
+			fire:       func(h cache.ResourceEventHandlerFuncs) { h.AddFunc(newUnstructuredPod("p", metav1.NamespaceDefault)) },
 			wantEvents: []broker.EventType{broker.Add},
 		},
 		{
 			name:       "filter: ADD in other namespace is dropped",
-			namespaces: []string{"default"},
+			namespaces: []string{metav1.NamespaceDefault},
 			fire:       func(h cache.ResourceEventHandlerFuncs) { h.AddFunc(newUnstructuredPod("p", "kube-system")) },
 		},
 		{
 			name:       "filter: namespace match is exact (case-sensitive)",
-			namespaces: []string{"default"},
+			namespaces: []string{metav1.NamespaceDefault},
 			fire:       func(h cache.ResourceEventHandlerFuncs) { h.AddFunc(newUnstructuredPod("p", "Default")) },
 		},
 		{
 			name:       "filter: UPDATE in other namespace is dropped",
-			namespaces: []string{"default"},
+			namespaces: []string{metav1.NamespaceDefault},
 			fire: func(h cache.ResourceEventHandlerFuncs) {
 				h.UpdateFunc(newUnstructuredPodWithRV("p", "kube-system", "1"), newUnstructuredPodWithRV("p", "kube-system", "2"))
 			},
 		},
 		{
 			name:       "filter: UPDATE in allowed namespace is emitted",
-			namespaces: []string{"default"},
+			namespaces: []string{metav1.NamespaceDefault},
 			fire: func(h cache.ResourceEventHandlerFuncs) {
-				h.UpdateFunc(newUnstructuredPodWithRV("p", "default", "1"), newUnstructuredPodWithRV("p", "default", "2"))
+				h.UpdateFunc(newUnstructuredPodWithRV("p", metav1.NamespaceDefault, "1"), newUnstructuredPodWithRV("p", metav1.NamespaceDefault, "2"))
 			},
 			wantEvents: []broker.EventType{broker.Update},
 		},
 		{
 			name:       "filter: DELETE in other namespace is dropped",
-			namespaces: []string{"default"},
+			namespaces: []string{metav1.NamespaceDefault},
 			fire:       func(h cache.ResourceEventHandlerFuncs) { h.DeleteFunc(newUnstructuredPod("p", "kube-system")) },
 		},
 		{
 			name:       "filter: DELETE tombstone in other namespace is dropped",
-			namespaces: []string{"default"},
+			namespaces: []string{metav1.NamespaceDefault},
 			fire: func(h cache.ResourceEventHandlerFuncs) {
 				h.DeleteFunc(cache.DeletedFinalStateUnknown{Key: "kube-system/p", Obj: newUnstructuredPod("p", "kube-system")})
 			},
 		},
 		{
 			name:       "filter: DELETE tombstone in allowed namespace is emitted",
-			namespaces: []string{"default"},
+			namespaces: []string{metav1.NamespaceDefault},
 			fire: func(h cache.ResourceEventHandlerFuncs) {
-				h.DeleteFunc(cache.DeletedFinalStateUnknown{Key: "default/p", Obj: newUnstructuredPod("p", "default")})
+				h.DeleteFunc(cache.DeletedFinalStateUnknown{Key: "default/p", Obj: newUnstructuredPod("p", metav1.NamespaceDefault)})
 			},
 			wantEvents: []broker.EventType{broker.Delete},
 		},
@@ -343,17 +353,17 @@ func TestEventHandlers_NamespaceFilterEdgeCases(t *testing.T) {
 			// Existing behavior, unchanged by the reorder: cluster-scoped objects
 			// have an empty namespace, which a non-empty namespace filter rejects.
 			name:       "filter: cluster-scoped object is dropped",
-			namespaces: []string{"default"},
+			namespaces: []string{metav1.NamespaceDefault},
 			fire:       func(h cache.ResourceEventHandlerFuncs) { h.AddFunc(clusterScoped) },
 		},
 		{
 			name:       "filter: malformed metadata is dropped without panicking",
-			namespaces: []string{"default"},
+			namespaces: []string{metav1.NamespaceDefault},
 			fire:       func(h cache.ResourceEventHandlerFuncs) { h.AddFunc(malformedMeta) },
 		},
 		{
 			name:       "filter: nil Object map is dropped without panicking",
-			namespaces: []string{"default"},
+			namespaces: []string{metav1.NamespaceDefault},
 			fire:       func(h cache.ResourceEventHandlerFuncs) { h.AddFunc(nilObjectMap) },
 		},
 	}
@@ -380,19 +390,29 @@ func TestEventHandlers_NamespaceFilterEdgeCases(t *testing.T) {
 // managedFields, spec and status. Benchmarks use it so the cost of conversion
 // reflects real objects rather than a near-empty map.
 func newRealisticUnstructuredPod(name, namespace string, idx int) *unstructured.Unstructured {
+	const (
+		k8sKeyStatus             = "status"
+		k8sKeyType               = "type"
+		k8sKeyLastTransitionTime = "lastTransitionTime"
+		testWorkloadName         = "web"
+		testPodCreatedAt         = "2026-01-01T00:00:00Z"
+		testPodReadyAt           = "2026-01-01T00:00:05Z"
+		testConditionTrue        = "True"
+	)
+
 	return &unstructured.Unstructured{
 		Object: map[string]interface{}{
-			"apiVersion": "v1",
-			"kind":       "Pod",
-			"metadata": map[string]interface{}{
-				"name":              name,
+			k8sKeyAPIVersion: "v1",
+			k8sKeyKind:       testKindPod,
+			k8sKeyMetadata: map[string]interface{}{
+				k8sKeyName:          name,
 				"namespace":         namespace,
 				"uid":               fmt.Sprintf("00000000-0000-0000-0000-%012d", idx),
 				"resourceVersion":   fmt.Sprintf("%d", 100000+idx),
-				"creationTimestamp": "2026-01-01T00:00:00Z",
+				"creationTimestamp": testPodCreatedAt,
 				"labels": map[string]interface{}{
-					"app":                          "web",
-					"app.kubernetes.io/name":       "web",
+					"app":                          testWorkloadName,
+					"app.kubernetes.io/name":       testWorkloadName,
 					"app.kubernetes.io/managed-by": "helm",
 					"pod-template-hash":            "5d78c9869d",
 				},
@@ -402,22 +422,22 @@ func newRealisticUnstructuredPod(name, namespace string, idx int) *unstructured.
 				},
 				"ownerReferences": []interface{}{
 					map[string]interface{}{
-						"apiVersion": "apps/v1", "kind": "ReplicaSet", "name": "web-5d78c9869d",
+						k8sKeyAPIVersion: "apps/v1", k8sKeyKind: "ReplicaSet", k8sKeyName: "web-5d78c9869d",
 						"uid": "11111111-1111-1111-1111-111111111111", "controller": true, "blockOwnerDeletion": true,
 					},
 				},
 				"managedFields": []interface{}{
 					map[string]interface{}{
-						"manager": "kube-controller-manager", "operation": "Update", "apiVersion": "v1",
-						"time": "2026-01-01T00:00:00Z", "fieldsType": "FieldsV1",
+						"manager": "kube-controller-manager", "operation": "Update", k8sKeyAPIVersion: "v1",
+						"time": testPodCreatedAt, "fieldsType": "FieldsV1",
 						"fieldsV1": map[string]interface{}{
 							"f:metadata": map[string]interface{}{"f:labels": map[string]interface{}{".": map[string]interface{}{}, "f:app": map[string]interface{}{}}},
 							"f:spec":     map[string]interface{}{"f:containers": map[string]interface{}{`k:{"name":"web"}`: map[string]interface{}{".": map[string]interface{}{}, "f:image": map[string]interface{}{}}}},
 						},
 					},
 					map[string]interface{}{
-						"manager": "kubelet", "operation": "Update", "apiVersion": "v1", "subresource": "status",
-						"time": "2026-01-01T00:00:05Z", "fieldsType": "FieldsV1",
+						"manager": "kubelet", "operation": "Update", k8sKeyAPIVersion: "v1", "subresource": "status",
+						"time": testPodReadyAt, "fieldsType": "FieldsV1",
 						"fieldsV1": map[string]interface{}{
 							"f:status": map[string]interface{}{"f:conditions": map[string]interface{}{}, "f:podIP": map[string]interface{}{}, "f:phase": map[string]interface{}{}},
 						},
@@ -430,31 +450,31 @@ func newRealisticUnstructuredPod(name, namespace string, idx int) *unstructured.
 				"restartPolicy":      "Always",
 				"containers": []interface{}{
 					map[string]interface{}{
-						"name":  "web",
-						"image": "nginx:1.27",
-						"ports": []interface{}{map[string]interface{}{"containerPort": int64(80), "protocol": "TCP"}},
+						k8sKeyName: testWorkloadName,
+						"image":    "nginx:1.27",
+						"ports":    []interface{}{map[string]interface{}{"containerPort": int64(80), "protocol": "TCP"}},
 						"resources": map[string]interface{}{
 							"limits":   map[string]interface{}{"cpu": "500m", "memory": "256Mi"},
 							"requests": map[string]interface{}{"cpu": "100m", "memory": "128Mi"},
 						},
 						"env": []interface{}{
-							map[string]interface{}{"name": "ENV", "value": "production"},
-							map[string]interface{}{"name": "LOG_LEVEL", "value": "info"},
+							map[string]interface{}{k8sKeyName: "ENV", "value": "production"},
+							map[string]interface{}{k8sKeyName: "LOG_LEVEL", "value": "info"},
 						},
 					},
 				},
 			},
-			"status": map[string]interface{}{
+			k8sKeyStatus: map[string]interface{}{
 				"phase":  "Running",
 				"podIP":  "10.0.0.12",
 				"hostIP": "192.168.1.10",
 				"conditions": []interface{}{
-					map[string]interface{}{"type": "Ready", "status": "True", "lastTransitionTime": "2026-01-01T00:00:05Z"},
-					map[string]interface{}{"type": "ContainersReady", "status": "True", "lastTransitionTime": "2026-01-01T00:00:05Z"},
-					map[string]interface{}{"type": "PodScheduled", "status": "True", "lastTransitionTime": "2026-01-01T00:00:00Z"},
+					map[string]interface{}{k8sKeyType: "Ready", k8sKeyStatus: testConditionTrue, k8sKeyLastTransitionTime: testPodReadyAt},
+					map[string]interface{}{k8sKeyType: "ContainersReady", k8sKeyStatus: testConditionTrue, k8sKeyLastTransitionTime: testPodReadyAt},
+					map[string]interface{}{k8sKeyType: "PodScheduled", k8sKeyStatus: testConditionTrue, k8sKeyLastTransitionTime: testPodCreatedAt},
 				},
 				"containerStatuses": []interface{}{
-					map[string]interface{}{"name": "web", "ready": true, "restartCount": int64(0), "image": "nginx:1.27", "containerID": "containerd://abc123"},
+					map[string]interface{}{k8sKeyName: testWorkloadName, "ready": true, "restartCount": int64(0), "image": "nginx:1.27", "containerID": "containerd://abc123"},
 				},
 			},
 		},
@@ -476,12 +496,12 @@ func benchmarkPublishItem(b *testing.B, podNamespace string) {
 			return nil
 		},
 		config: internalconfig.PipelineConfig{
-			Name:   "pods.v1.",
+			Name:   testPodsPipelineName,
 			Events: []string{string(broker.Add)},
 		},
 		clusterID: "bench-cluster",
 		outputFiltration: internalconfig.NewOutputFiltrationContainer(
-			internalconfig.NewOutputNamespaceSet("default"),
+			internalconfig.NewOutputNamespaceSet(metav1.NamespaceDefault),
 			nil,
 		),
 	}
@@ -510,7 +530,7 @@ func BenchmarkPublishItem_FilteredNamespace(b *testing.B) {
 // BenchmarkPublishItem_AllowedNamespace is the control: the same object in an
 // allowed namespace, which is converted and emitted.
 func BenchmarkPublishItem_AllowedNamespace(b *testing.B) {
-	benchmarkPublishItem(b, "default")
+	benchmarkPublishItem(b, metav1.NamespaceDefault)
 }
 
 // TestPublishItemEmitsEnvelope checks the envelope publishItem hands to emit.
@@ -523,7 +543,7 @@ func TestPublishItemEmitsEnvelope(t *testing.T) {
 		return nil
 	}
 
-	require.NoError(t, ri.publishItem(newUnstructuredPod("web", "default"), broker.Add, ri.config))
+	require.NoError(t, ri.publishItem(newUnstructuredPod("web", metav1.NamespaceDefault), broker.Add, ri.config))
 
 	require.Len(t, got, 1)
 	assert.Equal(t, model.PlatformKubernetes, got[0].Platform)

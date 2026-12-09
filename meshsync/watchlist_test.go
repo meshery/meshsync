@@ -27,6 +27,7 @@ const (
 	podsWhitelist         = `[{"Resource":"pods.v1.","Events":["ADDED","MODIFIED","DELETED"]}]`
 	podsAndNamespacesList = `[{"Resource":"pods.v1.","Events":["ADDED","MODIFIED","DELETED"]},{"Resource":"namespaces.v1.","Events":["ADDED","MODIFIED","DELETED"]}]`
 	testIssuerPipeline    = "issuers.v1.cert-manager.io"
+	testPodsPipeline      = "pods.v1."
 )
 
 var meshsyncGVR = schema.GroupVersionResource{Group: "meshery.io", Version: "v1alpha1", Resource: "meshsyncs"}
@@ -36,9 +37,9 @@ var meshsyncGVR = schema.GroupVersionResource{Group: "meshery.io", Version: "v1a
 // writes, which never touch spec.
 func meshsyncCRObject(whitelist, blacklist, status string) *unstructured.Unstructured {
 	obj := map[string]interface{}{
-		"apiVersion": "meshery.io/v1alpha1",
-		"kind":       "MeshSync",
-		"metadata":   map[string]interface{}{"name": "meshery-meshsync", "namespace": "meshery"},
+		k8sKeyAPIVersion: "meshery.io/v1alpha1",
+		k8sKeyKind:       "MeshSync",
+		"metadata":       map[string]interface{}{k8sKeyName: "meshery-meshsync", "namespace": "meshery"},
 		"spec": map[string]interface{}{
 			"watch-list": map[string]interface{}{
 				"data": map[string]interface{}{
@@ -160,7 +161,7 @@ func crResyncSignaled(t *testing.T, h *Handler, event watch.Event) (bool, error)
 // watch-lists and a deleted CR all leave the running config alone.
 func TestHandleMeshsyncCREvent(t *testing.T) {
 	pods := meshsyncCRObject(podsWhitelist, "", "")
-	podsNames := []string{"pods.v1."}
+	podsNames := []string{testPodsPipeline}
 
 	tests := []struct {
 		name       string
@@ -188,7 +189,7 @@ func TestHandleMeshsyncCREvent(t *testing.T) {
 			startup:    pods,
 			event:      watch.Event{Type: watch.Modified, Object: meshsyncCRObject(podsAndNamespacesList, "", "")},
 			wantResync: true,
-			wantNames:  []string{"namespaces.v1.", "pods.v1."},
+			wantNames:  []string{"namespaces.v1.", testPodsPipeline},
 		},
 		{
 			name:       "malformed watch-list keeps the running config",
@@ -278,7 +279,7 @@ func TestApplyWatchListKeepsRuntimeCRDs(t *testing.T) {
 	if err != nil || !changed {
 		t.Fatalf("applyWatchList() = %v, %v; want true, nil", changed, err)
 	}
-	assertWatched(t, h, "after reload", []string{testIssuerPipeline, "pods.v1."}, []string{testCRDPipeline})
+	assertWatched(t, h, "after reload", []string{testIssuerPipeline, testPodsPipeline}, []string{testCRDPipeline})
 	if !slices.Equal(h.BlackList, []string{testCRDPipeline}) {
 		t.Errorf("BlackList = %v, want [%s]", h.BlackList, testCRDPipeline)
 	}
@@ -369,7 +370,7 @@ func TestWatchMeshsyncCR(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("no resync after a watch-list change")
 	}
-	if got := allPipelineNames(t, h); !slices.Equal(got, []string{"namespaces.v1.", "pods.v1."}) {
+	if got := allPipelineNames(t, h); !slices.Equal(got, []string{"namespaces.v1.", testPodsPipeline}) {
 		t.Errorf("pipelines = %v, want [namespaces.v1. pods.v1.]", got)
 	}
 
@@ -388,7 +389,7 @@ func TestStartDiscoveryClearsStoresWhenNothingIsWatched(t *testing.T) {
 	h := newWatchListTestHandler(t, &config.MeshsyncConfig{})
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), nil)
 	h.informer = GetDynamicInformer(h.Config, client, func(*metav1.ListOptions) {})
-	h.setStores(map[string]cache.Store{"pods.v1.": cache.NewStore(cache.MetaNamespaceKeyFunc)})
+	h.setStores(map[string]cache.Store{testPodsPipeline: cache.NewStore(cache.MetaNamespaceKeyFunc)})
 
 	pipelineCh := make(chan struct{})
 	defer close(pipelineCh)

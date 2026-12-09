@@ -11,6 +11,30 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
+const (
+	k8sKeyAPIVersion = "apiVersion"
+	k8sKeyKind       = "kind"
+	k8sKeyMetadata   = "metadata"
+	k8sKeyName       = "name"
+	k8sKeyNamespace  = "namespace"
+	k8sKeyLabels     = "labels"
+	k8sKeyType       = "type"
+	k8sKeyData       = "data"
+	k8sKeySpec       = "spec"
+	k8sKeyStatus     = "status"
+
+	testDefaultNamespace     = "default"
+	testConfigMapKind        = "ConfigMap"
+	testWidgetAPIVersion     = "example.com/v1"
+	testWidgetKind           = "Widget"
+	testSecretKeyPassword    = "password"
+	testSecretKeyUsername    = "username"
+	testSecretKeyToken       = "token"
+	testSecretPasswordBase64 = "cGFzc3dvcmQ="
+	testSecretUsernameBase64 = "YWRtaW4="
+	testSecretPlaintextToken = "plaintext-token"
+)
+
 // newUnstructured builds an *unstructured.Unstructured from a nested map, the
 // same shape the informer delivers to ParseList.
 func newUnstructured(obj map[string]interface{}) unstructured.Unstructured {
@@ -22,11 +46,11 @@ func newUnstructured(obj map[string]interface{}) unstructured.Unstructured {
 // resource, even when the source object carries it.
 func TestParseList_ManagedFieldsNotCaptured(t *testing.T) {
 	obj := newUnstructured(map[string]interface{}{
-		"apiVersion": "v1",
-		"kind":       "ConfigMap",
-		"metadata": map[string]interface{}{
-			"name":      "cm",
-			"namespace": "default",
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       testConfigMapKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "cm",
+			k8sKeyNamespace: testDefaultNamespace,
 			"managedFields": []interface{}{
 				map[string]interface{}{
 					"manager":   "kube-controller-manager",
@@ -55,18 +79,19 @@ func TestParseList_ManagedFieldsNotCaptured(t *testing.T) {
 // kubectl.kubernetes.io/last-applied-configuration annotation, must not keep
 // the escape sequences from the serialized object.
 func TestParseList_LabelAndAnnotationValuesUnescaped(t *testing.T) {
+	const testAppLabel = "web"
 	lastAppliedKey := "kubectl.kubernetes.io/last-applied-configuration"
 	lastApplied := `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm"}}` + "\n"
 	description := "line one\nline \"two\" C:\\path é"
 
 	obj := newUnstructured(map[string]interface{}{
-		"apiVersion": "v1",
-		"kind":       "ConfigMap",
-		"metadata": map[string]interface{}{
-			"name":      "cm",
-			"namespace": "default",
-			"labels": map[string]interface{}{
-				"app": "web",
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       testConfigMapKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "cm",
+			k8sKeyNamespace: testDefaultNamespace,
+			k8sKeyLabels: map[string]interface{}{
+				"app": testAppLabel,
 			},
 			"annotations": map[string]interface{}{
 				lastAppliedKey: lastApplied,
@@ -85,8 +110,8 @@ func TestParseList_LabelAndAnnotationValuesUnescaped(t *testing.T) {
 	for _, l := range result.KubernetesResourceMeta.Labels {
 		labels[l.Key] = l.Value
 	}
-	if labels["app"] != "web" {
-		t.Errorf("label app: got %q, want %q", labels["app"], "web")
+	if labels["app"] != testAppLabel {
+		t.Errorf("label app: got %q, want %q", labels["app"], testAppLabel)
 	}
 
 	annotations := map[string]string{}
@@ -112,19 +137,19 @@ func TestParseList_SecretRedactionDisabledByDefault(t *testing.T) {
 	t.Setenv(redactSecretsEnvKey, "")
 
 	obj := newUnstructured(map[string]interface{}{
-		"apiVersion": "v1",
-		"kind":       "Secret",
-		"metadata": map[string]interface{}{
-			"name":      "db-creds",
-			"namespace": "default",
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       "Secret",
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "db-creds",
+			k8sKeyNamespace: testDefaultNamespace,
 		},
-		"type": "Opaque",
-		"data": map[string]interface{}{
-			"password": "cGFzc3dvcmQ=",
-			"username": "YWRtaW4=",
+		k8sKeyType: "Opaque",
+		k8sKeyData: map[string]interface{}{
+			testSecretKeyPassword: testSecretPasswordBase64,
+			testSecretKeyUsername: testSecretUsernameBase64,
 		},
 		"stringData": map[string]interface{}{
-			"token": "plaintext-token",
+			testSecretKeyToken: testSecretPlaintextToken,
 		},
 	})
 
@@ -134,11 +159,11 @@ func TestParseList_SecretRedactionDisabledByDefault(t *testing.T) {
 		t.Fatalf("expected Data to be populated")
 	}
 	assertJSONEqual(t, result.Data, map[string]string{
-		"password": "cGFzc3dvcmQ=",
-		"username": "YWRtaW4=",
+		testSecretKeyPassword: testSecretPasswordBase64,
+		testSecretKeyUsername: testSecretUsernameBase64,
 	})
 	assertJSONEqual(t, result.StringData, map[string]string{
-		"token": "plaintext-token",
+		testSecretKeyToken: testSecretPlaintextToken,
 	})
 }
 
@@ -149,19 +174,19 @@ func TestParseList_SecretRedactionEnabled(t *testing.T) {
 	t.Setenv(redactSecretsEnvKey, "true")
 
 	obj := newUnstructured(map[string]interface{}{
-		"apiVersion": "v1",
-		"kind":       "Secret",
-		"metadata": map[string]interface{}{
-			"name":      "db-creds",
-			"namespace": "default",
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       "Secret",
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "db-creds",
+			k8sKeyNamespace: testDefaultNamespace,
 		},
-		"type": "Opaque",
-		"data": map[string]interface{}{
-			"password": "cGFzc3dvcmQ=",
-			"username": "YWRtaW4=",
+		k8sKeyType: "Opaque",
+		k8sKeyData: map[string]interface{}{
+			testSecretKeyPassword: testSecretPasswordBase64,
+			testSecretKeyUsername: testSecretUsernameBase64,
 		},
 		"stringData": map[string]interface{}{
-			"token": "plaintext-token",
+			testSecretKeyToken: testSecretPlaintextToken,
 		},
 		"binaryData": map[string]interface{}{
 			"cert": "YmluYXJ5",
@@ -171,11 +196,11 @@ func TestParseList_SecretRedactionEnabled(t *testing.T) {
 	result := ParseList(obj, broker.Add, "cluster-1")
 
 	assertJSONEqual(t, result.Data, map[string]string{
-		"password": redactedSecretPlaceholder,
-		"username": redactedSecretPlaceholder,
+		testSecretKeyPassword: redactedSecretPlaceholder,
+		testSecretKeyUsername: redactedSecretPlaceholder,
 	})
 	assertJSONEqual(t, result.StringData, map[string]string{
-		"token": redactedSecretPlaceholder,
+		testSecretKeyToken: redactedSecretPlaceholder,
 	})
 	assertJSONEqual(t, result.BinaryData, map[string]string{
 		"cert": redactedSecretPlaceholder,
@@ -189,13 +214,13 @@ func TestParseList_RedactionEnabledLeavesConfigMapUntouched(t *testing.T) {
 	t.Setenv(redactSecretsEnvKey, "true")
 
 	obj := newUnstructured(map[string]interface{}{
-		"apiVersion": "v1",
-		"kind":       "ConfigMap",
-		"metadata": map[string]interface{}{
-			"name":      "app-config",
-			"namespace": "default",
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       testConfigMapKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "app-config",
+			k8sKeyNamespace: testDefaultNamespace,
 		},
-		"data": map[string]interface{}{
+		k8sKeyData: map[string]interface{}{
 			"log_level": "debug",
 		},
 	})
@@ -236,8 +261,8 @@ func TestRedactSecretData(t *testing.T) {
 	t.Run("redacts values preserving keys", func(t *testing.T) {
 		out := redactSecretData([]byte(`{"password":"cGFzcw==","username":"YWRtaW4="}`))
 		assertJSONEqual(t, out, map[string]string{
-			"password": redactedSecretPlaceholder,
-			"username": redactedSecretPlaceholder,
+			testSecretKeyPassword: redactedSecretPlaceholder,
+			testSecretKeyUsername: redactedSecretPlaceholder,
 		})
 	})
 
@@ -265,14 +290,14 @@ func TestRedactSecretData(t *testing.T) {
 // a JSON null spec or status do not cause a nil pointer panic in ParseList.
 func TestParseList_NullSpecAndStatusDoesNotPanic(t *testing.T) {
 	obj := newUnstructured(map[string]interface{}{
-		"apiVersion": "example.com/v1",
-		"kind":       "Widget",
-		"metadata": map[string]interface{}{
-			"name":      "w",
-			"namespace": "default",
+		k8sKeyAPIVersion: testWidgetAPIVersion,
+		k8sKeyKind:       testWidgetKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "w",
+			k8sKeyNamespace: testDefaultNamespace,
 		},
-		"spec":   nil,
-		"status": nil,
+		k8sKeySpec:   nil,
+		k8sKeyStatus: nil,
 	})
 
 	var result KubernetesResource
@@ -304,16 +329,16 @@ func TestParseList_NullOrMissingMetadataDoesNotPanic(t *testing.T) {
 		{
 			name: "null metadata",
 			obj: map[string]interface{}{
-				"apiVersion": "example.com/v1",
-				"kind":       "Widget",
-				"metadata":   nil,
+				k8sKeyAPIVersion: testWidgetAPIVersion,
+				k8sKeyKind:       testWidgetKind,
+				k8sKeyMetadata:   nil,
 			},
 		},
 		{
 			name: "missing metadata",
 			obj: map[string]interface{}{
-				"apiVersion": "example.com/v1",
-				"kind":       "Widget",
+				k8sKeyAPIVersion: testWidgetAPIVersion,
+				k8sKeyKind:       testWidgetKind,
 			},
 		},
 	}
@@ -345,14 +370,14 @@ func TestParseList_NullOrMissingMetadataDoesNotPanic(t *testing.T) {
 // still captured into the Spec/Status attributes.
 func TestParseList_NonNullSpecAndStatusStillPopulated(t *testing.T) {
 	obj := newUnstructured(map[string]interface{}{
-		"apiVersion": "v1",
-		"kind":       "Pod",
-		"metadata": map[string]interface{}{
-			"name":      "p",
-			"namespace": "default",
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       "Pod",
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "p",
+			k8sKeyNamespace: testDefaultNamespace,
 		},
-		"spec":   map[string]interface{}{"restartPolicy": "Always"},
-		"status": map[string]interface{}{"phase": "Running"},
+		k8sKeySpec:   map[string]interface{}{"restartPolicy": "Always"},
+		k8sKeyStatus: map[string]interface{}{"phase": "Running"},
 	})
 
 	result := ParseList(obj, broker.Add, "cluster-1")
@@ -377,12 +402,12 @@ func TestParseList_UUIDLabelString(t *testing.T) {
 	uuidString := "550e8400-e29b-41d4-a716-446655440000"
 
 	obj := newUnstructured(map[string]interface{}{
-		"apiVersion": "example.com/v1",
-		"kind":       "Widget",
-		"metadata": map[string]interface{}{
-			"name":      "w",
-			"namespace": "default",
-			"labels": map[string]interface{}{
+		k8sKeyAPIVersion: testWidgetAPIVersion,
+		k8sKeyKind:       testWidgetKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "w",
+			k8sKeyNamespace: testDefaultNamespace,
+			k8sKeyLabels: map[string]interface{}{
 				orchestration.ResourceSourceDesignIdLabelKey: uuidString,
 			},
 		},
@@ -410,12 +435,12 @@ func TestParseList_UUIDLabelString(t *testing.T) {
 // assigning a zero UUID.
 func TestParseList_InvalidUUIDLabelString(t *testing.T) {
 	obj := newUnstructured(map[string]interface{}{
-		"apiVersion": "example.com/v1",
-		"kind":       "Widget",
-		"metadata": map[string]interface{}{
-			"name":      "w",
-			"namespace": "default",
-			"labels": map[string]interface{}{
+		k8sKeyAPIVersion: testWidgetAPIVersion,
+		k8sKeyKind:       testWidgetKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "w",
+			k8sKeyNamespace: testDefaultNamespace,
+			k8sKeyLabels: map[string]interface{}{
 				orchestration.ResourceSourceDesignIdLabelKey: "not-a-uuid",
 			},
 		},
