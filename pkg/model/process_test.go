@@ -3,9 +3,11 @@ package model
 import (
 	"fmt"
 	"net"
+	"reflect"
 	"testing"
 
 	"github.com/meshery/meshkit/broker"
+	"github.com/meshery/meshkit/utils"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -86,5 +88,58 @@ func TestParseListServiceUnreachableLoadBalancerKeepsCapabilities(t *testing.T) 
 	}
 	if !found {
 		t.Fatalf("capabilities.urls = %v, want it to contain %q", urls, want)
+	}
+}
+
+func TestExtractServiceURLs(t *testing.T) {
+	svc := &K8SService{}
+	cases := []struct {
+		name             string
+		endpoint         *utils.Endpoint
+		externalVerified bool
+		want             []string
+	}{
+		{
+			name:             "nil endpoint returns empty slice",
+			endpoint:         nil,
+			externalVerified: true,
+			want:             []string{},
+		},
+		{
+			name: "externalVerified false drops external and keeps internal",
+			endpoint: &utils.Endpoint{
+				External: &utils.HostPort{Address: "203.0.113.1", Port: 80},
+				Internal: &utils.HostPort{Address: "10.96.0.10", Port: 8080},
+			},
+			externalVerified: false,
+			want:             []string{"http://10.96.0.10:8080"},
+		},
+		{
+			name: "externalVerified true keeps both external and internal",
+			endpoint: &utils.Endpoint{
+				External: &utils.HostPort{Address: "203.0.113.1", Port: 443},
+				Internal: &utils.HostPort{Address: "10.96.0.10", Port: 8080},
+			},
+			externalVerified: true,
+			want:             []string{"https://203.0.113.1:443", "http://10.96.0.10:8080"},
+		},
+		{
+			name: "invalid address or none is skipped",
+			endpoint: &utils.Endpoint{
+				External: &utils.HostPort{Address: "bad host", Port: 80},
+				Internal: &utils.HostPort{Address: "None", Port: 8080},
+			},
+			externalVerified: true,
+			want:             []string{},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := svc.extractServiceURLs(tc.endpoint, tc.externalVerified)
+			if got == nil || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("extractServiceURLs() = %#v, want %#v", got, tc.want)
+			}
+		})
 	}
 }
