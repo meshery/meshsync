@@ -4,10 +4,16 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 )
 
 func GenerateUniqueFileNameForSnapshot(format string) (string, error) {
+	format = strings.TrimPrefix(strings.TrimSpace(format), ".")
+	if format == "" {
+		return "", errors.New("snapshot format must not be empty")
+	}
+
 	// Get the current date and time
 	currentTime := time.Now()
 
@@ -25,6 +31,9 @@ func GenerateUniqueFileNameForSnapshot(format string) (string, error) {
 		if os.IsNotExist(err) {
 			gotTheName = true
 			break
+		}
+		if err != nil {
+			return "", err
 		}
 	}
 
