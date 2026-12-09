@@ -3,12 +3,14 @@ package file
 import (
 	"io"
 	"os"
+	"sync"
 
 	"sigs.k8s.io/yaml"
 )
 
 type YAMLWriter struct {
 	filename    string
+	mu          sync.Mutex
 	writeCloser io.WriteCloser
 }
 
@@ -32,9 +34,17 @@ func (w *YAMLWriter) Write(data any) (int, error) {
 	}
 
 	bytes = append(bytes, delimiter...)
+
+	// Serialize writes to the underlying io.WriteCloser so concurrent informer
+	// callbacks cannot interleave partial YAML documents, while keeping
+	// yaml.Marshal outside the lock.
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	return w.writeCloser.Write(bytes)
 }
 
 func (w *YAMLWriter) Close() error {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 	return w.writeCloser.Close()
 }
