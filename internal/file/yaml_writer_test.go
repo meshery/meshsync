@@ -90,3 +90,60 @@ func TestYAMLWriter_ConcurrentWritesSerialized(t *testing.T) {
 	docs := strings.Split(strings.TrimSuffix(dest.buf.String(), "---\n"), "---\n")
 	assert.Len(t, docs, goroutines*writesPerGoroutine)
 }
+
+type blockingCloseWriteCloser struct {
+	writeStarted chan struct{}
+	releaseWrite chan struct{}
+	inWrite      atomic.Bool
+	closeOverlap atomic.Bool
+	closed       atomic.Bool
+}
+
+func (b *blockingCloseWriteCloser) Write(p []byte) (int, error) {
+	b.inWrite.Store(true)
+	defer b.inWrite.Store(false)
+	close(b.writeStarted)
+	<-b.releaseWrite
+	return len(p), nil
+}
+
+func (b *blockingCloseWriteCloser) Close() error {
+	if b.inWrite.Load() {
+		b.closeOverlap.Store(true)
+	}
+	b.closed.Store(true)
+	return nil
+}
+
+func TestYAMLWriter_CloseWaitsForInFlightWrite(t *testing.T) {
+	dest := &blockingCloseWriteCloser{
+		writeStarted: make(chan struct{}),
+		releaseWrite: make(chan struct{}),
+	}
+	w := &YAMLWriter{
+		filename:    "close-race.yaml",
+		writeCloser: dest,
+	}
+
+	writeDone := make(chan error, 1)
+	go func() {
+		_, err := w.Write(map[string]string{"kind": "Pod"})
+		writeDone <- err
+	}()
+
+	<-dest.writeStarted
+
+	closeDone := make(chan error, 1)
+	go func() {
+		closeDone <- w.Close()
+	}()
+
+	assert.False(t, dest.closed.Load(), "Close must not reach the underlying writer while Write holds the lock")
+
+	close(dest.releaseWrite)
+
+	require.NoError(t, <-writeDone)
+	require.NoError(t, <-closeDone)
+	assert.True(t, dest.closed.Load())
+	assert.False(t, dest.closeOverlap.Load(), "YAMLWriter.Close must not overlap an in-flight Write")
+}
