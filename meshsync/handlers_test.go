@@ -28,6 +28,12 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
+const (
+	k8sKeyAPIVersion = "apiVersion"
+	k8sKeyKind       = "kind"
+	k8sKeyName       = "name"
+)
+
 // TestSplitIntoMultipleSlices tests the splitIntoMultipleSlices function
 // by providing different input test cases and comparing the output with the expected output.
 func TestSplitIntoMultipleSlices(t *testing.T) {
@@ -267,13 +273,13 @@ func crdEvent(eventType watch.EventType, group, plural, version string) watch.Ev
 	return watch.Event{
 		Type: eventType,
 		Object: &unstructured.Unstructured{Object: map[string]interface{}{
-			"apiVersion": "apiextensions.k8s.io/v1",
-			"kind":       "CustomResourceDefinition",
-			"metadata":   map[string]interface{}{"name": plural + "." + group},
+			k8sKeyAPIVersion: "apiextensions.k8s.io/v1",
+			k8sKeyKind:       "CustomResourceDefinition",
+			"metadata":       map[string]interface{}{k8sKeyName: plural + "." + group},
 			"spec": map[string]interface{}{
 				"group":    group,
 				"names":    map[string]interface{}{"plural": plural},
-				"versions": []interface{}{map[string]interface{}{"name": version}},
+				"versions": []interface{}{map[string]interface{}{k8sKeyName: version}},
 			},
 		}},
 	}
@@ -702,11 +708,13 @@ func TestRun_ConcurrentReSyncRace(t *testing.T) {
 }
 
 func TestListStoreObjectsFiltersOutputNamespaces(t *testing.T) {
+	const allowedNamespace = "allowed"
+
 	store := cache.NewStore(cache.MetaNamespaceKeyFunc)
-	for _, namespace := range []string{"allowed", "excluded"} {
+	for _, namespace := range []string{allowedNamespace, "excluded"} {
 		obj := &unstructured.Unstructured{Object: map[string]interface{}{
-			"apiVersion": "v1",
-			"kind":       "ConfigMap",
+			k8sKeyAPIVersion: "v1",
+			k8sKeyKind:       "ConfigMap",
 		}}
 		obj.SetName("settings")
 		obj.SetNamespace(namespace)
@@ -716,7 +724,7 @@ func TestListStoreObjectsFiltersOutputNamespaces(t *testing.T) {
 	}
 
 	if err := store.Add(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "typed", Namespace: "allowed"},
+		ObjectMeta: metav1.ObjectMeta{Name: "typed", Namespace: allowedNamespace},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -724,14 +732,14 @@ func TestListStoreObjectsFiltersOutputNamespaces(t *testing.T) {
 	h := &Handler{
 		stores: map[string]cache.Store{"configmaps": store},
 		outputFiltration: config.OutputFiltrationContainer{
-			NamespaceSet: config.NewOutputNamespaceSet("allowed"),
+			NamespaceSet: config.NewOutputNamespaceSet(allowedNamespace),
 		},
 	}
 	var namespaces []string
 	for _, obj := range h.listStoreObjects() {
 		namespaces = append(namespaces, obj.KubernetesResourceMeta.Namespace)
 	}
-	if !reflect.DeepEqual(namespaces, []string{"allowed"}) {
+	if !reflect.DeepEqual(namespaces, []string{allowedNamespace}) {
 		t.Fatalf("snapshot namespaces = %v, want [allowed]", namespaces)
 	}
 }
@@ -914,14 +922,14 @@ func TestNilKubeClientGuards(t *testing.T) {
 
 			logSessionID := "logs.default.pod.c.1"
 			h.addSession(logSessionID)
-			h.streamLogs(logSessionID, model.LogRequest{Namespace: "default", Name: "pod", Container: "c", ID: "1"}, config.ListenerConfig{})
+			h.streamLogs(logSessionID, model.LogRequest{Namespace: testLogNamespace, Name: "pod", Container: "c", ID: "1"}, config.ListenerConfig{})
 			if _, ok := h.getSession(logSessionID); ok {
 				t.Fatalf("streamLogs did not clean up session %q", logSessionID)
 			}
 
 			execSessionID := "exec.default.pod.c.1"
 			h.addSession(execSessionID)
-			h.streamSession(execSessionID, model.ExecRequest{Namespace: "default", Name: "pod", Container: "c", ID: "1"}, config.ListenerConfig{})
+			h.streamSession(execSessionID, model.ExecRequest{Namespace: testLogNamespace, Name: "pod", Container: "c", ID: "1"}, config.ListenerConfig{})
 			if _, ok := h.getSession(execSessionID); ok {
 				t.Fatalf("streamSession did not clean up session %q", execSessionID)
 			}

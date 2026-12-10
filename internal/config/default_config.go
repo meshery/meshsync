@@ -25,23 +25,23 @@ var (
 			},
 			{
 				Name:      "configmaps.v1.",
-				PublishTo: "meshery.meshsync.core",
+				PublishTo: DefaultPublishingSubject,
 			},
 			{
 				Name:      "nodes.v1.",
-				PublishTo: "meshery.meshsync.core",
+				PublishTo: DefaultPublishingSubject,
 			},
 			{
 				Name:      "secrets.v1.",
-				PublishTo: "meshery.meshsync.core",
+				PublishTo: DefaultPublishingSubject,
 			},
 			{
 				Name:      "persistentvolumes.v1.",
-				PublishTo: "meshery.meshsync.core",
+				PublishTo: DefaultPublishingSubject,
 			},
 			{
 				Name:      "persistentvolumeclaims.v1.",
-				PublishTo: "meshery.meshsync.core",
+				PublishTo: DefaultPublishingSubject,
 			},
 		},
 		LocalResourceKey: []PipelineConfig{

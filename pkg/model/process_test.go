@@ -47,21 +47,21 @@ func closedLocalPort(t *testing.T) int64 {
 func TestParseListServiceUnreachableLoadBalancerKeepsCapabilities(t *testing.T) {
 	port := closedLocalPort(t)
 	obj := unstructured.Unstructured{Object: map[string]interface{}{
-		"apiVersion": "v1",
-		"kind":       "Service",
-		"metadata": map[string]interface{}{
-			"name":      "web",
-			"namespace": "default",
-			"uid":       "svc-uid-1",
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       "Service",
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      testAppLabel,
+			k8sKeyNamespace: testDefaultNamespace,
+			"uid":           "svc-uid-1",
 		},
-		"spec": map[string]interface{}{
-			"type":      "LoadBalancer",
+		k8sKeySpec: map[string]interface{}{
+			k8sKeyType:  "LoadBalancer",
 			"clusterIP": "10.96.0.10",
 			"ports": []interface{}{
-				map[string]interface{}{"name": "http", "port": port, "nodePort": int64(30080), "protocol": "TCP"},
+				map[string]interface{}{k8sKeyName: "http", "port": port, "nodePort": int64(30080), "protocol": "TCP"},
 			},
 		},
-		"status": map[string]interface{}{
+		k8sKeyStatus: map[string]interface{}{
 			"loadBalancer": map[string]interface{}{
 				"ingress": []interface{}{
 					map[string]interface{}{"ip": "127.0.0.1"},

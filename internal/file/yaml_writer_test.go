@@ -12,6 +12,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const testYAMLKindKey = "kind"
+
 type trackingWriteCloser struct {
 	buf      bytes.Buffer
 	closed   bool
@@ -49,9 +51,9 @@ func TestYAMLWriter_WriteAndClose(t *testing.T) {
 		writeCloser: dest,
 	}
 
-	_, err := w.Write(map[string]string{"kind": "Pod", "name": "web-0"})
+	_, err := w.Write(map[string]string{testYAMLKindKey: "Pod", "name": "web-0"})
 	require.NoError(t, err)
-	_, err = w.Write(map[string]string{"kind": "Service", "name": "svc-0"})
+	_, err = w.Write(map[string]string{testYAMLKindKey: "Service", "name": "svc-0"})
 	require.NoError(t, err)
 	require.NoError(t, w.Close())
 
@@ -127,7 +129,7 @@ func TestYAMLWriter_CloseWaitsForInFlightWrite(t *testing.T) {
 
 	writeDone := make(chan error, 1)
 	go func() {
-		_, err := w.Write(map[string]string{"kind": "Pod"})
+		_, err := w.Write(map[string]string{testYAMLKindKey: "Pod"})
 		writeDone <- err
 	}()
 

@@ -64,6 +64,7 @@ func equalStrings(a, b []string) bool {
 
 // Fix 1: the bytes of a Read are published before its error is handled.
 func TestForwardChunksPublishesDataBeforeError(t *testing.T) {
+	const tailChunk = "tail"
 	cases := []struct {
 		name    string
 		reader  io.Reader
@@ -78,8 +79,8 @@ func TestForwardChunksPublishesDataBeforeError(t *testing.T) {
 		},
 		{
 			name:   "data returned with a wrapped io.EOF",
-			reader: &scriptedReader{steps: []readStep{{data: "tail", err: errWrappedEOF}}},
-			want:   []string{"tail"},
+			reader: &scriptedReader{steps: []readStep{{data: tailChunk, err: errWrappedEOF}}},
+			want:   []string{tailChunk},
 		},
 		{
 			name:   "wrapped io.EOF without data",
@@ -87,8 +88,8 @@ func TestForwardChunksPublishesDataBeforeError(t *testing.T) {
 		},
 		{
 			name:    "data returned with a read error",
-			reader:  &scriptedReader{steps: []readStep{{data: "line-1\n"}, {data: "tail", err: io.ErrUnexpectedEOF}}},
-			want:    []string{"line-1\n", "tail"},
+			reader:  &scriptedReader{steps: []readStep{{data: testFirstLine}, {data: tailChunk, err: io.ErrUnexpectedEOF}}},
+			want:    []string{testFirstLine, tailChunk},
 			wantErr: io.ErrUnexpectedEOF,
 		},
 		{
@@ -103,8 +104,8 @@ func TestForwardChunksPublishesDataBeforeError(t *testing.T) {
 		},
 		{
 			name:   "EOF after the data, in a separate read",
-			reader: &scriptedReader{steps: []readStep{{data: "line-1\n"}, {err: io.EOF}}},
-			want:   []string{"line-1\n"},
+			reader: &scriptedReader{steps: []readStep{{data: testFirstLine}, {err: io.EOF}}},
+			want:   []string{testFirstLine},
 		},
 	}
 	for _, tc := range cases {
@@ -223,6 +224,7 @@ func TestForwardChunksPassesInvalidBytesThrough(t *testing.T) {
 // A character cut short when the stream ends is published as-is - at EOF, on a
 // read error, and when the reader is closed - rather than discarded.
 func TestForwardChunksPublishesHeldBytesWhenStreamEnds(t *testing.T) {
+	const truncatedCheckmarkChunk = "ok\xe2\x9c"
 	cases := []struct {
 		name    string
 		steps   []readStep
@@ -231,12 +233,12 @@ func TestForwardChunksPublishesHeldBytesWhenStreamEnds(t *testing.T) {
 	}{
 		{
 			name:  "EOF in a separate read",
-			steps: []readStep{{data: "ok\xe2\x9c"}, {err: io.EOF}},
+			steps: []readStep{{data: truncatedCheckmarkChunk}, {err: io.EOF}},
 			want:  []string{"ok", "\xe2\x9c"},
 		},
 		{
 			name:  "EOF together with the last bytes",
-			steps: []readStep{{data: "ok\xe2\x9c", err: io.EOF}},
+			steps: []readStep{{data: truncatedCheckmarkChunk, err: io.EOF}},
 			want:  []string{"ok", "\xe2\x9c"},
 		},
 		{
@@ -247,7 +249,7 @@ func TestForwardChunksPublishesHeldBytesWhenStreamEnds(t *testing.T) {
 		},
 		{
 			name:  "wrapped EOF in a separate read",
-			steps: []readStep{{data: "ok\xe2\x9c"}, {err: errWrappedEOF}},
+			steps: []readStep{{data: truncatedCheckmarkChunk}, {err: errWrappedEOF}},
 			want:  []string{"ok", "\xe2\x9c"},
 		},
 		{

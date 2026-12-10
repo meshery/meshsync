@@ -162,7 +162,7 @@ func TestStreamSessionSurvivesTerminalResizeQueue(t *testing.T) {
 	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(releaseServer)
 
-	req := model.ExecRequest{ID: "req-resize", Namespace: "default", Name: "web-0", Container: "app"}
+	req := model.ExecRequest{ID: "req-resize", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
 	id := fmt.Sprintf("exec.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
 
 	msgCh := make(chan *broker.Message, 32)
@@ -186,7 +186,7 @@ func TestStreamSessionSurvivesTerminalResizeQueue(t *testing.T) {
 
 	stop := req
 	stop.Stop = true
-	if err := h.processExecRequest(model.ExecRequests{"stop": stop}, config.ListenerConfig{}); err != nil {
+	if err := h.processExecRequest(model.ExecRequests{testStopRequestKey: stop}, config.ListenerConfig{}); err != nil {
 		t.Fatalf("stop session: %v", err)
 	}
 	waitForSessionAbsent(t, h, id)
@@ -212,7 +212,7 @@ func TestStreamSessionKeepsUTF8CharactersWholeAcrossReads(t *testing.T) {
 	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(releaseServer)
 
-	req := model.ExecRequest{ID: "req-utf8", Namespace: "default", Name: "web-0", Container: "app"}
+	req := model.ExecRequest{ID: "req-utf8", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
 	id := fmt.Sprintf("exec.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
 
 	msgCh := make(chan *broker.Message, 32)
@@ -231,7 +231,7 @@ func TestStreamSessionKeepsUTF8CharactersWholeAcrossReads(t *testing.T) {
 
 	stop := req
 	stop.Stop = true
-	if err := h.processExecRequest(model.ExecRequests{"stop": stop}, config.ListenerConfig{}); err != nil {
+	if err := h.processExecRequest(model.ExecRequests{testStopRequestKey: stop}, config.ListenerConfig{}); err != nil {
 		t.Fatalf("stop session: %v", err)
 	}
 	waitForSessionAbsent(t, h, id)
@@ -282,7 +282,7 @@ func TestStreamSessionPublishesHeldBytesOnStop(t *testing.T) {
 	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(releaseServer)
 
-	req := model.ExecRequest{ID: "req-held", Namespace: "default", Name: "web-0", Container: "app"}
+	req := model.ExecRequest{ID: "req-held", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
 	id := fmt.Sprintf("exec.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
 
 	msgCh := make(chan *broker.Message, 32)
@@ -306,7 +306,7 @@ func TestStreamSessionPublishesHeldBytesOnStop(t *testing.T) {
 
 	stop := req
 	stop.Stop = true
-	if err := h.processExecRequest(model.ExecRequests{"stop": stop}, config.ListenerConfig{}); err != nil {
+	if err := h.processExecRequest(model.ExecRequests{testStopRequestKey: stop}, config.ListenerConfig{}); err != nil {
 		t.Fatalf("stop session: %v", err)
 	}
 	if out := receiveExecOutputSkippingErrors(t, msgCh); out != "\xc3" {
