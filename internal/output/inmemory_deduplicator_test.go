@@ -1,12 +1,12 @@
 package output
 
 import (
-	"fmt"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/meshery/meshkit/broker"
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
 	"github.com/stretchr/testify/assert"
@@ -115,13 +115,13 @@ func (w *selectiveFailWriter) Write(obj model.KubernetesResource, _ broker.Event
 	defer w.mu.Unlock()
 	if obj.KubernetesResourceMeta == nil {
 		if w.failNil {
-			return fmt.Errorf("transient nil-uid write error")
+			return meshkiterrors.New("test-transient-err", meshkiterrors.Alert, []string{"transient nil-uid write error"}, []string{"simulated failure"}, nil, nil)
 		}
 		w.written = append(w.written, obj)
 		return nil
 	}
 	if w.failUID[obj.KubernetesResourceMeta.UID] {
-		return fmt.Errorf("transient write error for %s", obj.KubernetesResourceMeta.UID)
+		return meshkiterrors.New("test-transient-err", meshkiterrors.Alert, []string{"transient write error"}, []string{obj.KubernetesResourceMeta.UID}, nil, nil)
 	}
 	w.written = append(w.written, obj)
 	return nil
@@ -174,7 +174,7 @@ func (w *blockingFailWriter) Write(obj model.KubernetesResource, _ broker.EventT
 	defer w.mu.Unlock()
 	if w.fail {
 		w.fail = false
-		return fmt.Errorf("transient failure")
+		return meshkiterrors.New("test-transient-err", meshkiterrors.Alert, []string{"transient failure"}, []string{"simulated failure"}, nil, nil)
 	}
 	w.written = append(w.written, obj)
 	return nil
@@ -216,4 +216,85 @@ func TestInMemoryDeduplicatorWriter_FlushRetryDoesNotOverwriteNewerWrite(t *test
 	require.NoError(t, writer.Flush())
 	require.Len(t, inner.written, 1)
 	assert.Equal(t, "v2", inner.written[0].KubernetesResourceMeta.ResourceVersion)
+}
+
+func awaitSignal(t *testing.T, ch <-chan struct{}, msg string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal(msg)
+	}
+}
+
+func TestInMemoryDeduplicatorWriter_ConcurrentFlushDoesNotRedeliverStaleVersion(t *testing.T) {
+	inner := &blockingFailWriter{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		fail:    true,
+	}
+	writer := NewInMemoryDeduplicatorWriter(inner)
+	cfg := config.PipelineConfig{}
+
+	require.NoError(t, writer.Write(resourceWithUID("uid-conc-1", "v1"), broker.Add, cfg))
+
+	flush1Done := make(chan error, 1)
+	go func() {
+		flush1Done <- writer.Flush()
+	}()
+
+	awaitSignal(t, inner.started, "timed out waiting for first Flush to enter Write")
+
+	// Newer version arrives while first Flush is blocked, then a second Flush starts concurrently.
+	require.NoError(t, writer.Write(resourceWithUID("uid-conc-1", "v2"), broker.Update, cfg))
+
+	flush2Done := make(chan error, 1)
+	go func() {
+		flush2Done <- writer.Flush()
+	}()
+
+	// Release first Flush; flushMu ensures second Flush waits for first Flush to requeue v1
+	// (which preserves v2) and then flushes only v2 without redelivering stale v1.
+	close(inner.release)
+
+	require.Error(t, <-flush1Done)
+	require.NoError(t, <-flush2Done)
+	require.NoError(t, writer.Flush())
+
+	require.Len(t, inner.written, 1)
+	assert.Equal(t, "v2", inner.written[0].KubernetesResourceMeta.ResourceVersion)
+}
+
+func TestInMemoryDeduplicatorWriter_FlushRetryPreservesNoUIDOrder(t *testing.T) {
+	inner := &blockingFailWriter{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+		fail:    true,
+	}
+	writer := NewInMemoryDeduplicatorWriter(inner)
+	cfg := config.PipelineConfig{}
+
+	first := model.KubernetesResource{Kind: "ConfigMap", KubernetesResourceMeta: nil}
+	second := model.KubernetesResource{Kind: "Secret", KubernetesResourceMeta: nil}
+
+	require.NoError(t, writer.Write(first, broker.Add, cfg))
+
+	flushDone := make(chan error, 1)
+	go func() {
+		flushDone <- writer.Flush()
+	}()
+
+	awaitSignal(t, inner.started, "timed out waiting for Flush to enter Write for no-UID item")
+
+	// Second no-UID item arrives while the first is blocked in Flush.
+	require.NoError(t, writer.Write(second, broker.Add, cfg))
+	close(inner.release)
+
+	require.Error(t, <-flushDone)
+
+	// Retry Flush must deliver the failed first item ahead of the second item.
+	require.NoError(t, writer.Flush())
+	require.Len(t, inner.written, 2)
+	assert.Equal(t, "ConfigMap", inner.written[0].Kind)
+	assert.Equal(t, "Secret", inner.written[1].Kind)
 }

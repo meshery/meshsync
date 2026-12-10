@@ -15,7 +15,8 @@ import (
 type InMemoryDeduplicatorWriter struct {
 	realWritter Writer
 
-	mu sync.Mutex
+	mu      sync.Mutex
+	flushMu sync.Mutex
 
 	// for this entities for which model.KubernetesResource.KubernetesResourceMeta != nil
 	storage map[string]*inMemoryDeduplicatorContainer
@@ -66,6 +67,12 @@ func (w *InMemoryDeduplicatorWriter) Flush() error {
 		return errors.New("in-memory deduplicator writer: nil underlying writer")
 	}
 
+	// Serialize concurrent Flush calls without holding w.mu across I/O so Write
+	// never blocks on Flush, while preventing a second Flush from flushing a
+	// newer version (v2) before an earlier failed Flush requeues stale (v1).
+	w.flushMu.Lock()
+	defer w.flushMu.Unlock()
+
 	w.mu.Lock()
 	// Quickly copy the data and reset the maps under lock.
 	storageToFlush := w.storage
@@ -102,6 +109,11 @@ func (w *InMemoryDeduplicatorWriter) Flush() error {
 	return nil
 }
 
+// requeueFailed restores items whose downstream write failed so a subsequent
+// Flush retries them. Retention is deliberately unbounded to avoid silent data
+// loss during transient outages (UID-keyed entries stay bounded by distinct
+// UIDs, while no-UID entries accumulate across failures); callers are expected
+// to bound Flush retry frequency.
 func (w *InMemoryDeduplicatorWriter) requeueFailed(
 	failedStorage map[string]*inMemoryDeduplicatorContainer,
 	failedNoUID []*inMemoryDeduplicatorContainer,
@@ -118,6 +130,8 @@ func (w *InMemoryDeduplicatorWriter) requeueFailed(
 		}
 	}
 	if len(failedNoUID) > 0 {
+		// Prepend failed no-UID items ahead of anything written while Flush was
+		// in flight so retry preserves original arrival order.
 		w.storageIfNoMetaUID = append(failedNoUID, w.storageIfNoMetaUID...)
 	}
 }
