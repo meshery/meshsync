@@ -88,3 +88,58 @@ func TestParseListServiceUnreachableLoadBalancerKeepsCapabilities(t *testing.T) 
 		t.Fatalf("capabilities.urls = %v, want it to contain %q", urls, want)
 	}
 }
+
+func TestValidateURLNoneSentinelVsHostnameSubstring(t *testing.T) {
+	svc := &K8SService{}
+
+	tests := []struct {
+		name    string
+		address string
+		port    int32
+		wantURL string
+		wantErr bool
+	}{
+		{
+			name:    "headless ClusterIP None is rejected",
+			address: "None",
+			port:    80,
+			wantErr: true,
+		},
+		{
+			name:    "lowercase none with whitespace is rejected",
+			address: " none ",
+			port:    443,
+			wantErr: true,
+		},
+		{
+			name:    "hostname starting with none is accepted",
+			address: "none.example.com",
+			port:    80,
+			wantURL: "http://none.example.com:80",
+		},
+		{
+			name:    "hostname containing none substring is accepted",
+			address: "nonessential.internal",
+			port:    443,
+			wantURL: "https://nonessential.internal:443",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := svc.validateURL(tc.address, tc.port)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("validateURL(%q, %d) = %q, nil; want error", tc.address, tc.port, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("validateURL(%q, %d) unexpected error: %v", tc.address, tc.port, err)
+			}
+			if got != tc.wantURL {
+				t.Fatalf("validateURL(%q, %d) = %q, want %q", tc.address, tc.port, got, tc.wantURL)
+			}
+		})
+	}
+}
