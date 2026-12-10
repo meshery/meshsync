@@ -446,3 +446,142 @@ func assertJSONEqual(t *testing.T, got string, want map[string]string) {
 		}
 	}
 }
+
+func BenchmarkParseList_Deployment(b *testing.B) {
+	obj := unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]interface{}{
+				"name":              "web-app",
+				"namespace":         "production",
+				"uid":               "12345678-1234-1234-1234-1234567890ab",
+				"resourceVersion":   "987654",
+				"generation":        int64(3),
+				"creationTimestamp": "2026-01-01T00:00:00Z",
+				"labels": map[string]interface{}{
+					"app":     "web",
+					"env":     "prod",
+					"version": "v1.2.3",
+				},
+				"annotations": map[string]interface{}{
+					"deployment.kubernetes.io/revision": "3",
+				},
+				"finalizers": []interface{}{"foregroundDeletion"},
+				"managedFields": []interface{}{
+					map[string]interface{}{"manager": "kubectl", "operation": "Apply"},
+					map[string]interface{}{"manager": "kube-controller-manager", "operation": "Update"},
+				},
+			},
+			"spec": map[string]interface{}{
+				"replicas": int64(3),
+				"selector": map[string]interface{}{
+					"matchLabels": map[string]interface{}{"app": "web"},
+				},
+			},
+			"status": map[string]interface{}{
+				"availableReplicas": int64(3),
+				"readyReplicas":     int64(3),
+			},
+		},
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = ParseList(obj, broker.Add, "cluster-1")
+	}
+}
+
+const wantJSONNull = "null"
+
+func TestParseList_PreservesMetadataLifecycleFields(t *testing.T) {
+	obj := unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "example.com/v1",
+			"kind":       "Widget",
+			"metadata": map[string]interface{}{
+				"name":                       "my-widget-abc",
+				"generateName":               "my-widget-",
+				"namespace":                  "default",
+				"selfLink":                   "/apis/example.com/v1/namespaces/default/widgets/my-widget-abc",
+				"clusterName":                "prod-cluster",
+				"deletionTimestamp":          "2026-12-10T12:00:00Z",
+				"deletionGracePeriodSeconds": int64(30),
+			},
+		},
+	}
+
+	got := ParseList(obj, broker.Update, "cluster-1")
+	if got.KubernetesResourceMeta == nil {
+		t.Fatal("expected KubernetesResourceMeta to be populated")
+	}
+	m := got.KubernetesResourceMeta
+	if m.GenerateName != "my-widget-" {
+		t.Errorf("GenerateName = %q, want %q", m.GenerateName, "my-widget-")
+	}
+	if m.SelfLink != "/apis/example.com/v1/namespaces/default/widgets/my-widget-abc" {
+		t.Errorf("SelfLink = %q", m.SelfLink)
+	}
+	if m.ClusterName != "prod-cluster" {
+		t.Errorf("ClusterName = %q, want %q", m.ClusterName, "prod-cluster")
+	}
+	if m.DeletionTimestamp != "2026-12-10T12:00:00Z" {
+		t.Errorf("DeletionTimestamp = %q", m.DeletionTimestamp)
+	}
+	if m.DeletionGracePeriodSeconds == nil || *m.DeletionGracePeriodSeconds != 30 {
+		t.Errorf("DeletionGracePeriodSeconds = %v, want 30", m.DeletionGracePeriodSeconds)
+	}
+}
+
+func TestParseList_PreservesNullAndTypedOpaqueFields(t *testing.T) {
+	nullObj := unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "example.com/v1",
+			"kind":       "Widget",
+			"metadata": map[string]interface{}{
+				"name":            "w-null",
+				"finalizers":      nil,
+				"ownerReferences": nil,
+			},
+			"data":       nil,
+			"binaryData": nil,
+			"stringData": nil,
+			"immutable":  nil,
+		},
+	}
+
+	gotNull := ParseList(nullObj, broker.Update, "cluster-1")
+	if gotNull.KubernetesResourceMeta.Finalizers != wantJSONNull {
+		t.Errorf("Finalizers = %q, want %q", gotNull.KubernetesResourceMeta.Finalizers, wantJSONNull)
+	}
+	if gotNull.KubernetesResourceMeta.OwnerReferences != wantJSONNull {
+		t.Errorf("OwnerReferences = %q, want %q", gotNull.KubernetesResourceMeta.OwnerReferences, wantJSONNull)
+	}
+	for field, val := range map[string]string{
+		"data":       gotNull.Data,
+		"binaryData": gotNull.BinaryData,
+		"stringData": gotNull.StringData,
+		"immutable":  gotNull.Immutable,
+	} {
+		if val != wantJSONNull {
+			t.Errorf("%s = %q, want %q", field, val, wantJSONNull)
+		}
+	}
+
+	typedObj := unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "example.com/v1",
+			"kind":       "Widget",
+			"data":       "hello",
+			"type":       7,
+		},
+	}
+	gotTyped := ParseList(typedObj, broker.Add, "cluster-1")
+	if gotTyped.Data != "hello" {
+		t.Errorf("Data = %q, want %q", gotTyped.Data, "hello")
+	}
+	if gotTyped.Type != "7" {
+		t.Errorf("Type = %q, want %q", gotTyped.Type, "7")
+	}
+}
