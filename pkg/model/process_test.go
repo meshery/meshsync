@@ -50,7 +50,7 @@ func TestParseListServiceUnreachableLoadBalancerKeepsCapabilities(t *testing.T) 
 		k8sKeyAPIVersion: "v1",
 		k8sKeyKind:       "Service",
 		k8sKeyMetadata: map[string]interface{}{
-			k8sKeyName:      "web",
+			k8sKeyName:      testAppLabel,
 			k8sKeyNamespace: testDefaultNamespace,
 			"uid":           "svc-uid-1",
 		},

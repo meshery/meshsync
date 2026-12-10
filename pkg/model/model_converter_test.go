@@ -22,6 +22,11 @@ const (
 	k8sKeyData       = "data"
 	k8sKeySpec       = "spec"
 	k8sKeyStatus     = "status"
+	k8sKeyStringData = "stringData"
+	k8sKeyBinaryData = "binaryData"
+	k8sKeyManager    = "manager"
+	k8sKeyOperation  = "operation"
+	k8sKeyApp        = "app"
 
 	testDefaultNamespace     = "default"
 	testConfigMapKind        = "ConfigMap"
@@ -33,6 +38,7 @@ const (
 	testSecretPasswordBase64 = "cGFzc3dvcmQ="
 	testSecretUsernameBase64 = "YWRtaW4="
 	testSecretPlaintextToken = "plaintext-token"
+	testAppLabel             = "web"
 )
 
 // newUnstructured builds an *unstructured.Unstructured from a nested map, the
@@ -53,8 +59,8 @@ func TestParseList_ManagedFieldsNotCaptured(t *testing.T) {
 			k8sKeyNamespace: testDefaultNamespace,
 			"managedFields": []interface{}{
 				map[string]interface{}{
-					"manager":   "kube-controller-manager",
-					"operation": "Update",
+					k8sKeyManager:   "kube-controller-manager",
+					k8sKeyOperation: "Update",
 					"fieldsV1": map[string]interface{}{
 						"f:data": map[string]interface{}{},
 					},
@@ -79,7 +85,6 @@ func TestParseList_ManagedFieldsNotCaptured(t *testing.T) {
 // kubectl.kubernetes.io/last-applied-configuration annotation, must not keep
 // the escape sequences from the serialized object.
 func TestParseList_LabelAndAnnotationValuesUnescaped(t *testing.T) {
-	const testAppLabel = "web"
 	lastAppliedKey := "kubectl.kubernetes.io/last-applied-configuration"
 	lastApplied := `{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"cm"}}` + "\n"
 	description := "line one\nline \"two\" C:\\path é"
@@ -91,7 +96,7 @@ func TestParseList_LabelAndAnnotationValuesUnescaped(t *testing.T) {
 			k8sKeyName:      "cm",
 			k8sKeyNamespace: testDefaultNamespace,
 			k8sKeyLabels: map[string]interface{}{
-				"app": testAppLabel,
+				k8sKeyApp: testAppLabel,
 			},
 			"annotations": map[string]interface{}{
 				lastAppliedKey: lastApplied,
@@ -110,8 +115,8 @@ func TestParseList_LabelAndAnnotationValuesUnescaped(t *testing.T) {
 	for _, l := range result.KubernetesResourceMeta.Labels {
 		labels[l.Key] = l.Value
 	}
-	if labels["app"] != testAppLabel {
-		t.Errorf("label app: got %q, want %q", labels["app"], testAppLabel)
+	if labels[k8sKeyApp] != testAppLabel {
+		t.Errorf("label app: got %q, want %q", labels[k8sKeyApp], testAppLabel)
 	}
 
 	annotations := map[string]string{}
@@ -148,7 +153,7 @@ func TestParseList_SecretRedactionDisabledByDefault(t *testing.T) {
 			testSecretKeyPassword: testSecretPasswordBase64,
 			testSecretKeyUsername: testSecretUsernameBase64,
 		},
-		"stringData": map[string]interface{}{
+		k8sKeyStringData: map[string]interface{}{
 			testSecretKeyToken: testSecretPlaintextToken,
 		},
 	})
@@ -185,10 +190,10 @@ func TestParseList_SecretRedactionEnabled(t *testing.T) {
 			testSecretKeyPassword: testSecretPasswordBase64,
 			testSecretKeyUsername: testSecretUsernameBase64,
 		},
-		"stringData": map[string]interface{}{
+		k8sKeyStringData: map[string]interface{}{
 			testSecretKeyToken: testSecretPlaintextToken,
 		},
-		"binaryData": map[string]interface{}{
+		k8sKeyBinaryData: map[string]interface{}{
 			"cert": "YmluYXJ5",
 		},
 	})
@@ -475,17 +480,17 @@ func assertJSONEqual(t *testing.T, got string, want map[string]string) {
 func BenchmarkParseList_Deployment(b *testing.B) {
 	obj := unstructured.Unstructured{
 		Object: map[string]interface{}{
-			"apiVersion": "apps/v1",
-			"kind":       "Deployment",
-			"metadata": map[string]interface{}{
-				"name":              "web-app",
+			k8sKeyAPIVersion: "apps/v1",
+			k8sKeyKind:       "Deployment",
+			k8sKeyMetadata: map[string]interface{}{
+				k8sKeyName:          "web-app",
 				"namespace":         "production",
 				"uid":               "12345678-1234-1234-1234-1234567890ab",
 				"resourceVersion":   "987654",
 				"generation":        int64(3),
 				"creationTimestamp": "2026-01-01T00:00:00Z",
 				"labels": map[string]interface{}{
-					"app":     "web",
+					k8sKeyApp: testAppLabel,
 					"env":     "prod",
 					"version": "v1.2.3",
 				},
@@ -494,14 +499,14 @@ func BenchmarkParseList_Deployment(b *testing.B) {
 				},
 				"finalizers": []interface{}{"foregroundDeletion"},
 				"managedFields": []interface{}{
-					map[string]interface{}{"manager": "kubectl", "operation": "Apply"},
-					map[string]interface{}{"manager": "kube-controller-manager", "operation": "Update"},
+					map[string]interface{}{k8sKeyManager: "kubectl", k8sKeyOperation: "Apply"},
+					map[string]interface{}{k8sKeyManager: "kube-controller-manager", k8sKeyOperation: "Update"},
 				},
 			},
 			"spec": map[string]interface{}{
 				"replicas": int64(3),
 				"selector": map[string]interface{}{
-					"matchLabels": map[string]interface{}{"app": "web"},
+					"matchLabels": map[string]interface{}{k8sKeyApp: testAppLabel},
 				},
 			},
 			"status": map[string]interface{}{
@@ -523,10 +528,10 @@ const wantJSONNull = "null"
 func TestParseList_PreservesMetadataLifecycleFields(t *testing.T) {
 	obj := unstructured.Unstructured{
 		Object: map[string]interface{}{
-			"apiVersion": "example.com/v1",
-			"kind":       "Widget",
-			"metadata": map[string]interface{}{
-				"name":                       "my-widget-abc",
+			k8sKeyAPIVersion: testWidgetAPIVersion,
+			k8sKeyKind:       testWidgetKind,
+			k8sKeyMetadata: map[string]interface{}{
+				k8sKeyName:                   "my-widget-abc",
 				"generateName":               "my-widget-",
 				"namespace":                  "default",
 				"selfLink":                   "/apis/example.com/v1/namespaces/default/widgets/my-widget-abc",
@@ -562,17 +567,17 @@ func TestParseList_PreservesMetadataLifecycleFields(t *testing.T) {
 func TestParseList_PreservesNullAndTypedOpaqueFields(t *testing.T) {
 	nullObj := unstructured.Unstructured{
 		Object: map[string]interface{}{
-			"apiVersion": "example.com/v1",
-			"kind":       "Widget",
-			"metadata": map[string]interface{}{
-				"name":            "w-null",
+			k8sKeyAPIVersion: testWidgetAPIVersion,
+			k8sKeyKind:       testWidgetKind,
+			k8sKeyMetadata: map[string]interface{}{
+				k8sKeyName:        "w-null",
 				"finalizers":      nil,
 				"ownerReferences": nil,
 			},
-			"data":       nil,
-			"binaryData": nil,
-			"stringData": nil,
-			"immutable":  nil,
+			k8sKeyData:       nil,
+			k8sKeyBinaryData: nil,
+			k8sKeyStringData: nil,
+			"immutable":      nil,
 		},
 	}
 
@@ -584,10 +589,10 @@ func TestParseList_PreservesNullAndTypedOpaqueFields(t *testing.T) {
 		t.Errorf("OwnerReferences = %q, want %q", gotNull.KubernetesResourceMeta.OwnerReferences, wantJSONNull)
 	}
 	for field, val := range map[string]string{
-		"data":       gotNull.Data,
-		"binaryData": gotNull.BinaryData,
-		"stringData": gotNull.StringData,
-		"immutable":  gotNull.Immutable,
+		k8sKeyData:       gotNull.Data,
+		k8sKeyBinaryData: gotNull.BinaryData,
+		k8sKeyStringData: gotNull.StringData,
+		"immutable":      gotNull.Immutable,
 	} {
 		if val != wantJSONNull {
 			t.Errorf("%s = %q, want %q", field, val, wantJSONNull)
@@ -596,10 +601,10 @@ func TestParseList_PreservesNullAndTypedOpaqueFields(t *testing.T) {
 
 	typedObj := unstructured.Unstructured{
 		Object: map[string]interface{}{
-			"apiVersion": "example.com/v1",
-			"kind":       "Widget",
-			"data":       "hello",
-			"type":       7,
+			k8sKeyAPIVersion: testWidgetAPIVersion,
+			k8sKeyKind:       testWidgetKind,
+			"data":           "hello",
+			"type":           7,
 		},
 	}
 	gotTyped := ParseList(typedObj, broker.Add, "cluster-1")
