@@ -446,3 +446,49 @@ func assertJSONEqual(t *testing.T, got string, want map[string]string) {
 		}
 	}
 }
+
+func BenchmarkParseList_Deployment(b *testing.B) {
+	obj := unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]interface{}{
+				"name":              "web-app",
+				"namespace":         "production",
+				"uid":               "12345678-1234-1234-1234-1234567890ab",
+				"resourceVersion":   "987654",
+				"generation":        int64(3),
+				"creationTimestamp": "2026-01-01T00:00:00Z",
+				"labels": map[string]interface{}{
+					"app":     "web",
+					"env":     "prod",
+					"version": "v1.2.3",
+				},
+				"annotations": map[string]interface{}{
+					"deployment.kubernetes.io/revision": "3",
+				},
+				"finalizers": []interface{}{"foregroundDeletion"},
+				"managedFields": []interface{}{
+					map[string]interface{}{"manager": "kubectl", "operation": "Apply"},
+					map[string]interface{}{"manager": "kube-controller-manager", "operation": "Update"},
+				},
+			},
+			"spec": map[string]interface{}{
+				"replicas": int64(3),
+				"selector": map[string]interface{}{
+					"matchLabels": map[string]interface{}{"app": "web"},
+				},
+			},
+			"status": map[string]interface{}{
+				"availableReplicas": int64(3),
+				"readyReplicas":     int64(3),
+			},
+		},
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		_ = ParseList(obj, broker.Add, "cluster-1")
+	}
+}
