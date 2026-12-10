@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
 	"github.com/google/uuid"
@@ -67,11 +68,31 @@ func redactSecretData(raw []byte) string {
 }
 
 func marshalField(v interface{}) string {
+	if s, ok := v.(string); ok {
+		return s
+	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		return ""
 	}
 	return string(b)
+}
+
+func marshalOpaqueField(v interface{}, redact bool) string {
+	if s, ok := v.(string); ok {
+		if redact {
+			return redactSecretData([]byte(s))
+		}
+		return s
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	if redact {
+		return redactSecretData(raw)
+	}
+	return string(raw)
 }
 
 func appendKeyValue(kvs []*KubernetesKeyValue, kind, k, val string, patternResource *uuid.UUID) ([]*KubernetesKeyValue, *uuid.UUID) {
@@ -92,8 +113,14 @@ func extractKeyValues(raw interface{}, kind string) ([]*KubernetesKeyValue, *uui
 	var patternResource *uuid.UUID
 	switch m := raw.(type) {
 	case map[string]interface{}:
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
 		kvs := make([]*KubernetesKeyValue, 0, len(m))
-		for k, v := range m {
+		for _, k := range keys {
+			v := m[k]
 			val := ""
 			if v != nil {
 				val = fmt.Sprint(v)
@@ -102,9 +129,14 @@ func extractKeyValues(raw interface{}, kind string) ([]*KubernetesKeyValue, *uui
 		}
 		return kvs, patternResource
 	case map[string]string:
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
 		kvs := make([]*KubernetesKeyValue, 0, len(m))
-		for k, v := range m {
-			kvs, patternResource = appendKeyValue(kvs, kind, k, v, patternResource)
+		for _, k := range keys {
+			kvs, patternResource = appendKeyValue(kvs, kind, k, m[k], patternResource)
 		}
 		return kvs, patternResource
 	default:
@@ -189,37 +221,16 @@ func ParseList(
 
 	redactSecrets := result.Kind == secretKind && redactSecretsEnabled()
 	if objData, ok := object.Object["data"]; ok {
-		raw, err := json.Marshal(objData)
-		if err == nil {
-			if redactSecrets {
-				result.Data = redactSecretData(raw)
-			} else {
-				result.Data = string(raw)
-			}
-		}
+		result.Data = marshalOpaqueField(objData, redactSecrets)
 	}
 	if binaryData, ok := object.Object["binaryData"]; ok {
-		raw, err := json.Marshal(binaryData)
-		if err == nil {
-			if redactSecrets {
-				result.BinaryData = redactSecretData(raw)
-			} else {
-				result.BinaryData = string(raw)
-			}
-		}
+		result.BinaryData = marshalOpaqueField(binaryData, redactSecrets)
 	}
 	if stringData, ok := object.Object["stringData"]; ok {
-		raw, err := json.Marshal(stringData)
-		if err == nil {
-			if redactSecrets {
-				result.StringData = redactSecretData(raw)
-			} else {
-				result.StringData = string(raw)
-			}
-		}
+		result.StringData = marshalOpaqueField(stringData, redactSecrets)
 	}
-	if objType, ok := object.Object["type"].(string); ok {
-		result.Type = objType
+	if objType, ok := object.Object["type"]; ok {
+		result.Type = marshalField(objType)
 	}
 
 	result.ClusterID = clusterID

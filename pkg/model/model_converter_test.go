@@ -493,7 +493,9 @@ func BenchmarkParseList_Deployment(b *testing.B) {
 	}
 }
 
-func TestParseList_PreservesMetadataLifecycleAndNullOpaqueFields(t *testing.T) {
+const wantJSONNull = "null"
+
+func TestParseList_PreservesMetadataLifecycleFields(t *testing.T) {
 	obj := unstructured.Unstructured{
 		Object: map[string]interface{}{
 			"apiVersion": "example.com/v1",
@@ -506,13 +508,7 @@ func TestParseList_PreservesMetadataLifecycleAndNullOpaqueFields(t *testing.T) {
 				"clusterName":                "prod-cluster",
 				"deletionTimestamp":          "2026-12-10T12:00:00Z",
 				"deletionGracePeriodSeconds": int64(30),
-				"finalizers":                 nil,
-				"ownerReferences":            nil,
 			},
-			"data":       nil,
-			"binaryData": nil,
-			"stringData": nil,
-			"immutable":  nil,
 		},
 	}
 
@@ -536,10 +532,56 @@ func TestParseList_PreservesMetadataLifecycleAndNullOpaqueFields(t *testing.T) {
 	if m.DeletionGracePeriodSeconds == nil || *m.DeletionGracePeriodSeconds != 30 {
 		t.Errorf("DeletionGracePeriodSeconds = %v, want 30", m.DeletionGracePeriodSeconds)
 	}
-	if m.Finalizers != "null" || m.OwnerReferences != "null" {
-		t.Errorf("Finalizers=%q OwnerReferences=%q, want \"null\"", m.Finalizers, m.OwnerReferences)
+}
+
+func TestParseList_PreservesNullAndTypedOpaqueFields(t *testing.T) {
+	nullObj := unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "example.com/v1",
+			"kind":       "Widget",
+			"metadata": map[string]interface{}{
+				"name":            "w-null",
+				"finalizers":      nil,
+				"ownerReferences": nil,
+			},
+			"data":       nil,
+			"binaryData": nil,
+			"stringData": nil,
+			"immutable":  nil,
+		},
 	}
-	if got.Data != "null" || got.BinaryData != "null" || got.StringData != "null" || got.Immutable != "null" {
-		t.Errorf("expected explicit null opaque fields to be \"null\", got data=%q binaryData=%q stringData=%q immutable=%q", got.Data, got.BinaryData, got.StringData, got.Immutable)
+
+	gotNull := ParseList(nullObj, broker.Update, "cluster-1")
+	if gotNull.KubernetesResourceMeta.Finalizers != wantJSONNull {
+		t.Errorf("Finalizers = %q, want %q", gotNull.KubernetesResourceMeta.Finalizers, wantJSONNull)
+	}
+	if gotNull.KubernetesResourceMeta.OwnerReferences != wantJSONNull {
+		t.Errorf("OwnerReferences = %q, want %q", gotNull.KubernetesResourceMeta.OwnerReferences, wantJSONNull)
+	}
+	for field, val := range map[string]string{
+		"data":       gotNull.Data,
+		"binaryData": gotNull.BinaryData,
+		"stringData": gotNull.StringData,
+		"immutable":  gotNull.Immutable,
+	} {
+		if val != wantJSONNull {
+			t.Errorf("%s = %q, want %q", field, val, wantJSONNull)
+		}
+	}
+
+	typedObj := unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "example.com/v1",
+			"kind":       "Widget",
+			"data":       "hello",
+			"type":       7,
+		},
+	}
+	gotTyped := ParseList(typedObj, broker.Add, "cluster-1")
+	if gotTyped.Data != "hello" {
+		t.Errorf("Data = %q, want %q", gotTyped.Data, "hello")
+	}
+	if gotTyped.Type != "7" {
+		t.Errorf("Type = %q, want %q", gotTyped.Type, "7")
 	}
 }
