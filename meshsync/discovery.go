@@ -22,9 +22,18 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
-func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
+func (h *Handler) loadPipelineConfigs() (map[string]config.PipelineConfigs, error) {
 	pipelineConfigs := make(map[string]config.PipelineConfigs, 10)
-	err := h.Config.GetObject(config.ResourcesKey, &pipelineConfigs)
+	h.configMu.Lock()
+	defer h.configMu.Unlock()
+	if err := h.Config.GetObject(config.ResourcesKey, &pipelineConfigs); err != nil {
+		return nil, err
+	}
+	return pipelineConfigs, nil
+}
+
+func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
+	pipelineConfigs, err := h.loadPipelineConfigs()
 	if err != nil {
 		h.Log.Error(ErrGetObject(err))
 		return
