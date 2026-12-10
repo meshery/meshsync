@@ -28,6 +28,9 @@ func NewYAMLWriter(filename string) (*YAMLWriter, error) {
 var delimiter = []byte{'-', '-', '-', '\n'}
 
 func (w *YAMLWriter) Write(data any) (int, error) {
+	if w == nil {
+		return 0, ErrNilYAMLWriter()
+	}
 	bytes, err := yaml.Marshal(data)
 	if err != nil {
 		return 0, err
@@ -40,11 +43,22 @@ func (w *YAMLWriter) Write(data any) (int, error) {
 	// yaml.Marshal outside the lock.
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if w.writeCloser == nil {
+		return 0, ErrNilYAMLWriter()
+	}
 	return w.writeCloser.Write(bytes)
 }
 
 func (w *YAMLWriter) Close() error {
+	if w == nil {
+		return nil
+	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	return w.writeCloser.Close()
+	if w.writeCloser == nil {
+		return nil
+	}
+	err := w.writeCloser.Close()
+	w.writeCloser = nil
+	return err
 }
