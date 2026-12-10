@@ -21,9 +21,9 @@ on:
           required: true
           default: ''
       release-channel:
-          description: 'Release Channel'     
+          description: 'Release Channel (used only when release-ver is set)'
           required: true
-          default: 'edge'
+          default: 'stable'
 
 env:
   GIT_VERSION: ${{github.event.inputs.release-ver}}
@@ -89,13 +89,17 @@ jobs:
             # An edge build reports the newest release it follows. Sort by
             # version, not by name, so v1.0.10 comes after v1.0.9, and skip the
             # peeled "^{}" entries of annotated tags.
-            version=$(git ls-remote --tags --sort=-v:refname origin 'v*' | cut -f2 | grep -v '\^{}$' | head -1 | sed 's#^refs/tags/##')
+            # sed -n '1p' reads the whole list; head would close the pipe early
+            # and fail the step with SIGPIPE under pipefail once tags pile up.
+            version=$(git ls-remote --tags --sort=-v:refname origin 'v*' | cut -f2 | grep -v '\^{}$' | sed -n '1p' | sed 's#^refs/tags/##')
           fi
 
-          echo "is_release=$is_release" >> "$GITHUB_OUTPUT"
-          echo "channel=$channel" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-          echo "stripped=${version#v}" >> "$GITHUB_OUTPUT"
+          {
+            echo "is_release=$is_release"
+            echo "channel=$channel"
+            echo "version=$version"
+            echo "stripped=${version#v}"
+          } >> "$GITHUB_OUTPUT"
           echo "Release channel: $channel, version: $version, release build: $is_release"
         shell: bash
 
@@ -128,7 +132,9 @@ jobs:
         name: Build and Push 
         uses: docker/build-push-action@v6
         with:
-          context: "{{defaultContext}}"
+          # Build the workspace checkout, not the Git context of the triggering
+          # ref, so a manual release run builds the tag checked out above.
+          context: .
           push: true
           build-args: |
             GIT_STRIPPED_VERSION=${{ steps.release.outputs.stripped }}
