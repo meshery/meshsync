@@ -1,15 +1,12 @@
 package file
 
 import (
-	"errors"
 	"io"
 	"os"
 	"sync"
 
 	"sigs.k8s.io/yaml"
 )
-
-var errNilYAMLWriter = errors.New("yaml writer is nil")
 
 type YAMLWriter struct {
 	filename    string
@@ -32,7 +29,7 @@ var delimiter = []byte{'-', '-', '-', '\n'}
 
 func (w *YAMLWriter) Write(data any) (int, error) {
 	if w == nil {
-		return 0, errNilYAMLWriter
+		return 0, ErrNilYAMLWriter()
 	}
 	bytes, err := yaml.Marshal(data)
 	if err != nil {
@@ -47,7 +44,7 @@ func (w *YAMLWriter) Write(data any) (int, error) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.writeCloser == nil {
-		return 0, errNilYAMLWriter
+		return 0, ErrNilYAMLWriter()
 	}
 	return w.writeCloser.Write(bytes)
 }

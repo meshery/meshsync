@@ -20,18 +20,19 @@ import (
 	"strings"
 	"testing"
 
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/stretchr/testify/require"
 )
 
 func TestYAMLWriter(t *testing.T) {
 	var nilWriter *YAMLWriter
 	_, err := nilWriter.Write(map[string]string{"k": "v"})
-	require.ErrorIs(t, err, errNilYAMLWriter)
+	require.Equal(t, ErrNilYAMLWriterCode, meshkiterrors.GetCode(err))
 	require.NoError(t, nilWriter.Close())
 
 	zeroWriter := &YAMLWriter{}
 	_, err = zeroWriter.Write(map[string]string{"k": "v"})
-	require.ErrorIs(t, err, errNilYAMLWriter)
+	require.Equal(t, ErrNilYAMLWriterCode, meshkiterrors.GetCode(err))
 	require.NoError(t, zeroWriter.Close())
 
 	path := filepath.Join(t.TempDir(), "snapshot.yaml")
@@ -45,7 +46,7 @@ func TestYAMLWriter(t *testing.T) {
 	require.NoError(t, w.Close())
 
 	_, err = w.Write(map[string]string{"kind": "Service"})
-	require.ErrorIs(t, err, errNilYAMLWriter)
+	require.Equal(t, ErrNilYAMLWriterCode, meshkiterrors.GetCode(err))
 
 	content, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -56,6 +57,7 @@ func TestGenerateUniqueFileNameForSnapshot(t *testing.T) {
 	for _, invalid := range []string{"", ".", "...", "yaml/../../tmp/x", `yaml\x`, "ya ml"} {
 		_, err := GenerateUniqueFileNameForSnapshot(invalid)
 		require.Error(t, err, "expected error for format %q", invalid)
+		require.Equal(t, ErrInvalidSnapshotFormatCode, meshkiterrors.GetCode(err))
 	}
 
 	dir := t.TempDir()
@@ -71,4 +73,8 @@ func TestGenerateUniqueFileNameForSnapshot(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, strings.HasSuffix(second, "-01.yaml"))
 	require.False(t, strings.Contains(second, "..yaml"))
+
+	_, err = GenerateUniqueFileNameForSnapshot("yaml\x00")
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "no unique name available")
 }
