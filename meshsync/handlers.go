@@ -273,6 +273,10 @@ loop:
 	h.Log.Debug("Stopping ListenToRequests")
 }
 
+// loadListenerConfigs reads the broker listener configuration. ListenersKey is
+// written once during startup in pkg/lib/meshsync.Run before ListenToRequests
+// starts and is not mutated by updatePipelineConfig or applyWatchList, so it
+// does not need configMu.
 func (h *Handler) loadListenerConfigs() (map[string]config.ListenerConfig, error) {
 	listenerConfigs := make(map[string]config.ListenerConfig, 10)
 	if err := h.Config.GetObject(config.ListenersKey, &listenerConfigs); err != nil {

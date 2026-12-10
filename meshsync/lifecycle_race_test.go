@@ -159,6 +159,8 @@ type raceDetectingConfigHandler struct {
 	config.Handler
 	inSet      atomic.Bool
 	overlap    atomic.Bool
+	getCount   atomic.Int32
+	setOnce    sync.Once
 	setStarted chan struct{}
 	releaseSet chan struct{}
 }
@@ -166,12 +168,15 @@ type raceDetectingConfigHandler struct {
 func (c *raceDetectingConfigHandler) SetObject(key string, value interface{}) error {
 	c.inSet.Store(true)
 	defer c.inSet.Store(false)
-	close(c.setStarted)
+	c.setOnce.Do(func() {
+		close(c.setStarted)
+	})
 	<-c.releaseSet
 	return c.Handler.SetObject(key, value)
 }
 
 func (c *raceDetectingConfigHandler) GetObject(key string, result interface{}) error {
+	c.getCount.Add(1)
 	if c.inSet.Load() {
 		c.overlap.Store(true)
 	}
@@ -216,12 +221,20 @@ func TestStartDiscoveryConfigReadWriteRace(t *testing.T) {
 
 	awaitDone(t, cfg.setStarted, "timed out waiting for applyWatchList to enter Config.SetObject")
 
+	discoveryStarted := make(chan struct{})
 	discoveryDone := make(chan struct{})
 	go func() {
 		defer close(discoveryDone)
+		close(discoveryStarted)
 		h.startDiscovery(make(chan struct{}))
 	}()
 
+	awaitDone(t, discoveryStarted, "timed out waiting for startDiscovery goroutine to be scheduled")
+
+	// Negative assertion: configMu is an unexported sync.Mutex so we cannot
+	// probe directly that startDiscovery is blocked on it. Waiting on
+	// discoveryStarted above ensures the goroutine is scheduled before this
+	// window begins, and getCount == 1 below confirms GetObject ran after release.
 	select {
 	case <-discoveryDone:
 		close(cfg.releaseSet)
@@ -242,6 +255,9 @@ func TestStartDiscoveryConfigReadWriteRace(t *testing.T) {
 
 	awaitDone(t, discoveryDone, "timed out waiting for startDiscovery")
 
+	if cfg.getCount.Load() != 1 {
+		t.Fatalf("expected startDiscovery to call GetObject once, got %d", cfg.getCount.Load())
+	}
 	if cfg.overlap.Load() {
 		t.Fatal("startDiscovery read h.Config concurrently with applyWatchList SetObject")
 	}
