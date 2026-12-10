@@ -492,3 +492,54 @@ func BenchmarkParseList_Deployment(b *testing.B) {
 		_ = ParseList(obj, broker.Add, "cluster-1")
 	}
 }
+
+func TestParseList_PreservesMetadataLifecycleAndNullOpaqueFields(t *testing.T) {
+	obj := unstructured.Unstructured{
+		Object: map[string]interface{}{
+			"apiVersion": "example.com/v1",
+			"kind":       "Widget",
+			"metadata": map[string]interface{}{
+				"name":                       "my-widget-abc",
+				"generateName":               "my-widget-",
+				"namespace":                  "default",
+				"selfLink":                   "/apis/example.com/v1/namespaces/default/widgets/my-widget-abc",
+				"clusterName":                "prod-cluster",
+				"deletionTimestamp":          "2026-12-10T12:00:00Z",
+				"deletionGracePeriodSeconds": int64(30),
+				"finalizers":                 nil,
+				"ownerReferences":            nil,
+			},
+			"data":       nil,
+			"binaryData": nil,
+			"stringData": nil,
+			"immutable":  nil,
+		},
+	}
+
+	got := ParseList(obj, broker.Update, "cluster-1")
+	if got.KubernetesResourceMeta == nil {
+		t.Fatal("expected KubernetesResourceMeta to be populated")
+	}
+	m := got.KubernetesResourceMeta
+	if m.GenerateName != "my-widget-" {
+		t.Errorf("GenerateName = %q, want %q", m.GenerateName, "my-widget-")
+	}
+	if m.SelfLink != "/apis/example.com/v1/namespaces/default/widgets/my-widget-abc" {
+		t.Errorf("SelfLink = %q", m.SelfLink)
+	}
+	if m.ClusterName != "prod-cluster" {
+		t.Errorf("ClusterName = %q, want %q", m.ClusterName, "prod-cluster")
+	}
+	if m.DeletionTimestamp != "2026-12-10T12:00:00Z" {
+		t.Errorf("DeletionTimestamp = %q", m.DeletionTimestamp)
+	}
+	if m.DeletionGracePeriodSeconds == nil || *m.DeletionGracePeriodSeconds != 30 {
+		t.Errorf("DeletionGracePeriodSeconds = %v, want 30", m.DeletionGracePeriodSeconds)
+	}
+	if m.Finalizers != "null" || m.OwnerReferences != "null" {
+		t.Errorf("Finalizers=%q OwnerReferences=%q, want \"null\"", m.Finalizers, m.OwnerReferences)
+	}
+	if got.Data != "null" || got.BinaryData != "null" || got.StringData != "null" || got.Immutable != "null" {
+		t.Errorf("expected explicit null opaque fields to be \"null\", got data=%q binaryData=%q stringData=%q immutable=%q", got.Data, got.BinaryData, got.StringData, got.Immutable)
+	}
+}

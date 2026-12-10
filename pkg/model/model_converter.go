@@ -74,45 +74,56 @@ func marshalField(v interface{}) string {
 	return string(b)
 }
 
+func appendKeyValue(kvs []*KubernetesKeyValue, kind, k, val string, patternResource *uuid.UUID) ([]*KubernetesKeyValue, *uuid.UUID) {
+	kvs = append(kvs, &KubernetesKeyValue{
+		Kind:  kind,
+		Key:   k,
+		Value: val,
+	})
+	if kind == KindLabel && k == orchestration.ResourceSourceDesignIdLabelKey {
+		if id, err := uuid.Parse(val); err == nil {
+			patternResource = &id
+		}
+	}
+	return kvs, patternResource
+}
+
 func extractKeyValues(raw interface{}, kind string) ([]*KubernetesKeyValue, *uuid.UUID) {
 	var patternResource *uuid.UUID
 	switch m := raw.(type) {
 	case map[string]interface{}:
 		kvs := make([]*KubernetesKeyValue, 0, len(m))
 		for k, v := range m {
-			val := fmt.Sprint(v)
-			if v == nil {
-				val = ""
+			val := ""
+			if v != nil {
+				val = fmt.Sprint(v)
 			}
-			kvs = append(kvs, &KubernetesKeyValue{
-				Kind:  kind,
-				Key:   k,
-				Value: val,
-			})
-			if kind == KindLabel && k == orchestration.ResourceSourceDesignIdLabelKey {
-				if id, err := uuid.Parse(val); err == nil {
-					patternResource = &id
-				}
-			}
+			kvs, patternResource = appendKeyValue(kvs, kind, k, val, patternResource)
 		}
 		return kvs, patternResource
 	case map[string]string:
 		kvs := make([]*KubernetesKeyValue, 0, len(m))
 		for k, v := range m {
-			kvs = append(kvs, &KubernetesKeyValue{
-				Kind:  kind,
-				Key:   k,
-				Value: v,
-			})
-			if kind == KindLabel && k == orchestration.ResourceSourceDesignIdLabelKey {
-				if id, err := uuid.Parse(v); err == nil {
-					patternResource = &id
-				}
-			}
+			kvs, patternResource = appendKeyValue(kvs, kind, k, v, patternResource)
 		}
 		return kvs, patternResource
 	default:
 		return []*KubernetesKeyValue{}, nil
+	}
+}
+
+func int64FromMap(m map[string]interface{}, key string) *int64 {
+	switch v := m[key].(type) {
+	case int64:
+		return &v
+	case int:
+		val := int64(v)
+		return &val
+	case float64:
+		val := int64(v)
+		return &val
+	default:
+		return nil
 	}
 }
 
@@ -133,24 +144,33 @@ func ParseList(
 	processorInstance := GetProcessorInstance(result.Kind)
 	if metaMap, ok := object.Object["metadata"].(map[string]interface{}); ok && metaMap != nil {
 		creationTS, _ := metaMap["creationTimestamp"].(string)
+		deletionTS, _ := metaMap["deletionTimestamp"].(string)
+		generateName, _ := metaMap["generateName"].(string)
+		selfLink, _ := metaMap["selfLink"].(string)
+		clusterName, _ := metaMap["clusterName"].(string)
 		labels, patternResource := extractKeyValues(metaMap["labels"], KindLabel)
 		annotations, _ := extractKeyValues(metaMap["annotations"], KindAnnotation)
 
 		meta := &KubernetesResourceObjectMeta{
-			Name:              object.GetName(),
-			Namespace:         object.GetNamespace(),
-			UID:               string(object.GetUID()),
-			ResourceVersion:   object.GetResourceVersion(),
-			Generation:        object.GetGeneration(),
-			CreationTimestamp: creationTS,
-			Labels:            labels,
-			Annotations:       annotations,
+			Name:                       object.GetName(),
+			GenerateName:               generateName,
+			Namespace:                  object.GetNamespace(),
+			SelfLink:                   selfLink,
+			UID:                        string(object.GetUID()),
+			ResourceVersion:            object.GetResourceVersion(),
+			Generation:                 object.GetGeneration(),
+			CreationTimestamp:          creationTS,
+			DeletionTimestamp:          deletionTS,
+			DeletionGracePeriodSeconds: int64FromMap(metaMap, "deletionGracePeriodSeconds"),
+			ClusterName:                clusterName,
+			Labels:                     labels,
+			Annotations:                annotations,
 		}
-		if finalizers, ok := metaMap["finalizers"]; ok && finalizers != nil {
+		if finalizers, ok := metaMap["finalizers"]; ok {
 			meta.Finalizers = marshalField(finalizers)
 		}
 		// metadata.managedFields is intentionally NOT captured (see contract note).
-		if ownerReferences, ok := metaMap["ownerReferences"]; ok && ownerReferences != nil {
+		if ownerReferences, ok := metaMap["ownerReferences"]; ok {
 			meta.OwnerReferences = marshalField(ownerReferences)
 		}
 		result.KubernetesResourceMeta = meta
@@ -163,12 +183,12 @@ func ParseList(
 	if status, ok := object.Object["status"]; ok && status != nil {
 		result.Status = &KubernetesResourceStatus{Attribute: marshalField(status)}
 	}
-	if immutable, ok := object.Object["immutable"]; ok && immutable != nil {
+	if immutable, ok := object.Object["immutable"]; ok {
 		result.Immutable = marshalField(immutable)
 	}
 
 	redactSecrets := result.Kind == secretKind && redactSecretsEnabled()
-	if objData, ok := object.Object["data"]; ok && objData != nil {
+	if objData, ok := object.Object["data"]; ok {
 		raw, err := json.Marshal(objData)
 		if err == nil {
 			if redactSecrets {
@@ -178,7 +198,7 @@ func ParseList(
 			}
 		}
 	}
-	if binaryData, ok := object.Object["binaryData"]; ok && binaryData != nil {
+	if binaryData, ok := object.Object["binaryData"]; ok {
 		raw, err := json.Marshal(binaryData)
 		if err == nil {
 			if redactSecrets {
@@ -188,7 +208,7 @@ func ParseList(
 			}
 		}
 	}
-	if stringData, ok := object.Object["stringData"]; ok && stringData != nil {
+	if stringData, ok := object.Object["stringData"]; ok {
 		raw, err := json.Marshal(stringData)
 		if err == nil {
 			if redactSecrets {
