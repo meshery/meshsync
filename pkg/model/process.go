@@ -78,7 +78,7 @@ func (s *K8SService) validateURL(address string, port int32) (serviceurl string,
 
 	// For some Cluster IP type svc the address is set as None
 	// Hence to prevent adding these IPs as URLs, below check is added.
-	if strings.Contains(strings.ToLower(address), "none") {
+	if strings.EqualFold(strings.TrimSpace(address), "none") {
 		return serviceurl, kubernetes.ErrEndpointNotFound
 	}
 	serviceurl = fmt.Sprintf("%s://%s:%d", protocol, address, port)
