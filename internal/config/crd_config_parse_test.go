@@ -62,6 +62,11 @@ func TestParseMeshsyncCR(t *testing.T) {
 			wantNames: []string{testPodsPipeline, testNamespacesPipeline},
 		},
 		{
+			name:      "whitelist with whitespace-only blacklist",
+			cr:        meshsyncCR(`[{"Resource":"pods.v1.","Events":["ADDED"]}]`, "   "),
+			wantNames: []string{testPodsPipeline},
+		},
+		{
 			name:    "malformed whitelist json",
 			cr:      meshsyncCR(`[{"Resource":`, ""),
 			wantErr: true,

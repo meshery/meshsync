@@ -166,9 +166,12 @@ func PopulateConfigsFromMap(data map[string]string) (*MeshsyncConfig, error) {
 
 // Populate either whitelist or blacklist from map
 func populateList(data map[string]string, key string, target any) error {
-	if val, ok := data[key]; ok && len(val) > 0 {
-		if err := json.Unmarshal([]byte(val), target); err != nil {
-			return err
+	if val, ok := data[key]; ok {
+		trimmed := strings.TrimSpace(val)
+		if len(trimmed) > 0 {
+			if err := json.Unmarshal([]byte(trimmed), target); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
