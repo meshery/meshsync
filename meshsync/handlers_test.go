@@ -76,7 +76,6 @@ func TestSplitIntoMultipleSlices(t *testing.T) {
 			}
 		})
 	}
-const testLogPod = "pod"
 }
 
 func newConfigTestHandler(t *testing.T, seed config.PipelineConfigs) *Handler {
