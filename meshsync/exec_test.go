@@ -525,20 +525,66 @@ func TestExecHandlerNilLogUnsubscribeDoesNotPanic(t *testing.T) {
 	h.unsubscribeSessionInput("input.exec.ns.pod.ctr.req-nil-log")
 }
 
+// TestExecHandlerNilLogPublishErrorDoesNotPanic is the regression test for the
+// nil-Log panic on the publish-error paths in processExecRequest and
+// streamSession: a Handler built with Log: nil and a broker that fails to
+// publish must not panic on the now-nil-safe logDebugf/logError helpers.
+func TestExecHandlerNilLogPublishErrorDoesNotPanic(t *testing.T) {
+	h := &Handler{Log: nil, Broker: &failingBroker{}}
+	// processExecRequest publishes active_sessions.exec right after starting a
+	// session; with Log: nil and a failing broker the error is logged, not
+	// returned, and nothing may panic.
+	if err := h.processExecRequest(model.ExecRequests{
+		"1": {ID: "req-publish-fail", Namespace: "ns", Name: "pod", Container: "ctr"},
+	}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("processExecRequest: %v", err)
+	}
+	// Let the streamSession goroutine run (it returns immediately on a nil
+	// kubeClient) so nothing is left dangling.
+	time.Sleep(50 * time.Millisecond)
+}
+
+// signalingBroker counts publishes and closes firstPublish on the first one, so
+// tests can wait deterministically for the streamChannelPool ticker to fire
+// instead of sleeping for a fixed duration.
+type signalingBroker struct {
+	broker.Handler
+	mu           sync.Mutex
+	publishes    int
+	firstPublish chan struct{}
+	once         sync.Once
+}
+
+func (b *signalingBroker) Publish(string, *broker.Message) error {
+	b.mu.Lock()
+	b.publishes++
+	b.mu.Unlock()
+	b.once.Do(func() { close(b.firstPublish) })
+	return nil
+}
+
+func (b *signalingBroker) publishCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.publishes
+}
+
 // TestExecHandlerNilLogStreamChannelPoolDoesNotPanic is the regression test for
 // the nil-Log panic in streamChannelPool: it used to call h.Log.Debug(...) on
-// exit, so a Handler built with Log: nil panicked when the pool stopped.
+// exit, so a Handler built with Log: nil panicked when the pool stopped. The test
+// waits for the ticker to actually publish before closing the stop channel, so it
+// does not pass on a loaded CI runner having exercised only the stopping line.
 func TestExecHandlerNilLogStreamChannelPoolDoesNotPanic(t *testing.T) {
 	stopCh := make(chan struct{})
+	br := &signalingBroker{firstPublish: make(chan struct{})}
 	h := &Handler{
 		Log:    nil,
-		Broker: &noopBroker{},
+		Broker: br,
 		channelPool: map[string]channels.GenericChannel{
 			channels.Stop: channels.StopChannel(stopCh),
 		},
-		sessions: make(map[string]channels.StructChannel),
 	}
-	h.poolTickerInterval = 10 * time.Millisecond
+	h.poolTickerInterval = 5 * time.Millisecond
 
 	done := make(chan struct{})
 	go func() {
@@ -546,12 +592,22 @@ func TestExecHandlerNilLogStreamChannelPoolDoesNotPanic(t *testing.T) {
 		h.streamChannelPool()
 	}()
 
-	time.Sleep(50 * time.Millisecond)
+	// Wait for the first publish so the ticker path is deterministically covered.
+	select {
+	case <-br.firstPublish:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for streamChannelPool to publish")
+	}
+
 	close(stopCh)
 
 	select {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for streamChannelPool to stop")
+	}
+
+	if got := br.publishCount(); got < 1 {
+		t.Fatalf("expected at least one publish before stop, got %d", got)
 	}
 }
