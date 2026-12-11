@@ -9,13 +9,12 @@
       },
       "numericCode": "1000",
       "severity": "alert",
-      "shortDescription": "Error while initializing MeshSync configuration.",
-      "longDescription": "Missing or outdated CRD.",
+      "shortDescription": "Error while initializing MeshSync configuration",
       "probableCause": [
-        "Missing or outdated CRD."
+        "MeshSync custom resource is missing, uses an outdated schema, or has an invalid watch-list"
       ],
       "suggestedRemediation": [
-        "Confirm that meshsyncs custom resource is present in the cluster."
+        "Confirm that the meshsyncs.meshery.io CRD and meshery-meshsync custom resource are up to date and have a valid spec.watch-list"
       ]
     },
     {
@@ -386,6 +385,78 @@
       ],
       "suggestedRemediation": [
         "Supply a valid broker.Handler to meshsync.New"
+      ]
+    },
+    {
+      "code": "meshsync-1025",
+      "moniker": "ErrNilMeshsyncCRCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1025",
+      "severity": "alert",
+      "shortDescription": "MeshSync custom resource is nil",
+      "longDescription": "Received a nil MeshSync custom resource when parsing watch-list configuration",
+      "probableCause": [
+        "The MeshSync custom resource could not be retrieved or decoded"
+      ],
+      "suggestedRemediation": [
+        "Confirm that the meshsyncs.meshery.io CRD and meshery-meshsync custom resource are present in the cluster"
+      ]
+    },
+    {
+      "code": "meshsync-1026",
+      "moniker": "ErrInvalidMeshsyncSpecCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1026",
+      "severity": "alert",
+      "shortDescription": "Invalid MeshSync custom resource spec",
+      "longDescription": "Unable to convert MeshSync custom resource spec to map",
+      "probableCause": [
+        "The MeshSync custom resource spec has an unexpected type or schema"
+      ],
+      "suggestedRemediation": [
+        "Confirm that the meshsyncs.meshery.io CRD and meshery-meshsync custom resource match the expected schema"
+      ]
+    },
+    {
+      "code": "meshsync-1027",
+      "moniker": "ErrEmptyWatchListCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1027",
+      "severity": "alert",
+      "shortDescription": "Empty MeshSync watch-list configuration",
+      "longDescription": "Both whitelisted and blacklisted resources are empty in the MeshSync watch-list",
+      "probableCause": [
+        "Neither whitelist nor blacklist contains any entries in the watch-list configuration"
+      ],
+      "suggestedRemediation": [
+        "Specify either a non-empty whitelist or a non-empty blacklist in spec.watch-list"
+      ]
+    },
+    {
+      "code": "meshsync-1028",
+      "moniker": "ErrConflictingWatchListCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1028",
+      "severity": "alert",
+      "shortDescription": "Conflicting MeshSync watch-list configuration",
+      "longDescription": "Both whitelisted and blacklisted resources are set simultaneously, which is not supported",
+      "probableCause": [
+        "Both whitelist and blacklist are populated in spec.watch-list"
+      ],
+      "suggestedRemediation": [
+        "Specify either whitelist or blacklist in spec.watch-list, not both"
       ]
     }
   ],
