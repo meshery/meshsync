@@ -2,6 +2,7 @@ package meshsync
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -376,7 +377,7 @@ type trackingReadCloser struct {
 }
 
 func (r *trackingReadCloser) Read(_ []byte) (int, error) {
-	return 0, nil
+	return 0, io.EOF
 }
 
 func (r *trackingReadCloser) Close() error {

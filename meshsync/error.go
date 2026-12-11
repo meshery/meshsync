@@ -33,6 +33,7 @@ var (
 	ErrReloadWatchListCode  = "1021"
 	ErrWatchMeshsyncCRCode  = "1022"
 	ErrSetObjectCode        = "1023"
+	ErrNilBrokerCode        = "1024"
 
 	ErrInvalidRequest = errors.New(ErrInvalidRequestCode, errors.Alert, []string{"Request is invalid"}, []string{}, []string{"Stale request on the broker"}, []string{"Make sure the request format is correctly configured"})
 )
@@ -87,4 +88,8 @@ func ErrWatchMeshsyncCR(err error) error {
 
 func ErrNilClient() error {
 	return errors.New(ErrNilClientCode, errors.Alert, []string{"Kubernetes client is nil"}, []string{"Handler has no active kubernetes client initialized"}, []string{"Handler was invoked with an uninitialized or nil Kubernetes client"}, []string{"Supply a valid Kubernetes client to meshsync.New"})
+}
+
+func ErrNilBroker() error {
+	return errors.New(ErrNilBrokerCode, errors.Alert, []string{"Broker handler is nil"}, []string{"Handler has no active broker handler initialized"}, []string{"Handler was invoked with an uninitialized or nil Broker handler"}, []string{"Supply a valid broker.Handler to meshsync.New"})
 }

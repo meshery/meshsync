@@ -59,6 +59,7 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 		return
 	}
 	if h.Broker == nil {
+		h.logError(ErrNilBroker())
 		return
 	}
 
