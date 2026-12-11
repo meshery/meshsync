@@ -551,3 +551,34 @@ func TestPublishItemEmitsEnvelope(t *testing.T) {
 	require.NotNil(t, got[0].Kubernetes)
 	assert.Equal(t, "test-cluster", got[0].Kubernetes.ClusterID)
 }
+
+func TestGetEventHandlersGuardsUnexpectedAndNilObjects(t *testing.T) {
+	ri, _ := newTestRegisterInformer(t)
+	ri.config.Events = []string{string(broker.Add), string(broker.Update), string(broker.Delete)}
+	var emitted int
+	ri.emit = func(model.DiscoveredResource, broker.EventType, internalconfig.PipelineConfig) error {
+		emitted++
+		return nil
+	}
+
+	handlers := ri.GetEventHandlers()
+	var typedNil *unstructured.Unstructured
+	valid := newUnstructuredPod("web", "default")
+
+	require.NotPanics(t, func() {
+		handlers.OnAdd("not-unstructured", false)
+		handlers.OnAdd(typedNil, false)
+		handlers.OnAdd(nil, false)
+
+		handlers.OnUpdate("not-unstructured", valid)
+		handlers.OnUpdate(valid, "not-unstructured")
+		handlers.OnUpdate(typedNil, valid)
+		handlers.OnUpdate(valid, typedNil)
+
+		handlers.OnDelete("not-unstructured")
+		handlers.OnDelete(typedNil)
+		handlers.OnDelete(cache.DeletedFinalStateUnknown{Key: "default/web", Obj: typedNil})
+	})
+
+	assert.Equal(t, 0, emitted)
+}
