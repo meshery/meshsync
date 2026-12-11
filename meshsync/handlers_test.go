@@ -76,6 +76,7 @@ func TestSplitIntoMultipleSlices(t *testing.T) {
 			}
 		})
 	}
+const testLogPod = "pod"
 }
 
 func newConfigTestHandler(t *testing.T, seed config.PipelineConfigs) *Handler {
@@ -922,14 +923,14 @@ func TestNilKubeClientGuards(t *testing.T) {
 
 			logSessionID := "logs.default.pod.c.1"
 			h.addSession(logSessionID)
-			h.streamLogs(logSessionID, model.LogRequest{Namespace: testLogNamespace, Name: "pod", Container: "c", ID: "1"}, config.ListenerConfig{})
+			h.streamLogs(logSessionID, model.LogRequest{Namespace: testLogNamespace, Name: testLogPod, Container: "c", ID: "1"}, config.ListenerConfig{})
 			if _, ok := h.getSession(logSessionID); ok {
 				t.Fatalf("streamLogs did not clean up session %q", logSessionID)
 			}
 
 			execSessionID := "exec.default.pod.c.1"
 			h.addSession(execSessionID)
-			h.streamSession(execSessionID, model.ExecRequest{Namespace: testLogNamespace, Name: "pod", Container: "c", ID: "1"}, config.ListenerConfig{})
+			h.streamSession(execSessionID, model.ExecRequest{Namespace: testLogNamespace, Name: testLogPod, Container: "c", ID: "1"}, config.ListenerConfig{})
 			if _, ok := h.getSession(execSessionID); ok {
 				t.Fatalf("streamSession did not clean up session %q", execSessionID)
 			}

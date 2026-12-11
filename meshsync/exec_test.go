@@ -535,7 +535,7 @@ func TestExecHandlerNilLogPublishErrorDoesNotPanic(t *testing.T) {
 	// session; with Log: nil and a failing broker the error is logged, not
 	// returned, and nothing may panic.
 	if err := h.processExecRequest(model.ExecRequests{
-		"1": {ID: "req-publish-fail", Namespace: "ns", Name: "pod", Container: "ctr"},
+		"1": {ID: "req-publish-fail", Namespace: "ns", Name: testLogPod, Container: "ctr"},
 	}, config.ListenerConfig{}); err != nil {
 		t.Fatalf("processExecRequest: %v", err)
 	}
