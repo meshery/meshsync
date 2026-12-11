@@ -10,6 +10,7 @@ MeshSync has three tiers: unit tests, integration tests against a real kind clus
 - Single test: `go test ./internal/pipeline/... -run TestName -count=1`
 - `make coverage-report` - `go test -v ./... -coverprofile cover.out` then renders `cover.html`.
 - `make mod-tidy` - `go mod tidy`; run after any dependency change.
+- CLI entry point (`main_test.go`, `main_exec_test.go`): unit tests call `run` with a stub startup function; executable tests re-run the test binary as `meshsync` (via `TestMain`) to check real exit codes, stdout and stderr. `TestBuiltBinaryVersionLdflags` builds the binary with the Dockerfile's `-ldflags` and is skipped under `-short`, so run `go test -run TestBuiltBinaryVersionLdflags -count=1 .` when changing build-time variables.
 
 ## Integration Tests
 
