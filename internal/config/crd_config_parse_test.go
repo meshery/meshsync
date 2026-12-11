@@ -1,9 +1,14 @@
 package config
 
 import (
+	"slices"
+	"strings"
 	"testing"
 
 	"github.com/meshery/meshkit/broker"
+	meshkiterrors "github.com/meshery/meshkit/errors"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -11,6 +16,7 @@ const (
 	testWatchListKey       = "watch-list"
 	testWhitelistKey       = "whitelist"
 	testBlacklistKey       = "blacklist"
+	testSpecKey            = "spec"
 	testNamespacesPipeline = "namespaces.v1."
 	testPodsPipeline       = "pods.v1."
 )
@@ -56,6 +62,11 @@ func TestParseMeshsyncCR(t *testing.T) {
 			wantNames: []string{testPodsPipeline, testNamespacesPipeline},
 		},
 		{
+			name:      "whitelist with whitespace-only blacklist",
+			cr:        meshsyncCR(`[{"Resource":"pods.v1.","Events":["ADDED"]}]`, "   "),
+			wantNames: []string{testPodsPipeline},
+		},
+		{
 			name:    "malformed whitelist json",
 			cr:      meshsyncCR(`[{"Resource":`, ""),
 			wantErr: true,
@@ -71,10 +82,15 @@ func TestParseMeshsyncCR(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "missing watch-list",
+			name: "non-map spec returns error",
 			cr: &unstructured.Unstructured{Object: map[string]interface{}{
-				"spec": map[string]interface{}{},
+				testSpecKey: "invalid-spec",
 			}},
+			wantErr: true,
+		},
+		{
+			name:    "explicit empty whitelist json returns error",
+			cr:      meshsyncCR(`[]`, ""),
 			wantErr: true,
 		},
 	}
@@ -83,14 +99,11 @@ func TestParseMeshsyncCR(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, err := ParseMeshsyncCR(tc.cr)
 			if tc.wantErr {
-				if err == nil {
-					t.Fatalf("ParseMeshsyncCR() error = nil, want an error")
-				}
+				require.Error(t, err)
+				assert.Equal(t, ErrInitConfigCode, meshkiterrors.GetCode(err))
 				return
 			}
-			if err != nil {
-				t.Fatalf("ParseMeshsyncCR() error = %v", err)
-			}
+			require.NoError(t, err)
 			names := pipelineNames(cfg)
 			if len(names) != len(tc.wantNames) {
 				t.Errorf("got pipelines %v, want %v", names, tc.wantNames)
@@ -100,6 +113,99 @@ func TestParseMeshsyncCR(t *testing.T) {
 					t.Errorf("pipeline %q missing from %v", want, names)
 				}
 			}
+		})
+	}
+}
+
+// TestParseMeshsyncCR_DefaultFallbackWhenWatchListAbsentOrEmpty verifies that
+// older or minimal MeshSync CRs without a populated spec.watch-list fall back
+// cleanly to GetMeshsyncCRDConfigsLocal instead of returning an error.
+func TestParseMeshsyncCR_DefaultFallbackWhenWatchListAbsentOrEmpty(t *testing.T) {
+	localCfg, err := GetMeshsyncCRDConfigsLocal()
+	require.NoError(t, err)
+	wantNames := make([]string, 0, len(pipelineNames(localCfg)))
+	for n := range pipelineNames(localCfg) {
+		wantNames = append(wantNames, n)
+	}
+	slices.Sort(wantNames)
+
+	cases := []struct {
+		name string
+		cr   *unstructured.Unstructured
+	}{
+		{
+			name: "missing spec",
+			cr:   &unstructured.Unstructured{Object: map[string]interface{}{}},
+		},
+		{
+			name: "missing watch-list",
+			cr: &unstructured.Unstructured{Object: map[string]interface{}{
+				testSpecKey: map[string]interface{}{},
+			}},
+		},
+		{
+			name: "nil watch-list",
+			cr: &unstructured.Unstructured{Object: map[string]interface{}{
+				testSpecKey: map[string]interface{}{testWatchListKey: nil},
+			}},
+		},
+		{
+			name: "empty watch-list data",
+			cr:   meshsyncCR("", ""),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, parseErr := ParseMeshsyncCR(tc.cr)
+			require.NoError(t, parseErr)
+			gotNames := make([]string, 0, len(pipelineNames(cfg)))
+			for n := range pipelineNames(cfg) {
+				gotNames = append(gotNames, n)
+			}
+			slices.Sort(gotNames)
+			assert.Equal(t, wantNames, gotNames)
+		})
+	}
+}
+
+// TestParseMeshsyncCR_ErrorDetailsAndNoDoubleWrap verifies that malformed or
+// conflicting watch-list configs surface the underlying cause in
+// LongDescription under ErrInitConfigCode without double-wrapping.
+func TestParseMeshsyncCR_ErrorDetailsAndNoDoubleWrap(t *testing.T) {
+	cases := []struct {
+		name         string
+		cr           *unstructured.Unstructured
+		wantLongPart string
+	}{
+		{
+			name:         "malformed json reports parse error in long description",
+			cr:           meshsyncCR(`[{"Resource":`, ""),
+			wantLongPart: "unexpected end of JSON input",
+		},
+		{
+			name:         "conflicting lists report conflict details",
+			cr:           meshsyncCR(`[{"Resource":"pods.v1.","Events":["ADDED"]}]`, `["secrets.v1."]`),
+			wantLongPart: "Conflicting MeshSync watch-list configuration",
+		},
+		{
+			name:         "explicit empty whitelist reports empty watch-list details",
+			cr:           meshsyncCR(`[]`, ""),
+			wantLongPart: "Empty MeshSync watch-list configuration",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := ParseMeshsyncCR(tc.cr)
+			require.Error(t, err)
+			assert.Equal(t, ErrInitConfigCode, meshkiterrors.GetCode(err))
+
+			var mErr *meshkiterrors.Error
+			require.ErrorAs(t, err, &mErr)
+			assert.Equal(t, []string{"Error while initializing MeshSync configuration"}, mErr.ShortDescription)
+			assert.Equal(t, 1, strings.Count(err.Error(), "Error while initializing MeshSync configuration"), "ErrInitConfig must not be double-wrapped")
+			assert.Contains(t, strings.Join(mErr.LongDescription, " "), tc.wantLongPart)
 		})
 	}
 }

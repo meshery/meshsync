@@ -7,7 +7,16 @@ import (
 	"time"
 
 	"github.com/meshery/meshkit/logger"
+	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
+	"github.com/meshery/meshsync/internal/config"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // TestBrokerHost verifies that the host part of a broker URL is extracted
@@ -133,4 +142,24 @@ func TestWaitForShutdownStopsAfterDuration(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		t.Fatal("waitForShutdown did not exit after stopAfter elapsed")
 	}
+}
+
+// TestDetermineUseCRDFlagAndFallbackOnNotFound verifies that a NotFound CR
+// disables CRD-backed config mode and falls back to GetMeshsyncCRDConfigsLocal.
+func TestDetermineUseCRDFlagAndFallbackOnNotFound(t *testing.T) {
+	log := newLibTestLogger(t)
+	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+	dynamicClient.PrependReactor("get", "meshsyncs", func(_ k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "meshery.io", Resource: "meshsyncs"}, "meshery-meshsync")
+	})
+
+	kubeClient := &mesherykube.Client{DynamicKubeClient: dynamicClient}
+	useCRD := determineUseCRDFlag(Options{OutputMode: config.OutputModeBroker}, log, kubeClient)
+	assert.False(t, useCRD, "determineUseCRDFlag must return false when MeshSync CR is not found")
+
+	crdCfg, err := getMeshsyncCRDConfigs(useCRD, kubeClient)
+	require.NoError(t, err)
+	localCfg, err := config.GetMeshsyncCRDConfigsLocal()
+	require.NoError(t, err)
+	assert.Equal(t, localCfg, crdCfg)
 }

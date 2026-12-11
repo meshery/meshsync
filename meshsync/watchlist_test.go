@@ -28,6 +28,7 @@ const (
 	podsAndNamespacesList = `[{"Resource":"pods.v1.","Events":["ADDED","MODIFIED","DELETED"]},{"Resource":"namespaces.v1.","Events":["ADDED","MODIFIED","DELETED"]}]`
 	testIssuerPipeline    = "issuers.v1.cert-manager.io"
 	testPodsPipeline      = "pods.v1."
+	k8sKeySpec            = "spec"
 )
 
 var meshsyncGVR = schema.GroupVersionResource{Group: "meshery.io", Version: "v1alpha1", Resource: "meshsyncs"}
@@ -62,6 +63,22 @@ func parseCR(t *testing.T, cr *unstructured.Unstructured) *config.MeshsyncConfig
 		t.Fatalf("ParseMeshsyncCR: %v", err)
 	}
 	return cfg
+}
+
+func defaultLocalPipelineNames(t *testing.T) []string {
+	t.Helper()
+	cfg, err := config.GetMeshsyncCRDConfigsLocal()
+	if err != nil {
+		t.Fatalf("GetMeshsyncCRDConfigsLocal: %v", err)
+	}
+	var names []string
+	for _, pipelines := range cfg.Pipelines {
+		for _, p := range pipelines {
+			names = append(names, p.Name)
+		}
+	}
+	slices.Sort(names)
+	return names
 }
 
 // newWatchListTestHandler returns a Handler whose ResourcesKey and watch-list
@@ -216,6 +233,23 @@ func TestHandleMeshsyncCREvent(t *testing.T) {
 			name:       "first valid watch-list applies when none was read at startup",
 			startup:    nil,
 			event:      watch.Event{Type: watch.Added, Object: meshsyncCRObject(podsWhitelist, "", "")},
+			wantResync: true,
+			wantNames:  podsNames,
+		},
+		{
+			name:    "added replay of minimal CR without watch-list keeps default config without resync",
+			startup: &unstructured.Unstructured{Object: map[string]interface{}{k8sKeySpec: map[string]interface{}{}}},
+			event: watch.Event{
+				Type:   watch.Added,
+				Object: &unstructured.Unstructured{Object: map[string]interface{}{k8sKeySpec: map[string]interface{}{}}},
+			},
+			wantResync: false,
+			wantNames:  defaultLocalPipelineNames(t),
+		},
+		{
+			name:       "minimal CR without watch-list upgrades cleanly when watch-list is later added",
+			startup:    &unstructured.Unstructured{Object: map[string]interface{}{k8sKeySpec: map[string]interface{}{}}},
+			event:      watch.Event{Type: watch.Modified, Object: meshsyncCRObject(podsWhitelist, "", "")},
 			wantResync: true,
 			wantNames:  podsNames,
 		},
