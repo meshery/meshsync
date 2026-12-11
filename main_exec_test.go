@@ -111,6 +111,8 @@ func TestExecutableFlagErrorsAndHelp(t *testing.T) {
 		{args: []string{"-h"}, wantCode: 0, wantStderr: "  -version\n"},
 		{args: []string{versionFlag, unknownFlag}, wantCode: 2, wantStderr: unknownFlagError},
 		{args: []string{unknownFlag, versionFlag}, wantCode: 2, wantStderr: unknownFlagError},
+		{args: []string{versionFlag, positionalArg}, wantCode: 2, wantStderr: positionalError},
+		{args: []string{positionalArg, versionFlag}, wantCode: 2, wantStderr: "unexpected argument(s): extra --version\n"},
 	}
 	for _, tt := range tests {
 		t.Run(strings.Join(tt.args, " "), func(t *testing.T) {

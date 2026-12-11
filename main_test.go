@@ -15,6 +15,8 @@ const (
 	versionFlag      = "--version"
 	unknownFlag      = "--not-a-flag"
 	unknownFlagError = "flag provided but not defined: -not-a-flag"
+	positionalArg    = "extra"
+	positionalError  = "unexpected argument(s): extra\n"
 	testVersion      = "v1.0.4"
 	testCommit       = "1a2b3c4d"
 )
@@ -139,6 +141,34 @@ func TestRunFlagErrorsAndHelp(t *testing.T) {
 			}
 			if !strings.Contains(stderr.String(), tt.wantStderr) {
 				t.Errorf("stderr = %q, want it to contain %q", stderr.String(), tt.wantStderr)
+			}
+		})
+	}
+}
+
+func TestRunRejectsPositionalArguments(t *testing.T) {
+	tests := []struct {
+		args        []string
+		wantMessage string
+	}{
+		{args: []string{versionFlag, positionalArg}, wantMessage: positionalError},
+		// Parsing stops at "extra", so --version is left over too.
+		{args: []string{positionalArg, versionFlag}, wantMessage: "unexpected argument(s): extra --version\n"},
+		{args: []string{positionalArg}, wantMessage: positionalError},
+		{args: []string{"--", positionalArg}, wantMessage: positionalError},
+	}
+
+	for _, tt := range tests {
+		t.Run(strings.Join(tt.args, " "), func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			if code := run(serviceName, tt.args, &stdout, &stderr, failStart(t)); code != 2 {
+				t.Errorf("exit code = %d, want 2", code)
+			}
+			if stdout.Len() != 0 {
+				t.Errorf("stdout = %q, want empty", stdout.String())
+			}
+			if got := stderr.String(); !strings.HasPrefix(got, tt.wantMessage+"Usage of meshsync:\n") {
+				t.Errorf("stderr = %q, want %q followed by usage", got, tt.wantMessage)
 			}
 		})
 	}

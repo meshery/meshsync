@@ -50,14 +50,12 @@ func main() {
 
 // run parses args and either prints the build version or hands the options to
 // start, returning the process exit code. Exit codes for help (0) and invalid
-// flags (2) match the flag package's ExitOnError behavior.
+// flags (2) match the flag package's ExitOnError behavior; unexpected
+// positional arguments also exit 2.
 func run(program string, args []string, stdout, stderr io.Writer, start func(cliOptions) int) int {
-	opts, err := parseFlags(program, args, stderr)
-	if errors.Is(err, flag.ErrHelp) {
-		return 0
-	}
-	if err != nil {
-		return 2
+	opts, exitCode, ok := parseFlags(program, args, stderr)
+	if !ok {
+		return exitCode
 	}
 
 	// The version path must not reach start: no config, logger, health
@@ -126,9 +124,10 @@ func startMeshSync(opts cliOptions) int {
 }
 
 // parseFlags parses args with a FlagSet of its own, so parsing has no
-// package-level state. Usage and parse errors are written to output.
-func parseFlags(program string, args []string, output io.Writer) (cliOptions, error) {
-	var opts cliOptions
+// package-level state. Usage and parse errors are written to output. When ok
+// is false the caller should exit with exitCode: 0 for -h/-help, 2 for an
+// invalid flag or an unexpected positional argument.
+func parseFlags(program string, args []string, output io.Writer) (opts cliOptions, exitCode int, ok bool) {
 	fs := flag.NewFlagSet(program, flag.ContinueOnError)
 	fs.SetOutput(output)
 
@@ -179,7 +178,19 @@ func parseFlags(program string, args []string, output io.Writer) (cliOptions, er
 	)
 
 	if err := fs.Parse(args); err != nil {
-		return cliOptions{}, err
+		if errors.Is(err, flag.ErrHelp) {
+			return cliOptions{}, 0, false
+		}
+		return cliOptions{}, 2, false
+	}
+
+	// MeshSync takes no positional arguments. Parsing stops at the first one,
+	// so without this check "meshsync extra --version" would ignore the flag
+	// and start MeshSync.
+	if fs.NArg() > 0 {
+		_, _ = fmt.Fprintf(output, "unexpected argument(s): %s\n", strings.Join(fs.Args(), " "))
+		fs.Usage()
+		return cliOptions{}, 2, false
 	}
 
 	outputNamespacesString = strings.TrimSpace((outputNamespacesString))
@@ -191,5 +202,5 @@ func parseFlags(program string, args []string, output io.Writer) (cliOptions, er
 	if outputResourcesString != "" {
 		opts.outputResources = strings.Split(outputResourcesString, ",")
 	}
-	return opts, nil
+	return opts, 0, true
 }
