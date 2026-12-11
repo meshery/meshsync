@@ -39,6 +39,8 @@ MeshSync is Meshery's event-driven, continuous discovery and synchronization eng
 
 MeshSync runs in one of two output modes: **broker** (default - publishes Kubernetes resource events to Meshery Broker over NATS) and **file** (writes deduplicated cluster snapshots to disk, with no NATS or CRD dependency). Run `meshsync --help` for input parameters.
 
+Run `meshsync --version` to print the build version and commit without contacting a cluster or broker.
+
 ## Documentation
 
 All MeshSync documentation lives in [Meshery Docs](https://docs.meshery.io) - the single source of truth. Please update the docs alongside code changes rather than duplicating details here.
