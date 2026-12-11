@@ -2,7 +2,12 @@ package meshsync
 
 import (
 	"context"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -132,5 +137,59 @@ func TestWaitForShutdownStopsAfterDuration(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("waitForShutdown did not exit after stopAfter elapsed")
+	}
+}
+
+func TestConnectivityTestStopsOnContextCancel(t *testing.T) {
+	log := newLibTestLogger(t)
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	firstPing := make(chan struct{})
+	var firstPingOnce sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		firstPingOnce.Do(func() { close(firstPing) })
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer srv.Close()
+
+	u, err := url.Parse(srv.URL)
+	if err != nil {
+		t.Fatalf("parse test server url: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- connectivityTest(ctx, log, ":"+u.Port()+"/connz", u.Hostname()+":4222", 10*time.Second)
+	}()
+
+	select {
+	case <-firstPing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("connectivityTest did not attempt initial broker ping")
+	}
+
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("connectivityTest did not exit promptly after context cancel")
+	}
+}
+
+func TestPingBrokerNilContext(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	//nolint:staticcheck // intentionally verifies nil context does not panic
+	if err := pingBroker(nil, srv.URL); err != nil {
+		t.Fatalf("expected nil error on 200 OK with nil context, got %v", err)
 	}
 }

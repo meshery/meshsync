@@ -131,6 +131,7 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 		br = options.BrokerHandler
 		if br == nil {
 			brokerHandler, errNatsNew := createNatsBrokerHandler(
+				options.Context,
 				log,
 				options.PingEndpoint,
 				cfg.GetKey(config.BrokerURL),
@@ -355,9 +356,12 @@ func brokerHost(brokerURL string) (string, error) {
 
 // connectivityTest makes sure the broker monitoring endpoint is reachable
 // before the NATS client is started. It retries once per second and gives up
-// once the timeout elapses, returning an error so that the caller exits
-// visibly instead of spinning forever.
-func connectivityTest(log logger.Handler, pingEndpoint string, brokerURL string, timeout time.Duration) error {
+// once the timeout elapses or ctx is canceled, returning an error so that the
+// caller exits visibly instead of spinning forever.
+func connectivityTest(ctx context.Context, log logger.Handler, pingEndpoint string, brokerURL string, timeout time.Duration) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	host, err := brokerHost(brokerURL)
 	if err != nil {
 		return err
@@ -365,15 +369,27 @@ func connectivityTest(log logger.Handler, pingEndpoint string, brokerURL string,
 	pingURL := "http://" + host + pingEndpoint
 	deadline := time.Now().Add(timeout)
 	for {
-		errPing := pingBroker(pingURL)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		errPing := pingBroker(ctx, pingURL)
 		if errPing == nil {
 			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		log.Warnf("meshsync: broker connectivity test failed for %s: %v, retrying...", pingURL, errPing)
 		if time.Now().After(deadline) {
 			return fmt.Errorf("broker connectivity test did not succeed within %s: %s: %w", timeout, pingURL, errPing)
 		}
-		time.Sleep(1 * time.Second)
+		retryTimer := time.NewTimer(1 * time.Second)
+		select {
+		case <-ctx.Done():
+			retryTimer.Stop()
+			return ctx.Err()
+		case <-retryTimer.C:
+		}
 	}
 }
 
@@ -382,9 +398,16 @@ func connectivityTest(log logger.Handler, pingEndpoint string, brokerURL string,
 // The client carries its own timeout: http.DefaultClient has none, and a
 // black-holed endpoint would otherwise hang the request past the overall
 // connectivityTest deadline.
-func pingBroker(pingURL string) error {
+func pingBroker(ctx context.Context, pingURL string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pingURL, nil)
+	if err != nil {
+		return err
+	}
 	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(pingURL) //nolint
+	resp, err := client.Do(req) //nolint
 	if err != nil {
 		return err
 	}
@@ -397,8 +420,9 @@ func pingBroker(pingURL string) error {
 	return nil
 }
 
-func createNatsBrokerHandler(log logger.Handler, pingEndpoint string, brokerURL string) (broker.Handler, error) {
+func createNatsBrokerHandler(ctx context.Context, log logger.Handler, pingEndpoint string, brokerURL string) (broker.Handler, error) {
 	if err := connectivityTest(
+		ctx,
 		log,
 		pingEndpoint,
 		brokerURL,
