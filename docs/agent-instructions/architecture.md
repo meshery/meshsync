@@ -34,7 +34,7 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 
 ## Entry Point and Handler
 
-- `main.go` parses flags (`-output`, `-outputFile`, `-outputNamespaces`, `-outputResources`, `-stopAfter`) and calls `pkg/lib/meshsync.Run(...)`, which builds the platform's `Discoverer` through `internal/discovery` (see below).
+- `main.go` parses flags (`-output`, `-outputFile`, `-outputNamespaces`, `-outputResources`, `-stopAfter`, `-version`) into a local `FlagSet` and calls `pkg/lib/meshsync.Run(...)`, which builds the platform's `Discoverer` through `internal/discovery` (see below). `-version` prints `meshsync version=<version> commit=<commit>` from the `-ldflags` build values (`unknown` when a value is empty or `Not Set`) and exits before any config, logger, health server, Kubernetes client or broker is set up; `run` takes the startup function as a parameter so unit tests can assert that path is never entered.
 - `meshsync.Handler` (`meshsync/meshsync.go`) holds the config, logger, broker handle, dynamic informer factory, kube client, channel pool, emit function (`discovery.EmitFunc`, defaulting to the output writer passed to `New`), and output-filtration config. `meshsync.New(...)` wires them together and derives the cluster ID via MeshKit's `kubernetes.Client.ClusterID`.
 - `GetDynamicInformer` builds a `dynamicinformer.DynamicSharedInformerFactory`. Resource filtering happens in the watch-list config (`internal/config/crd_config.go` decides which informers get registered); the factory's list-options hook (`GetListOptionsFunc`) is a deliberate no-op.
 
