@@ -369,6 +369,24 @@
       "suggestedRemediation": [
         "Check the MeshSync logs for the configuration provider's error and restart MeshSync if it persists"
       ]
+    },
+    {
+      "code": "meshsync-1024",
+      "moniker": "ErrNilBrokerCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1024",
+      "severity": "alert",
+      "shortDescription": "Broker handler is nil",
+      "longDescription": "Handler has no active broker handler initialized",
+      "probableCause": [
+        "Handler was invoked with an uninitialized or nil Broker handler"
+      ],
+      "suggestedRemediation": [
+        "Supply a valid broker.Handler to meshsync.New"
+      ]
     }
   ],
   "schemaVersion": 2
