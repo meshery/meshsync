@@ -506,3 +506,52 @@ func TestTerminalSizeQueueAdapter(t *testing.T) {
 		}
 	})
 }
+
+// failingBroker returns an error from Publish and Unsubscribe: it exercises the
+// error-logging paths that used to dereference h.Log without a nil guard.
+type failingBroker struct{ broker.Handler }
+
+func (f *failingBroker) Publish(string, *broker.Message) error { return context.Canceled }
+func (f *failingBroker) Unsubscribe(string) error              { return context.Canceled }
+
+// TestExecHandlerNilLogUnsubscribeDoesNotPanic is the regression test for the
+// nil-Log panic in exec.go (meshery/meshsync#711): unsubscribeSessionInput used
+// to call h.Log.Error(ErrExecTerminal(err)) directly, so a Handler built with
+// Log: nil panicked when Unsubscribe failed. The error must be swallowed by the
+// nil-safe logError helper instead.
+func TestExecHandlerNilLogUnsubscribeDoesNotPanic(t *testing.T) {
+	h := &Handler{Log: nil, Broker: &failingBroker{}}
+	// Must not panic even though Log is nil and Unsubscribe fails.
+	h.unsubscribeSessionInput("input.exec.ns.pod.ctr.req-nil-log")
+}
+
+// TestExecHandlerNilLogStreamChannelPoolDoesNotPanic is the regression test for
+// the nil-Log panic in streamChannelPool: it used to call h.Log.Debug(...) on
+// exit, so a Handler built with Log: nil panicked when the pool stopped.
+func TestExecHandlerNilLogStreamChannelPoolDoesNotPanic(t *testing.T) {
+	stopCh := make(chan struct{})
+	h := &Handler{
+		Log:    nil,
+		Broker: &noopBroker{},
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: channels.StopChannel(stopCh),
+		},
+		sessions: make(map[string]channels.StructChannel),
+	}
+	h.poolTickerInterval = 10 * time.Millisecond
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.streamChannelPool()
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	close(stopCh)
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for streamChannelPool to stop")
+	}
+}
