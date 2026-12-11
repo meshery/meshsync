@@ -55,9 +55,10 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 	defer h.deleteSession(id)
 
 	if h.kubeClient == nil || h.kubeClient.KubeClient == nil {
-		if h.Log != nil {
-			h.Log.Error(ErrNilClient())
-		}
+		h.logError(ErrNilClient())
+		return
+	}
+	if h.Broker == nil {
 		return
 	}
 
@@ -66,7 +67,7 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 
 	resp, err := h.kubeClient.KubeClient.CoreV1().Pods(req.Namespace).GetLogs(req.Name, podLogOptions(req)).Stream(ctx)
 	if err != nil {
-		h.Log.Error(ErrLogStream(err))
+		h.logError(ErrLogStream(err))
 		return
 	}
 	defer resp.Close()
@@ -99,10 +100,10 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 				Secondary: req.Container,
 			},
 		}); pubErr != nil {
-			h.Log.Error(ErrCopyBuffer(pubErr))
+			h.logError(ErrCopyBuffer(pubErr))
 		}
 	}); err != nil {
-		h.Log.Error(ErrCopyBuffer(err))
+		h.logError(ErrCopyBuffer(err))
 	}
 }
 
@@ -151,11 +152,23 @@ func (h *Handler) awaitLogStreamStop(id string, resp io.ReadCloser, done <-chan 
 	}
 	select {
 	case <-ch:
-		h.Log.Debugf("Closing %s", id)
+		h.logDebugf("Closing %s", id)
 		resp.Close()
 	case <-h.stopSignal():
-		h.Log.Debugf("Stopping session %s on global stop", id)
+		h.logDebugf("Stopping session %s on global stop", id)
 		resp.Close()
 	case <-done:
+	}
+}
+
+func (h *Handler) logError(err error) {
+	if h.Log != nil {
+		h.Log.Error(err)
+	}
+}
+
+func (h *Handler) logDebugf(format string, args ...any) {
+	if h.Log != nil {
+		h.Log.Debugf(format, args...)
 	}
 }
