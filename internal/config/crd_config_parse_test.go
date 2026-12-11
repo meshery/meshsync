@@ -84,8 +84,8 @@ func TestParseMeshsyncCR(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "explicit empty whitelist json returns error",
-			cr:   meshsyncCR(`[]`, ""),
+			name:    "explicit empty whitelist json returns error",
+			cr:      meshsyncCR(`[]`, ""),
 			wantErr: true,
 		},
 	}
