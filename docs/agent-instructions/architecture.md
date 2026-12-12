@@ -69,7 +69,15 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 
 - `signatures.go` defines `InfraSignature` (camelCase JSON/YAML tags) and `DefaultSignatures()`, which returns a fresh copy of the four MVP seed signatures (`istio`, `linkerd`, `prometheus-operator`, `grafana-operator`).
 - `detector.go` implements `Detect(stores map[string]cache.Store, signatures []InfraSignature) []DetectedInfra` as a pure, read-only lookup over already-synced informer stores (no Kubernetes API calls). A signature matches when any `IndicatorCRDs` GVR is derived from an installed `CustomResourceDefinition` (served versions) in `CRDDefinitionsStoreKey` (`customresourcedefinitions.v1.apiextensions.k8s.io`) even when zero custom-resource instances exist, when a matching instance store is non-empty, or when any Namespace in `namespaces.v1.` matches all `IndicatorLabels` (with comma-ok `*unstructured.Unstructured` checks). Results and `MatchedCRDs` are sorted deterministically.
-- No `error.go` is added yet because `Detect` has no error paths. Wiring `Detect` into `startDiscovery` and conditional Tier-3 pipeline lifecycle management is deferred to PR 3 under `#717`.
+- No `error.go` is added yet because `Detect` has no error paths.
+
+## Conditional Tier-3 Pipelines (`meshsync/tier3.go`)
+
+- `Handler` tracks active Tier-3 pipelines in `tier3Managers map[string]*tier3Pipeline` (guarded by `tier3Mu`, waited on via `tier3Wg`). Each `tier3Pipeline` owns a `stopCh` closed once via `sync.Once`.
+- After `startDiscovery` updates `h.stores`, it reads `loadDiscoveryConfig()` (from `Handler.watchList.Discovery` under `configMu`, falling back to `config.DiscoveryKey`). When `DiscoveryConfig` is absent or not in `tiered` mode, any running Tier-3 pipelines are shut down and the legacy whitelist/blacklist path runs unchanged (no-op by default).
+- When `DiscoveryConfig` is active in `tiered` mode, `runInfraDetectionAndTier3` calls `infra.Detect` over the synced stores, keeps only detected + enabled + non-delegated infrastructure whose `scopedTier3Configs` is non-empty (preferring explicit entries under `pipelineConfigs[d.Tier3ResourceKey]` and otherwise deriving default Tier-3 entries from `d.MatchedCRDs`, mapped under `config.LocalResourceKey` so `pipeline.New` registers the informers), stops/removes pipelines for infrastructure that disappeared or was disabled, and starts new scoped pipelines via `pipeline.New` on their own `stopCh`. Existing running managers for still-desired infrastructure are left untouched.
+- `Handler.Run` calls `ShutdownTier3Pipelines()` in its defer chain after `h.discoveryWg.Wait()` and before `h.ShutdownInformer()`, ensuring all Tier-3 goroutines exit cleanly during teardown.
+- Out of scope (tracked separately): per-kind `Depth` / `PartialObjectMetadata` informers (`#681`), adapter-delegated Tier-3 (`broker.InfraDetected` in `meshery/meshkit`), and typed `TierConfig` CRD schemas (`meshery/schemas` + `meshery/meshery-operator`).
 
 ## Output (`internal/output`)
 

@@ -67,6 +67,7 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 		// filter) selects nothing. Replace the previous snapshot so stores of
 		// kinds no longer watched are not served to informer-store requests.
 		h.setStores(map[string]cache.Store{})
+		h.ShutdownTier3Pipelines()
 		return
 	}
 	data, ok := result.Data.(map[string]cache.Store)
@@ -77,6 +78,11 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	}
 
 	h.setStores(data)
+	if discoveryCfg := h.loadDiscoveryConfig(); discoveryCfg != nil {
+		h.runInfraDetectionAndTier3(discoveryCfg, data)
+		return
+	}
+	h.ShutdownTier3Pipelines()
 }
 
 func (h *Handler) setStores(data map[string]cache.Store) {
