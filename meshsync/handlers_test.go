@@ -66,6 +66,38 @@ func TestSplitIntoMultipleSlices(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:            "test with 0 items and zero maxItmsPerSlice",
+			input:           []model.KubernetesResource{},
+			maxItmsPerSlice: 0,
+			expectedOutput:  [][]model.KubernetesResource{},
+		},
+		{
+			name: "test with items and zero maxItmsPerSlice",
+			input: []model.KubernetesResource{
+				{Kind: "test-a"},
+				{Kind: "test-b"},
+			},
+			maxItmsPerSlice: 0,
+			expectedOutput: [][]model.KubernetesResource{
+				{
+					{Kind: "test-a"},
+					{Kind: "test-b"},
+				},
+			},
+		},
+		{
+			name: "test with items and negative maxItmsPerSlice",
+			input: []model.KubernetesResource{
+				{Kind: "test-c"},
+			},
+			maxItmsPerSlice: -1,
+			expectedOutput: [][]model.KubernetesResource{
+				{
+					{Kind: "test-c"},
+				},
+			},
+		},
 	}
 
 	for _, tc := range testCases {
