@@ -27,3 +27,4 @@ Tests prove behavior in isolation; they do not prove the discovery pipeline actu
 - `.github/workflows/ci.yml` - lint + unit tests on PRs.
 - `.github/workflows/integration-tests-ci.yml` - the integration-test cycle.
 - `.github/workflows/error-codes-updater.yml` - runs on push to `master` for `**.go` changes; see [errors](errors.md).
+- `.github/workflows/multi-platform.yml` - builds and pushes the multi-arch image. Only a release build (a published release, a pushed `v*` tag, or a manual run given `release-ver`) gets the `stable` channel and the version tags (`X.Y.Z`, `stable-vX.Y.Z`); a push to `master` pushes only `edge-latest` and `edge-<sha>`, so it never replaces a released version's image. A manual run given `release-ver` builds that tag. After changing its "Identify Release Values" step, run `bash .github/scripts/multi-platform-release-values_test.sh`, which runs the step's script for each trigger against a stub tag list.
