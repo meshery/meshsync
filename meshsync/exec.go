@@ -90,6 +90,7 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 		return err
 	}
 
+	var brokerErr error
 	for _, req := range reqs {
 		id := fmt.Sprintf("exec.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
 		if bool(req.Stop) {
@@ -100,9 +101,11 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 			continue
 		}
 		if h.Broker == nil {
-			err := ErrNilBroker()
-			h.logError(err)
-			return err
+			if brokerErr == nil {
+				brokerErr = ErrNilBroker()
+				h.logError(brokerErr)
+			}
+			continue
 		}
 		if _, created := h.addSession(id); !created {
 			// A session for this id is already running.
@@ -125,7 +128,7 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 		}
 	}
 
-	return nil
+	return brokerErr
 }
 func (h *Handler) processActiveExecRequest() error {
 	h.streamChannelPoolOnce.Do(func() {
@@ -152,9 +155,13 @@ func (h *Handler) streamChannelPool() {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	loggedNilBroker := false
 	publish := func() {
 		if h.Broker == nil {
-			h.logError(ErrNilBroker())
+			if !loggedNilBroker {
+				h.logError(ErrNilBroker())
+				loggedNilBroker = true
+			}
 			return
 		}
 		err := h.Broker.Publish("active_sessions.exec", &broker.Message{
