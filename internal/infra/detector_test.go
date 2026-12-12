@@ -31,6 +31,8 @@ const (
 	testIstioLabelK  = "istio-injection"
 	testIstioLabelV  = "enabled"
 	testNamespaceKey = "istio-system"
+	testKeyName      = "name"
+	testKeyServed    = "served"
 )
 
 func newStoreWithObjects(t *testing.T, objs ...any) cache.Store {
@@ -48,7 +50,7 @@ func newUnstructured(apiVersion, kind, namespace, name string, labels map[string
 			"apiVersion": apiVersion,
 			"kind":       kind,
 			"metadata": map[string]any{
-				"name":      name,
+				testKeyName: name,
 				"namespace": namespace,
 			},
 		},
@@ -194,7 +196,7 @@ func newCRDDefinition(group, plural string, versions ...map[string]any) *unstruc
 			"apiVersion": "apiextensions.k8s.io/v1",
 			"kind":       "CustomResourceDefinition",
 			"metadata": map[string]any{
-				"name": plural + "." + group,
+				testKeyName: plural + "." + group,
 			},
 			"spec": map[string]any{
 				"group": group,
@@ -220,14 +222,14 @@ func TestDetect_CRDDefinitionsWithoutInstances(t *testing.T) {
 	require.NoError(t, crdStore.Add(newCRDDefinition(
 		"networking.istio.io",
 		"virtualservices",
-		map[string]any{"name": "v1beta1", "served": true},
-		map[string]any{"name": "v1alpha3", "served": false},
+		map[string]any{testKeyName: "v1beta1", testKeyServed: true},
+		map[string]any{testKeyName: "v1alpha3", testKeyServed: false},
 	)))
 	// Linkerd ServiceProfile CRD installed with only served: false must not match.
 	require.NoError(t, crdStore.Add(newCRDDefinition(
 		"linkerd.io",
 		"serviceprofiles",
-		map[string]any{"name": "v1alpha2", "served": false},
+		map[string]any{testKeyName: "v1alpha2", testKeyServed: false},
 	)))
 
 	stores := map[string]cache.Store{

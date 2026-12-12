@@ -113,20 +113,28 @@ func crdObjectGVRs(obj map[string]any) []string {
 
 	gvrs := make([]string, 0, len(versions))
 	for _, raw := range versions {
-		vMap, ok := raw.(map[string]any)
+		version, ok := servedCRDVersion(raw)
 		if !ok {
-			continue
-		}
-		if served, found, err := unstructured.NestedBool(vMap, "served"); err == nil && found && !served {
-			continue
-		}
-		version, _, err := unstructured.NestedString(vMap, "name")
-		if err != nil || version == "" {
 			continue
 		}
 		gvrs = append(gvrs, plural+"."+version+"."+group)
 	}
 	return gvrs
+}
+
+func servedCRDVersion(raw any) (string, bool) {
+	vMap, ok := raw.(map[string]any)
+	if !ok {
+		return "", false
+	}
+	if served, found, err := unstructured.NestedBool(vMap, "served"); err == nil && found && !served {
+		return "", false
+	}
+	version, _, err := unstructured.NestedString(vMap, "name")
+	if err != nil || version == "" {
+		return "", false
+	}
+	return version, true
 }
 
 func findMatchedCRDs(stores map[string]cache.Store, installedCRDs map[string]struct{}, indicatorCRDs []string) []string {
