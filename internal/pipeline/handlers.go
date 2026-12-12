@@ -17,9 +17,9 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 			objCasted := obj.(*unstructured.Unstructured)
 			err := ri.publishItem(objCasted, broker.Add, ri.config)
 			if err != nil {
-				ri.log.Error(err)
+				ri.logError(err)
 			}
-			ri.log.Debugf("Received ADD event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
+			ri.logDebugf("Received ADD event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
 		},
 		UpdateFunc: func(oldObj, obj interface{}) {
 			oldObjCasted := oldObj.(*unstructured.Unstructured)
@@ -36,11 +36,11 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 				err := ri.publishItem(objCasted, broker.Update, ri.config)
 
 				if err != nil {
-					ri.log.Error(err)
+					ri.logError(err)
 				}
-				ri.log.Debugf("Received UPDATE event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
+				ri.logDebugf("Received UPDATE event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
 			} else {
-				ri.log.Debug(fmt.Sprintf(
+				ri.logDebug(fmt.Sprintf(
 					"Skipping UPDATE event for: %s => [No changes detected]: resourceVersion %s",
 					objCasted.GetName(),
 					newRV,
@@ -64,15 +64,15 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 
 			objCasted, ok := obj.(*unstructured.Unstructured)
 			if !ok {
-				ri.log.Errorf("RegisterInformer::DeleteFunc: unexpected object type %T in delete event; skipping", obj)
+				ri.logErrorf("RegisterInformer::DeleteFunc: unexpected object type %T in delete event; skipping", obj)
 				return
 			}
 
 			err := ri.publishItem(objCasted, broker.Delete, ri.config)
 			if err != nil {
-				ri.log.Error(err)
+				ri.logError(err)
 			}
-			ri.log.Debugf("Received DELETE event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
+			ri.logDebugf("Received DELETE event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
 		},
 	}
 }
@@ -84,7 +84,7 @@ func (ri *RegisterInformer) registerHandlers(s cache.SharedIndexInformer) {
 func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype broker.EventType, config internalconfig.PipelineConfig) error {
 	if obj == nil {
 		// skip nik resource
-		ri.log.Debug("RegisterInformer::publishItem: skipping nil resource for even type ", evtype)
+		ri.logDebug("RegisterInformer::publishItem: skipping nil resource for even type ", evtype)
 		return nil
 	}
 
@@ -96,7 +96,7 @@ func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype b
 	// unstructured object, so a resource that will be dropped must not pay for
 	// the full model.ParseList conversion.
 	if ri.checkMustSkip(obj) {
-		ri.log.Debugf("RegisterInformer::publishItem: skipping resource: %s/%s of kind: %s", obj.GetName(), obj.GetNamespace(), obj.GetKind())
+		ri.logDebugf("RegisterInformer::publishItem: skipping resource: %s/%s of kind: %s", obj.GetName(), obj.GetNamespace(), obj.GetKind())
 		return nil
 	}
 
@@ -107,7 +107,7 @@ func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype b
 		evtype,
 		config,
 	); err != nil {
-		ri.log.Error(ErrWriteOutput(config.Name, err))
+		ri.logError(ErrWriteOutput(config.Name, err))
 		return err
 	}
 
@@ -116,4 +116,28 @@ func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype b
 
 func (ri *RegisterInformer) checkMustSkip(obj *unstructured.Unstructured) bool {
 	return obj == nil || !ri.outputFiltration.NamespaceSet.Allows(obj.GetNamespace())
+}
+
+func (ri *RegisterInformer) logError(err error) {
+	if ri.log != nil {
+		ri.log.Error(err)
+	}
+}
+
+func (ri *RegisterInformer) logErrorf(format string, args ...any) {
+	if ri.log != nil {
+		ri.log.Errorf(format, args...)
+	}
+}
+
+func (ri *RegisterInformer) logDebug(args ...any) {
+	if ri.log != nil {
+		ri.log.Debug(args...)
+	}
+}
+
+func (ri *RegisterInformer) logDebugf(format string, args ...any) {
+	if ri.log != nil {
+		ri.log.Debugf(format, args...)
+	}
 }

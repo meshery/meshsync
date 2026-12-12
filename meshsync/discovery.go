@@ -23,11 +23,14 @@ import (
 )
 
 func (h *Handler) loadPipelineConfigs() (map[string]config.PipelineConfigs, error) {
+	if h.Config == nil {
+		return nil, ErrGetObject(ErrNilConfig())
+	}
 	pipelineConfigs := make(map[string]config.PipelineConfigs, 10)
 	h.configMu.Lock()
 	defer h.configMu.Unlock()
 	if err := h.Config.GetObject(config.ResourcesKey, &pipelineConfigs); err != nil {
-		return nil, err
+		return nil, ErrGetObject(err)
 	}
 	return pipelineConfigs, nil
 }
@@ -35,7 +38,7 @@ func (h *Handler) loadPipelineConfigs() (map[string]config.PipelineConfigs, erro
 func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	pipelineConfigs, err := h.loadPipelineConfigs()
 	if err != nil {
-		h.Log.Error(ErrGetObject(err))
+		h.logError(err)
 		return
 	}
 
@@ -43,15 +46,19 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	inf := h.informer
 	h.lifecycleMu.Unlock()
 	if inf == nil {
-		h.Log.Warnf("startDiscovery: informer is nil, skipping discovery pipeline creation")
+		h.logWarnf("startDiscovery: informer is nil, skipping discovery pipeline creation")
 		return
 	}
 
-	h.Log.Debug("Pipeline started")
+	h.logDebugf("Pipeline started")
 	pl := pipeline.New(h.Log, inf, h.emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration)
 	result := pl.Run()
+	if result == nil {
+		h.logError(ErrNewPipeline(ErrNilPipelineResult()))
+		return
+	}
 	if result.Error != nil {
-		h.Log.Error(ErrNewPipeline(result.Error))
+		h.logError(ErrNewPipeline(result.Error))
 		return
 	}
 
@@ -65,7 +72,7 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	data, ok := result.Data.(map[string]cache.Store)
 	if !ok || data == nil {
 		// handle error: type mismatch or nil
-		h.Log.Error(ErrNewPipeline(fmt.Errorf("unexpected type or nil data for result.Data")))
+		h.logError(ErrNewPipeline(fmt.Errorf("unexpected type or nil data for result.Data")))
 		return
 	}
 
