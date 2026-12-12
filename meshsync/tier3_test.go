@@ -389,6 +389,20 @@ func TestTier3_DerivesEntriesWhenOnlyGlobalLocalConfigured(t *testing.T) {
 	require.Len(t, entries, 1)
 	assert.Equal(t, testIstioVSName, entries[0].Name)
 	assert.Equal(t, config.Tier3, entries[0].Tier)
+
+	// When the primary global pipeline already watches the same CRD, skip it to
+	// avoid registering duplicate event handlers on the shared informer.
+	require.NoError(t, cfgHandler.SetObject(config.ResourcesKey, map[string]config.PipelineConfigs{
+		config.GlobalResourceKey: {{Name: testIstioVSName, PublishTo: config.DefaultPublishingSubject, Events: config.DefaultEvents}},
+		config.LocalResourceKey:  {},
+	}))
+	assert.Nil(t, scopedTier3Configs(infra.DetectedInfra{
+		Name:             infra.InfraIstio,
+		MatchedCRDs:      []string{testIstioVSName},
+		Tier3ResourceKey: infra.InfraIstio,
+	}, map[string]config.PipelineConfigs{
+		config.GlobalResourceKey: {{Name: testIstioVSName, PublishTo: config.DefaultPublishingSubject, Events: config.DefaultEvents}},
+	}))
 }
 
 func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {

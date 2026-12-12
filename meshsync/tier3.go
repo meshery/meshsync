@@ -139,21 +139,33 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 // key consumed by pipeline.New. It prefers explicit entries under
 // d.Tier3ResourceKey when present and otherwise derives default Tier-3 entries
 // from d.MatchedCRDs so standard startup and reload paths (which populate only
-// "global" and "local") work out of the box.
+// "global" and "local") work out of the box. Any resource already registered in
+// the primary global or local pipeline is skipped to avoid attaching duplicate
+// event handlers to the same shared informer.
 func scopedTier3Configs(d infra.DetectedInfra, all map[string]config.PipelineConfigs) map[string]config.PipelineConfigs {
-	var entries config.PipelineConfigs
+	var raw config.PipelineConfigs
 	if d.Tier3ResourceKey != "" && len(all) > 0 && len(all[d.Tier3ResourceKey]) > 0 {
-		entries = slices.Clone(all[d.Tier3ResourceKey])
+		raw = slices.Clone(all[d.Tier3ResourceKey])
 	} else if len(d.MatchedCRDs) > 0 {
-		entries = make(config.PipelineConfigs, 0, len(d.MatchedCRDs))
+		raw = make(config.PipelineConfigs, 0, len(d.MatchedCRDs))
 		for _, crd := range d.MatchedCRDs {
-			entries = append(entries, config.PipelineConfig{
+			raw = append(raw, config.PipelineConfig{
 				Name:      crd,
 				PublishTo: config.DefaultPublishingSubject,
 				Events:    config.DefaultEvents,
 				Tier:      config.Tier3,
 			})
 		}
+	}
+
+	global := all[config.GlobalResourceKey]
+	local := all[config.LocalResourceKey]
+	entries := make(config.PipelineConfigs, 0, len(raw))
+	for _, entry := range raw {
+		if global.Contains(entry.Name) || local.Contains(entry.Name) {
+			continue
+		}
+		entries = append(entries, entry)
 	}
 	if len(entries) == 0 {
 		return nil

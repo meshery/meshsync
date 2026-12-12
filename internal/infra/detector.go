@@ -29,6 +29,9 @@ const (
 	// CRDDefinitionsStoreKey is the informer store key used by MeshSync's pipeline
 	// for apiextensions.k8s.io v1 CustomResourceDefinitions.
 	CRDDefinitionsStoreKey = "customresourcedefinitions.v1.apiextensions.k8s.io"
+	// LegacyCRDDefinitionsStoreKey matches the singular pipeline name currently
+	// configured in internal/config/default_config.go.
+	LegacyCRDDefinitionsStoreKey = "customresourcedefinition.v1.apiextensions.k8s.io"
 )
 
 // DetectedInfra describes an infrastructure signature matched against
@@ -52,7 +55,7 @@ func Detect(stores map[string]cache.Store, signatures []InfraSignature) []Detect
 		return nil
 	}
 
-	installedCRDs := collectInstalledCRDGVRs(stores[CRDDefinitionsStoreKey])
+	installedCRDs := collectInstalledCRDGVRs(stores[CRDDefinitionsStoreKey], stores[LegacyCRDDefinitionsStoreKey])
 
 	var detected []DetectedInfra
 	for _, sig := range signatures {
@@ -80,19 +83,24 @@ func Detect(stores map[string]cache.Store, signatures []InfraSignature) []Detect
 	return detected
 }
 
-func collectInstalledCRDGVRs(crdStore cache.Store) map[string]struct{} {
-	if crdStore == nil {
-		return nil
-	}
+func collectInstalledCRDGVRs(crdStores ...cache.Store) map[string]struct{} {
 	gvrs := make(map[string]struct{})
-	for _, obj := range crdStore.List() {
-		u, ok := obj.(*unstructured.Unstructured)
-		if !ok {
+	for _, crdStore := range crdStores {
+		if crdStore == nil {
 			continue
 		}
-		for _, gvr := range crdObjectGVRs(u.Object) {
-			gvrs[gvr] = struct{}{}
+		for _, obj := range crdStore.List() {
+			u, ok := obj.(*unstructured.Unstructured)
+			if !ok {
+				continue
+			}
+			for _, gvr := range crdObjectGVRs(u.Object) {
+				gvrs[gvr] = struct{}{}
+			}
 		}
+	}
+	if len(gvrs) == 0 {
+		return nil
 	}
 	return gvrs
 }

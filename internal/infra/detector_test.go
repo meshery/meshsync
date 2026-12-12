@@ -241,4 +241,10 @@ func TestDetect_CRDDefinitionsWithoutInstances(t *testing.T) {
 	assert.Equal(t, InfraIstio, got[0].Name)
 	assert.Equal(t, []string{testIstioVSGVR}, got[0].MatchedCRDs)
 	assert.Equal(t, InfraIstio, got[0].Tier3ResourceKey)
+
+	// Also match when the store uses the singular key from internal/config/default_config.go.
+	legacyGot := Detect(map[string]cache.Store{LegacyCRDDefinitionsStoreKey: crdStore}, DefaultSignatures())
+	require.Len(t, legacyGot, 1)
+	assert.Equal(t, InfraIstio, legacyGot[0].Name)
+	assert.Equal(t, []string{testIstioVSGVR}, legacyGot[0].MatchedCRDs)
 }
