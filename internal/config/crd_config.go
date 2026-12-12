@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"strings"
 
+	"github.com/meshery/meshkit/errors"
+	"github.com/meshery/meshkit/logger"
 	"github.com/meshery/meshkit/utils"
 	"golang.org/x/exp/slices"
 	corev1 "k8s.io/api/core/v1"
@@ -109,8 +111,8 @@ func WatchMeshsyncCR(ctx context.Context, dyClient dynamic.Interface) (watch.Int
 }
 
 // SameWatchList reports whether two configs carry the same watch-list, i.e. the
-// same whitelist and blacklist. Pipelines and listeners are derived from or
-// unrelated to the watch-list, so they are not compared.
+// same whitelist, blacklist, and discovery tier-config. Pipelines and listeners
+// are derived from or unrelated to the watch-list, so they are not compared.
 func SameWatchList(a, b *MeshsyncConfig) bool {
 	if a == nil || b == nil {
 		return a == b
@@ -118,7 +120,84 @@ func SameWatchList(a, b *MeshsyncConfig) bool {
 	return slices.Equal(a.BlackList, b.BlackList) &&
 		slices.EqualFunc(a.WhiteList, b.WhiteList, func(x, y ResourceConfig) bool {
 			return x.Resource == y.Resource && slices.Equal(x.Events, y.Events)
-		})
+		}) &&
+		sameDiscoveryConfig(a.Discovery, b.Discovery)
+}
+
+func sameDiscoveryConfig(a, b *DiscoveryConfig) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	return a.Mode == b.Mode &&
+		slices.Equal(a.EnabledInfra, b.EnabledInfra) &&
+		slices.Equal(a.DisabledInfra, b.DisabledInfra)
+}
+
+// tierConfigErrorReporter logs malformed tier-config errors loudly while
+// keeping PopulateConfigsFromMap non-fatal so legacy whitelist/blacklist
+// discovery continues unaffected.
+var tierConfigErrorReporter = defaultReportTierConfigError
+
+func defaultReportTierConfigError(err error) {
+	if log, logErr := logger.New("meshsync-config", logger.Options{Format: logger.SyslogLogFormat}); logErr == nil {
+		log.Error(err)
+	}
+}
+
+// populateTierConfig parses the optional tier-config JSON key from the CR's
+// watch-list ConfigMap data. When absent or blank it returns (nil, nil),
+// leaving MeshSync on the legacy whitelist/blacklist path unchanged.
+func populateTierConfig(data map[string]string) (*DiscoveryConfig, error) {
+	raw, ok := data[TierConfigKey]
+	if !ok {
+		return nil, nil
+	}
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+
+	var cfg DiscoveryConfig
+	if err := json.Unmarshal([]byte(trimmed), &cfg); err != nil {
+		return nil, ErrInvalidTierConfig(err)
+	}
+
+	if cfg.Mode == "" {
+		cfg.Mode = DiscoveryModeTiered
+	}
+	if cfg.Mode != DiscoveryModeTiered && cfg.Mode != DiscoveryModeWhitelistBlacklist {
+		return nil, ErrInvalidTierConfig(errors.New(
+			ErrInvalidTierConfigCode,
+			errors.Alert,
+			[]string{"Unsupported discovery mode in tier-config"},
+			[]string{"Supported modes are tiered and whitelist-blacklist"},
+			[]string{"An unrecognized mode value was provided in tier-config"},
+			[]string{"Set mode to tiered or whitelist-blacklist, or omit it to default to tiered"},
+		))
+	}
+	if err := validateInfraList(cfg.EnabledInfra); err != nil {
+		return nil, err
+	}
+	if err := validateInfraList(cfg.DisabledInfra); err != nil {
+		return nil, err
+	}
+	return &cfg, nil
+}
+
+func validateInfraList(names []string) error {
+	for _, name := range names {
+		if strings.TrimSpace(name) == "" {
+			return ErrInvalidTierConfig(errors.New(
+				ErrInvalidTierConfigCode,
+				errors.Alert,
+				[]string{"Blank infrastructure name in tier-config"},
+				[]string{"enabledInfra and disabledInfra entries must be non-empty strings"},
+				[]string{"A blank or whitespace-only entry was provided in tier-config"},
+				[]string{"Remove blank entries from enabledInfra and disabledInfra in spec.watch-list"},
+			))
+		}
+	}
+	return nil
 }
 
 func GetMeshsyncCRDConfigsLocal() (*MeshsyncConfig, error) {
@@ -159,6 +238,16 @@ func PopulateConfigsFromMap(data map[string]string) (*MeshsyncConfig, error) {
 		populatePipelinesFromWhiteList(meshsyncConfig)
 	} else {
 		populatePipelinesFromBlackList(meshsyncConfig)
+	}
+
+	// Parse optional tier-config. A malformed tier-config is reported loudly
+	// but is intentionally non-fatal so it never takes down the existing
+	// whitelist/blacklist path.
+	tierCfg, tierErr := populateTierConfig(data)
+	if tierErr != nil {
+		tierConfigErrorReporter(tierErr)
+	} else {
+		meshsyncConfig.Discovery = tierCfg
 	}
 
 	return meshsyncConfig, nil
