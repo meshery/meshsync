@@ -114,6 +114,10 @@ func (h *Handler) Run() {
 		h.discoveryWg.Wait()
 		h.Log.Debug("Run: Final discovery goroutine completed.")
 
+		h.Log.Debug("Run: Shutting down Tier-3 pipelines...")
+		h.ShutdownTier3Pipelines()
+		h.Log.Debug("Run: Tier-3 pipelines shut down.")
+
 		h.ShutdownInformer()
 
 		h.Log.Debug("Run: Waiting for active session goroutines to complete...")
