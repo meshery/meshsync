@@ -612,6 +612,8 @@ func TestExecHandlerNilLogStreamChannelPoolDoesNotPanic(t *testing.T) {
 	}
 }
 
+const testNilBrokerID = "nil-broker"
+
 func TestStreamSessionNilBrokerDoesNotPanic(t *testing.T) {
 	stopCh := channels.NewStopChannel()
 	defer close(stopCh)
@@ -625,7 +627,7 @@ func TestStreamSessionNilBrokerDoesNotPanic(t *testing.T) {
 	h.addSession(id)
 
 	h.streamSession(id, model.ExecRequest{
-		ID:        "nil-broker",
+		ID:        testNilBrokerID,
 		Namespace: "default",
 		Name:      "web-0",
 		Container: "app",
@@ -645,7 +647,7 @@ func TestProcessExecRequestNilBrokerReturnsErrorWithoutPanic(t *testing.T) {
 	h := &Handler{}
 	reqs := model.ExecRequests{
 		"1": {
-			ID:        "nil-broker",
+			ID:        testNilBrokerID,
 			Namespace: "default",
 			Name:      "web-0",
 			Container: "app",
