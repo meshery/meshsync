@@ -730,7 +730,21 @@ func TestStreamChannelPoolNilBrokerLogsOnceAndDoesNotPanic(t *testing.T) {
 		h.streamChannelPool()
 	}()
 
-	time.Sleep(30 * time.Millisecond)
+	// Wait deterministically for the first ErrNilBroker log so the test does not
+	// depend on a fixed sleep on a loaded CI runner.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if logSpy.count() >= 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if logSpy.count() < 1 {
+		t.Fatal("timed out waiting for streamChannelPool to log ErrNilBroker")
+	}
+
+	// Allow a few more ticks so the once-per-pool guard is exercised, then stop.
+	time.Sleep(3 * h.poolTickerInterval)
 	close(stopCh)
 
 	select {

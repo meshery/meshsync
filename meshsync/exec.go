@@ -103,7 +103,6 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 		if h.Broker == nil {
 			if brokerErr == nil {
 				brokerErr = ErrNilBroker()
-				h.logError(brokerErr)
 			}
 			continue
 		}
