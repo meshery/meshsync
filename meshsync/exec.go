@@ -90,6 +90,7 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 		return err
 	}
 
+	var brokerErr error
 	for _, req := range reqs {
 		id := fmt.Sprintf("exec.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
 		if bool(req.Stop) {
@@ -97,6 +98,12 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 			// The session's terminate() unsubscribes its input.<id> subject; the
 			// 10s streamChannelPool ticker republishes the active-session list.
 			execCleanup(h, id)
+			continue
+		}
+		if h.Broker == nil {
+			if brokerErr == nil {
+				brokerErr = ErrNilBroker()
+			}
 			continue
 		}
 		if _, created := h.addSession(id); !created {
@@ -120,7 +127,7 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 		}
 	}
 
-	return nil
+	return brokerErr
 }
 func (h *Handler) processActiveExecRequest() error {
 	h.streamChannelPoolOnce.Do(func() {
@@ -147,7 +154,15 @@ func (h *Handler) streamChannelPool() {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	loggedNilBroker := false
 	publish := func() {
+		if h.Broker == nil {
+			if !loggedNilBroker {
+				h.logError(ErrNilBroker())
+				loggedNilBroker = true
+			}
+			return
+		}
 		err := h.Broker.Publish("active_sessions.exec", &broker.Message{
 			ObjectType: broker.ActiveExecObject,
 			Object:     h.getActiveChannels(),
@@ -179,9 +194,12 @@ loop:
 func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.ListenerConfig) {
 	if h.kubeClient == nil || h.kubeClient.KubeClient == nil {
 		h.deleteSession(id)
-		if h.Log != nil {
-			h.Log.Error(ErrNilClient())
-		}
+		h.logError(ErrNilClient())
+		return
+	}
+	if h.Broker == nil {
+		h.deleteSession(id)
+		h.logError(ErrNilBroker())
 		return
 	}
 
@@ -354,6 +372,10 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 // error is logged rather than returned; Unsubscribe is a no-op for a subject
 // with no active subscription and is safe to call more than once.
 func (h *Handler) unsubscribeSessionInput(subject string) {
+	if h.Broker == nil {
+		h.logError(ErrNilBroker())
+		return
+	}
 	if err := h.Broker.Unsubscribe(subject); err != nil {
 		h.logError(ErrExecTerminal(err))
 	}

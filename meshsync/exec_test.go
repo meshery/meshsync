@@ -13,6 +13,7 @@ import (
 
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/broker/channel"
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/logger"
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/channels"
@@ -609,5 +610,153 @@ func TestExecHandlerNilLogStreamChannelPoolDoesNotPanic(t *testing.T) {
 
 	if got := br.publishCount(); got < 1 {
 		t.Fatalf("expected at least one publish before stop, got %d", got)
+	}
+}
+
+const testNilBrokerID = "nil-broker"
+
+func TestStreamSessionNilBrokerDoesNotPanic(t *testing.T) {
+	stopCh := channels.NewStopChannel()
+	defer close(stopCh)
+
+	h := &Handler{
+		kubeClient:  &mesherykube.Client{KubeClient: &kubernetes.Clientset{}},
+		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+	}
+
+	id := "exec.default.web-0.app.nil-broker"
+	h.addSession(id)
+
+	h.streamSession(id, model.ExecRequest{
+		ID:        testNilBrokerID,
+		Namespace: testLogNamespace,
+		Name:      testLogPod,
+		Container: testLogContainer,
+	}, config.ListenerConfig{})
+
+	if _, ok := h.getSession(id); ok {
+		t.Fatalf("session %q should be deleted when Broker is nil", id)
+	}
+}
+
+func TestUnsubscribeSessionInputNilBrokerDoesNotPanic(t *testing.T) {
+	h := &Handler{}
+	h.unsubscribeSessionInput("input.exec.default.web-0.app.nil-broker")
+}
+
+func TestProcessExecRequestNilBrokerReturnsErrorWithoutPanic(t *testing.T) {
+	h := &Handler{}
+	reqs := model.ExecRequests{
+		"1": {
+			ID:        testNilBrokerID,
+			Namespace: testLogNamespace,
+			Name:      testLogPod,
+			Container: testLogContainer,
+		},
+	}
+
+	err := h.processExecRequest(reqs, config.ListenerConfig{})
+	if got := meshkiterrors.GetCode(err); got != ErrNilBrokerCode {
+		t.Fatalf("expected error code %s, got %q (err=%v)", ErrNilBrokerCode, got, err)
+	}
+}
+
+func TestProcessExecRequestNilBrokerStillProcessesStopInMixedBatch(t *testing.T) {
+	h := &Handler{}
+	stopID := "exec.default.web-0.app.stop-existing"
+	stopCh, _ := h.addSession(stopID)
+
+	reqs := model.ExecRequests{
+		"start": {
+			ID:        testNilBrokerID,
+			Namespace: testLogNamespace,
+			Name:      testLogPod,
+			Container: testLogContainer,
+		},
+		"stop": {
+			ID:        "stop-existing",
+			Namespace: testLogNamespace,
+			Name:      testLogPod,
+			Container: testLogContainer,
+			Stop:      true,
+		},
+	}
+
+	err := h.processExecRequest(reqs, config.ListenerConfig{})
+	if got := meshkiterrors.GetCode(err); got != ErrNilBrokerCode {
+		t.Fatalf("expected error code %s, got %q (err=%v)", ErrNilBrokerCode, got, err)
+	}
+
+	select {
+	case <-stopCh:
+	default:
+		t.Fatal("expected Stop request in mixed batch to still signal existing session")
+	}
+}
+
+type countingErrorLogger struct {
+	logger.Handler
+	mu    sync.Mutex
+	codes []string
+}
+
+func (l *countingErrorLogger) Error(err error) {
+	l.mu.Lock()
+	l.codes = append(l.codes, meshkiterrors.GetCode(err))
+	l.mu.Unlock()
+}
+
+func (l *countingErrorLogger) count() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.codes)
+}
+
+func TestStreamChannelPoolNilBrokerLogsOnceAndDoesNotPanic(t *testing.T) {
+	stopCh := make(chan struct{})
+	logSpy := &countingErrorLogger{Handler: newTestLogger(t)}
+	h := &Handler{
+		Log:    logSpy,
+		Broker: nil,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: channels.StopChannel(stopCh),
+		},
+	}
+	h.poolTickerInterval = 5 * time.Millisecond
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.streamChannelPool()
+	}()
+
+	// Wait deterministically for the first ErrNilBroker log so the test does not
+	// depend on a fixed sleep on a loaded CI runner.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if logSpy.count() >= 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if logSpy.count() < 1 {
+		t.Fatal("timed out waiting for streamChannelPool to log ErrNilBroker")
+	}
+
+	// Allow a few more ticks so the once-per-pool guard is exercised, then stop.
+	time.Sleep(3 * h.poolTickerInterval)
+	close(stopCh)
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for streamChannelPool to stop")
+	}
+
+	if got := logSpy.count(); got != 1 {
+		t.Fatalf("expected ErrNilBroker to be logged once across ticks, got %d (codes=%v)", got, logSpy.codes)
+	}
+	if logSpy.codes[0] != ErrNilBrokerCode {
+		t.Fatalf("expected logged error code %s, got %s", ErrNilBrokerCode, logSpy.codes[0])
 	}
 }

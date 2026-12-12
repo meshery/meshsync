@@ -425,7 +425,7 @@ func TestStreamLogsNilBrokerDoesNotPanic(t *testing.T) {
 		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
 	}
 
-	req := model.LogRequest{ID: "nil-broker", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
+	req := model.LogRequest{ID: testNilBrokerID, Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
 	id := logSessionID(req)
 	h.addSession(id)
 
