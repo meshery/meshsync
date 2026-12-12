@@ -55,16 +55,16 @@ func newTestCRDStore(t *testing.T, crds ...struct {
 			Object: map[string]any{
 				"apiVersion": "apiextensions.k8s.io/v1",
 				"kind":       "CustomResourceDefinition",
-				"metadata": map[string]any{
-					"name": c.plural + "." + c.group,
+				k8sKeyMetadata: map[string]any{
+					k8sKeyName: c.plural + "." + c.group,
 				},
-				"spec": map[string]any{
+				k8sKeySpec: map[string]any{
 					"group": c.group,
 					"names": map[string]any{
 						"plural": c.plural,
 					},
 					"versions": []any{
-						map[string]any{"name": c.version, "served": true},
+						map[string]any{k8sKeyName: c.version, "served": true},
 					},
 				},
 			},
