@@ -163,24 +163,9 @@ func populateTierConfig(data map[string]string) (*DiscoveryConfig, error) {
 		return nil, nil
 	}
 
-	var cfg DiscoveryConfig
-	decoder := json.NewDecoder(strings.NewReader(trimmed))
-	decoder.DisallowUnknownFields()
-	if err := decoder.Decode(&cfg); err != nil {
-		return nil, ErrInvalidTierConfig(err)
-	}
-	if err := decoder.Decode(&struct{}{}); !stderrors.Is(err, io.EOF) {
-		if err == nil {
-			return nil, ErrInvalidTierConfig(errors.New(
-				ErrInvalidTierConfigCode,
-				errors.Alert,
-				[]string{"Unexpected trailing data after tier-config JSON object"},
-				[]string{"tier-config must contain exactly one JSON object"},
-				[]string{"Additional tokens were found after the closing brace of tier-config"},
-				[]string{"Remove any trailing data after the JSON object in spec.watch-list"},
-			))
-		}
-		return nil, ErrInvalidTierConfig(err)
+	cfg, err := decodeTierConfig(trimmed)
+	if err != nil {
+		return nil, err
 	}
 
 	if cfg.Mode == "" {
@@ -207,6 +192,29 @@ func populateTierConfig(data map[string]string) (*DiscoveryConfig, error) {
 	cfg.EnabledInfra = enabled
 	cfg.DisabledInfra = disabled
 	return &cfg, nil
+}
+
+func decodeTierConfig(trimmed string) (DiscoveryConfig, error) {
+	var cfg DiscoveryConfig
+	decoder := json.NewDecoder(strings.NewReader(trimmed))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&cfg); err != nil {
+		return cfg, ErrInvalidTierConfig(err)
+	}
+	if err := decoder.Decode(&struct{}{}); !stderrors.Is(err, io.EOF) {
+		if err == nil {
+			return cfg, ErrInvalidTierConfig(errors.New(
+				ErrInvalidTierConfigCode,
+				errors.Alert,
+				[]string{"Unexpected trailing data after tier-config JSON object"},
+				[]string{"tier-config must contain exactly one JSON object"},
+				[]string{"Additional tokens were found after the closing brace of tier-config"},
+				[]string{"Remove any trailing data after the JSON object in spec.watch-list"},
+			))
+		}
+		return cfg, ErrInvalidTierConfig(err)
+	}
+	return cfg, nil
 }
 
 func normalizeInfraList(names []string) ([]string, error) {
