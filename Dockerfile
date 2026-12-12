@@ -1,4 +1,4 @@
-FROM golang:1.26.4 AS builder
+FROM golang:1.27.5 AS builder
 ARG GIT_VERSION
 ARG GIT_COMMITSHA
 
