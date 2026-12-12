@@ -110,8 +110,10 @@ func (si *StartInformers) Exec(request *pipeline.Request) *pipeline.Result {
 		// A false sync result means stopChan closed before the cache primed - the
 		// discovery was stopped or resynced mid-sync, which is expected teardown
 		// rather than a hard failure, so it does not fail the pipeline step.
-		si.log.Debugf("informer caches not primed before discovery stopped: %v", unsynced)
-	} else {
+		if si.log != nil {
+			si.log.Debugf("informer caches not primed before discovery stopped: %v", unsynced)
+		}
+	} else if si.log != nil {
 		si.log.Debug("informer caches synced")
 	}
 
