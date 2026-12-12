@@ -65,6 +65,12 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 - The CRD watch and the MeshSync CR watch both read-modify-write `ResourcesKey`, `Handler.BlackList` and `Handler.knownCRDs`, so each does so under `Handler.configMu`. The `ReSync` send happens after the lock is released: it blocks until `Run` receives it.
 - `OutputFiltrationContainer` / `OutputResourceSet` (referenced from `meshsync.Handler`) carry the `-outputNamespaces` / `-outputResources` CLI restrictions through to the pipeline and output writer.
 
+## Infrastructure Detection (`internal/infra`)
+
+- `signatures.go` defines `InfraSignature` (camelCase JSON/YAML tags) and `DefaultSignatures()`, which returns a fresh copy of the four MVP seed signatures (`istio`, `linkerd`, `prometheus-operator`, `grafana-operator`).
+- `detector.go` implements `Detect(stores map[string]cache.Store, signatures []InfraSignature) []DetectedInfra` as a pure, read-only lookup over already-synced informer stores (no Kubernetes API calls). A signature matches when any `IndicatorCRDs` store is non-empty or when any Namespace in `namespaces.v1.` matches all `IndicatorLabels` (with comma-ok `*unstructured.Unstructured` checks). Results and `MatchedCRDs` are sorted deterministically.
+- No `error.go` is added yet because `Detect` has no error paths. Wiring `Detect` into `startDiscovery` and conditional Tier-3 pipeline lifecycle management is deferred to PR 3 under `#717`.
+
 ## Output (`internal/output`)
 
 - `output.Writer` is the single interface consumed by the pipeline: `Write(obj model.KubernetesResource, evtype broker.EventType, config config.PipelineConfig) error`.
