@@ -10,6 +10,7 @@ const (
 	ErrInvalidMeshsyncSpecCode  = "1026"
 	ErrEmptyWatchListCode       = "1027"
 	ErrConflictingWatchListCode = "1028"
+	ErrInvalidTierConfigCode    = "1029"
 )
 
 func ErrInitConfig(err error) error {
@@ -64,5 +65,16 @@ func ErrConflictingWatchList() error {
 		[]string{"Both whitelisted and blacklisted resources are set simultaneously, which is not supported"},
 		[]string{"Both whitelist and blacklist are populated in spec.watch-list"},
 		[]string{"Specify either whitelist or blacklist in spec.watch-list, not both"},
+	)
+}
+
+func ErrInvalidTierConfig(err error) error {
+	return errors.New(
+		ErrInvalidTierConfigCode,
+		errors.Alert,
+		[]string{"Invalid MeshSync tier-config; ignoring it and falling back to legacy whitelist/blacklist mode"},
+		[]string{err.Error()},
+		[]string{"The tier-config key in spec.watch-list contains malformed JSON or unsupported values"},
+		[]string{"Fix tier-config in the meshery-meshsync custom resource or remove it to use legacy whitelist/blacklist mode"},
 	)
 }
