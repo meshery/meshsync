@@ -98,10 +98,11 @@ type DiscoveryConfig struct {
 }
 
 // IsInfraEnabled reports whether Tier-3 discovery is enabled for the named
-// infrastructure. A nil DiscoveryConfig disables Tier-3 by default. Explicit
-// DisabledInfra entries always take precedence over EnabledInfra.
+// infrastructure. A nil DiscoveryConfig or any non-tiered mode disables Tier-3
+// by default. Explicit DisabledInfra entries always take precedence over
+// EnabledInfra.
 func (c *DiscoveryConfig) IsInfraEnabled(name string) bool {
-	if c == nil || name == "" {
+	if c == nil || name == "" || c.Mode != DiscoveryModeTiered {
 		return false
 	}
 	if slices.Contains(c.DisabledInfra, name) {
@@ -110,7 +111,7 @@ func (c *DiscoveryConfig) IsInfraEnabled(name string) bool {
 	if len(c.EnabledInfra) > 0 {
 		return slices.Contains(c.EnabledInfra, name)
 	}
-	return c.Mode == DiscoveryModeTiered
+	return true
 }
 
 type ListenerConfigs []ListenerConfig

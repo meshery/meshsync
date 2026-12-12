@@ -71,6 +71,15 @@ func TestPopulateConfigsFromMap_TierConfig(t *testing.T) {
 				Mode: DiscoveryModeWhitelistBlacklist,
 			},
 		},
+		{
+			name:       "padded infra names are trimmed during parsing",
+			tierConfig: `{"mode":"tiered","enabledInfra":[" istio "," linkerd "],"disabledInfra":[" linkerd "]}`,
+			wantDiscovery: &DiscoveryConfig{
+				Mode:          DiscoveryModeTiered,
+				EnabledInfra:  []string{testInfraIstio, testInfraLinkerd},
+				DisabledInfra: []string{testInfraLinkerd},
+			},
+		},
 	}
 
 	for _, tc := range cases {
@@ -99,9 +108,13 @@ func TestPopulateConfigsFromMap_MalformedTierConfigIsNonFatal(t *testing.T) {
 		tierConfig string
 	}{
 		{name: "invalid json", tierConfig: `{"mode":`},
+		{name: "unknown field", tierConfig: `{"disabledInfa":["istio"]}`},
+		{name: "trailing data after json object", tierConfig: `{"mode":"tiered"} garbage`},
 		{name: "unsupported mode", tierConfig: `{"mode":"unknown"}`},
 		{name: "blank enabledInfra entry", tierConfig: `{"enabledInfra":["istio","   "]}`},
 		{name: "blank disabledInfra entry", tierConfig: `{"disabledInfra":[""]}`},
+		{name: "duplicate enabledInfra entry", tierConfig: `{"enabledInfra":["istio"," istio "]}`},
+		{name: "duplicate disabledInfra entry", tierConfig: `{"disabledInfra":["linkerd","linkerd"]}`},
 	}
 
 	for _, tc := range cases {
@@ -139,6 +152,7 @@ func TestDiscoveryConfigIsInfraEnabled(t *testing.T) {
 		{name: "empty infra name returns false", cfg: &DiscoveryConfig{Mode: DiscoveryModeTiered}, infra: "", want: false},
 		{name: "tiered mode enables by default", cfg: &DiscoveryConfig{Mode: DiscoveryModeTiered}, infra: testInfraIstio, want: true},
 		{name: "whitelist-blacklist mode disables by default", cfg: &DiscoveryConfig{Mode: DiscoveryModeWhitelistBlacklist}, infra: testInfraIstio, want: false},
+		{name: "whitelist-blacklist mode ignores enabledInfra", cfg: &DiscoveryConfig{Mode: DiscoveryModeWhitelistBlacklist, EnabledInfra: []string{testInfraIstio}}, infra: testInfraIstio, want: false},
 		{name: "enabledInfra acts as allowlist", cfg: &DiscoveryConfig{Mode: DiscoveryModeTiered, EnabledInfra: []string{testInfraIstio}}, infra: testInfraLinkerd, want: false},
 		{name: "disabledInfra overrides enabledInfra", cfg: &DiscoveryConfig{Mode: DiscoveryModeTiered, EnabledInfra: []string{testInfraIstio}, DisabledInfra: []string{testInfraIstio}}, infra: testInfraIstio, want: false},
 	}

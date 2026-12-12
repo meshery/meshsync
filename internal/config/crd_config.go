@@ -3,6 +3,9 @@ package config
 import (
 	"context"
 	"encoding/json"
+	stderrors "errors"
+	"io"
+	stdlog "log"
 	"strings"
 
 	"github.com/meshery/meshkit/errors"
@@ -141,6 +144,9 @@ var tierConfigErrorReporter = defaultReportTierConfigError
 func defaultReportTierConfigError(err error) {
 	if log, logErr := logger.New("meshsync-config", logger.Options{Format: logger.SyslogLogFormat}); logErr == nil {
 		log.Error(err)
+		return
+	} else {
+		stdlog.Printf("ERROR: meshsync-config logger unavailable (%v); tier-config error: %v", logErr, err)
 	}
 }
 
@@ -158,7 +164,22 @@ func populateTierConfig(data map[string]string) (*DiscoveryConfig, error) {
 	}
 
 	var cfg DiscoveryConfig
-	if err := json.Unmarshal([]byte(trimmed), &cfg); err != nil {
+	decoder := json.NewDecoder(strings.NewReader(trimmed))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&cfg); err != nil {
+		return nil, ErrInvalidTierConfig(err)
+	}
+	if err := decoder.Decode(&struct{}{}); !stderrors.Is(err, io.EOF) {
+		if err == nil {
+			return nil, ErrInvalidTierConfig(errors.New(
+				ErrInvalidTierConfigCode,
+				errors.Alert,
+				[]string{"Unexpected trailing data after tier-config JSON object"},
+				[]string{"tier-config must contain exactly one JSON object"},
+				[]string{"Additional tokens were found after the closing brace of tier-config"},
+				[]string{"Remove any trailing data after the JSON object in spec.watch-list"},
+			))
+		}
 		return nil, ErrInvalidTierConfig(err)
 	}
 
@@ -175,19 +196,29 @@ func populateTierConfig(data map[string]string) (*DiscoveryConfig, error) {
 			[]string{"Set mode to tiered or whitelist-blacklist, or omit it to default to tiered"},
 		))
 	}
-	if err := validateInfraList(cfg.EnabledInfra); err != nil {
+	enabled, err := normalizeInfraList(cfg.EnabledInfra)
+	if err != nil {
 		return nil, err
 	}
-	if err := validateInfraList(cfg.DisabledInfra); err != nil {
+	disabled, err := normalizeInfraList(cfg.DisabledInfra)
+	if err != nil {
 		return nil, err
 	}
+	cfg.EnabledInfra = enabled
+	cfg.DisabledInfra = disabled
 	return &cfg, nil
 }
 
-func validateInfraList(names []string) error {
-	for _, name := range names {
-		if strings.TrimSpace(name) == "" {
-			return ErrInvalidTierConfig(errors.New(
+func normalizeInfraList(names []string) ([]string, error) {
+	if len(names) == 0 {
+		return names, nil
+	}
+	seen := make(map[string]struct{}, len(names))
+	normalized := make([]string, 0, len(names))
+	for _, raw := range names {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			return nil, ErrInvalidTierConfig(errors.New(
 				ErrInvalidTierConfigCode,
 				errors.Alert,
 				[]string{"Blank infrastructure name in tier-config"},
@@ -196,8 +227,20 @@ func validateInfraList(names []string) error {
 				[]string{"Remove blank entries from enabledInfra and disabledInfra in spec.watch-list"},
 			))
 		}
+		if _, exists := seen[name]; exists {
+			return nil, ErrInvalidTierConfig(errors.New(
+				ErrInvalidTierConfigCode,
+				errors.Alert,
+				[]string{"Duplicate infrastructure name in tier-config"},
+				[]string{"enabledInfra and disabledInfra entries must be unique after trimming whitespace"},
+				[]string{"The same infrastructure name appeared more than once in tier-config"},
+				[]string{"Remove duplicate entries from enabledInfra and disabledInfra in spec.watch-list"},
+			))
+		}
+		seen[name] = struct{}{}
+		normalized = append(normalized, name)
 	}
-	return nil
+	return normalized, nil
 }
 
 func GetMeshsyncCRDConfigsLocal() (*MeshsyncConfig, error) {
