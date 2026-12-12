@@ -99,6 +99,11 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 			execCleanup(h, id)
 			continue
 		}
+		if h.Broker == nil {
+			err := ErrNilBroker()
+			h.logError(err)
+			return err
+		}
 		if _, created := h.addSession(id); !created {
 			// A session for this id is already running.
 			continue
@@ -148,6 +153,10 @@ func (h *Handler) streamChannelPool() {
 	defer ticker.Stop()
 
 	publish := func() {
+		if h.Broker == nil {
+			h.logError(ErrNilBroker())
+			return
+		}
 		err := h.Broker.Publish("active_sessions.exec", &broker.Message{
 			ObjectType: broker.ActiveExecObject,
 			Object:     h.getActiveChannels(),
@@ -179,9 +188,12 @@ loop:
 func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.ListenerConfig) {
 	if h.kubeClient == nil || h.kubeClient.KubeClient == nil {
 		h.deleteSession(id)
-		if h.Log != nil {
-			h.Log.Error(ErrNilClient())
-		}
+		h.logError(ErrNilClient())
+		return
+	}
+	if h.Broker == nil {
+		h.deleteSession(id)
+		h.logError(ErrNilBroker())
 		return
 	}
 
@@ -354,6 +366,10 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 // error is logged rather than returned; Unsubscribe is a no-op for a subject
 // with no active subscription and is safe to call more than once.
 func (h *Handler) unsubscribeSessionInput(subject string) {
+	if h.Broker == nil {
+		h.logError(ErrNilBroker())
+		return
+	}
 	if err := h.Broker.Unsubscribe(subject); err != nil {
 		h.logError(ErrExecTerminal(err))
 	}

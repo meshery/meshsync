@@ -611,3 +611,49 @@ func TestExecHandlerNilLogStreamChannelPoolDoesNotPanic(t *testing.T) {
 		t.Fatalf("expected at least one publish before stop, got %d", got)
 	}
 }
+
+func TestStreamSessionNilBrokerDoesNotPanic(t *testing.T) {
+	stopCh := channels.NewStopChannel()
+	defer close(stopCh)
+
+	h := &Handler{
+		kubeClient:  &mesherykube.Client{KubeClient: &kubernetes.Clientset{}},
+		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+	}
+
+	id := "exec.default.web-0.app.nil-broker"
+	h.addSession(id)
+
+	h.streamSession(id, model.ExecRequest{
+		ID:        "nil-broker",
+		Namespace: "default",
+		Name:      "web-0",
+		Container: "app",
+	}, config.ListenerConfig{})
+
+	if _, ok := h.getSession(id); ok {
+		t.Fatalf("session %q should be deleted when Broker is nil", id)
+	}
+}
+
+func TestUnsubscribeSessionInputNilBrokerDoesNotPanic(t *testing.T) {
+	h := &Handler{}
+	h.unsubscribeSessionInput("input.exec.default.web-0.app.nil-broker")
+}
+
+func TestProcessExecRequestNilBrokerReturnsErrorWithoutPanic(t *testing.T) {
+	h := &Handler{}
+	reqs := model.ExecRequests{
+		"1": {
+			ID:        "nil-broker",
+			Namespace: "default",
+			Name:      "web-0",
+			Container: "app",
+		},
+	}
+
+	err := h.processExecRequest(reqs, config.ListenerConfig{})
+	if err == nil {
+		t.Fatal("expected ErrNilBroker when Broker is nil, got nil")
+	}
+}
