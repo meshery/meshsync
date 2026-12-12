@@ -467,6 +467,42 @@
         "type": "controller"
       },
       "numericCode": "1029"
+    },
+    {
+      "code": "meshsync-1030",
+      "moniker": "ErrNilConfigCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1030",
+      "severity": "alert",
+      "shortDescription": "Config handler is nil",
+      "longDescription": "Handler has no active config handler initialized",
+      "probableCause": [
+        "Handler was invoked with an uninitialized or nil Config handler"
+      ],
+      "suggestedRemediation": [
+        "Supply a valid config.Handler to meshsync.New"
+      ]
+    },
+    {
+      "code": "meshsync-1031",
+      "moniker": "ErrNilPipelineResultCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1031",
+      "severity": "alert",
+      "shortDescription": "Pipeline returned nil result",
+      "longDescription": "Discovery pipeline Run() returned a nil result",
+      "probableCause": [
+        "Discovery pipeline exited without producing a result"
+      ],
+      "suggestedRemediation": [
+        "Check the discovery pipeline configuration and informer state"
+      ]
     }
   ],
   "schemaVersion": 2
