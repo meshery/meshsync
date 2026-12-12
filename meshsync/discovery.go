@@ -24,7 +24,7 @@ import (
 
 func (h *Handler) loadPipelineConfigs() (map[string]config.PipelineConfigs, error) {
 	if h.Config == nil {
-		return nil, ErrGetObject(fmt.Errorf("config handler is nil"))
+		return nil, ErrGetObject(ErrNilConfig())
 	}
 	pipelineConfigs := make(map[string]config.PipelineConfigs, 10)
 	h.configMu.Lock()
@@ -54,7 +54,7 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	pl := pipeline.New(h.Log, inf, h.emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration)
 	result := pl.Run()
 	if result == nil {
-		h.logError(ErrNewPipeline(fmt.Errorf("pipeline returned nil result")))
+		h.logError(ErrNewPipeline(ErrNilPipelineResult()))
 		return
 	}
 	if result.Error != nil {

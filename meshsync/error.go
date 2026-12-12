@@ -19,21 +19,23 @@ import (
 )
 
 var (
-	ErrGetObjectCode        = "1004"
-	ErrNewPipelineCode      = "1005"
-	ErrNewInformerCode      = "1006"
-	ErrKubeConfigCode       = "1007"
-	ErrInitRequestCode      = "1008"
-	ErrSubscribeRequestCode = "1009"
-	ErrLogStreamCode        = "1010"
-	ErrCopyBufferCode       = "1011"
-	ErrInvalidRequestCode   = "1012"
-	ErrExecTerminalCode     = "1013"
-	ErrNilClientCode        = "1016"
-	ErrReloadWatchListCode  = "1021"
-	ErrWatchMeshsyncCRCode  = "1022"
-	ErrSetObjectCode        = "1023"
-	ErrNilBrokerCode        = "1024"
+	ErrGetObjectCode         = "1004"
+	ErrNewPipelineCode       = "1005"
+	ErrNewInformerCode       = "1006"
+	ErrKubeConfigCode        = "1007"
+	ErrInitRequestCode       = "1008"
+	ErrSubscribeRequestCode  = "1009"
+	ErrLogStreamCode         = "1010"
+	ErrCopyBufferCode        = "1011"
+	ErrInvalidRequestCode    = "1012"
+	ErrExecTerminalCode      = "1013"
+	ErrNilClientCode         = "1016"
+	ErrReloadWatchListCode   = "1021"
+	ErrWatchMeshsyncCRCode   = "1022"
+	ErrSetObjectCode         = "1023"
+	ErrNilBrokerCode         = "1024"
+	ErrNilConfigCode         = "1030"
+	ErrNilPipelineResultCode = "1031"
 
 	ErrInvalidRequest = errors.New(ErrInvalidRequestCode, errors.Alert, []string{"Request is invalid"}, []string{}, []string{"Stale request on the broker"}, []string{"Make sure the request format is correctly configured"})
 )
@@ -92,4 +94,12 @@ func ErrNilClient() error {
 
 func ErrNilBroker() error {
 	return errors.New(ErrNilBrokerCode, errors.Alert, []string{"Broker handler is nil"}, []string{"Handler has no active broker handler initialized"}, []string{"Handler was invoked with an uninitialized or nil Broker handler"}, []string{"Supply a valid broker.Handler to meshsync.New"})
+}
+
+func ErrNilConfig() error {
+	return errors.New(ErrNilConfigCode, errors.Alert, []string{"Config handler is nil"}, []string{"Handler has no active config handler initialized"}, []string{"Handler was invoked with an uninitialized or nil Config handler"}, []string{"Supply a valid config.Handler to meshsync.New"})
+}
+
+func ErrNilPipelineResult() error {
+	return errors.New(ErrNilPipelineResultCode, errors.Alert, []string{"Pipeline returned nil result"}, []string{"Discovery pipeline Run() returned a nil result"}, []string{"Discovery pipeline exited without producing a result"}, []string{"Check the discovery pipeline configuration and informer state"})
 }
