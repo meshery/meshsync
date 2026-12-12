@@ -1,0 +1,39 @@
+{
+  "findings": [
+    {
+      "id": "inconsistent-nil-broker-error-handling-exec-vs-log",
+      "severity": "info",
+      "file": "meshsync/exec.go",
+      "line": 130,
+      "description": "processExecRequest returns ErrNilBroker error to caller for logging, while processLogRequest (logstream.go:49) always returns nil and logs internally in streamLogs. User intent only covers exec path; this inconsistency is pre-existing and not introduced by this change. Both paths handle Stop correctly and log the error once.",
+      "action": "no-op",
+      "review_scope": "source"
+    },
+    {
+      "id": "unsubscribe-session-input-nil-broker-error-level",
+      "severity": "info",
+      "file": "meshsync/exec.go",
+      "line": 376,
+      "description": "New nil Broker check in unsubscribeSessionInput logs at error level (line 376). This path is only reachable in tests (TestUnsubscribeSessionInputNilBrokerDoesNotPanic) because streamSession returns early before registering the defer that calls unsubscribeSessionInput. Previous review suggested demoting to debug level; user explicitly declined (no-op).",
+      "action": "no-op",
+      "review_scope": "source"
+    }
+  ],
+  "reviewed_paths": [
+    "meshsync/exec.go",
+    "meshsync/exec_test.go",
+    "meshsync/logstream_test.go"
+  ],
+  "tested": [
+    "TestStreamSessionNilBrokerDoesNotPanic",
+    "TestUnsubscribeSessionInputNilBrokerDoesNotPanic",
+    "TestProcessExecRequestNilBrokerReturnsErrorWithoutPanic",
+    "TestProcessExecRequestNilBrokerStillProcessesStopInMixedBatch",
+    "TestStreamChannelPoolNilBrokerLogsOnceAndDoesNotPanic",
+    "TestStreamLogsNilBrokerDoesNotPanic"
+  ],
+  "testing_summary": "All new and modified tests pass. Full meshsync test suite passes (go test -short ./meshsync/...). Build succeeds. Lint clean (0 issues).",
+  "risk_level": "low",
+  "risk_rationale": "Change is well-bounded, addresses specific nil-Broker panic scenario with defensive checks, adds comprehensive regression tests covering mixed-batch Stop handling and once-per-pool logging. No new failure modes introduced.",
+  "risk_scope": "source-or-external"
+}
