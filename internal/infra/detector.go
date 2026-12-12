@@ -22,9 +22,14 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
-// NamespacesStoreKey is the informer store key used by MeshSync's pipeline for
-// core v1 Namespaces.
-const NamespacesStoreKey = "namespaces.v1."
+const (
+	// NamespacesStoreKey is the informer store key used by MeshSync's pipeline for
+	// core v1 Namespaces.
+	NamespacesStoreKey = "namespaces.v1."
+	// CRDDefinitionsStoreKey is the informer store key used by MeshSync's pipeline
+	// for apiextensions.k8s.io v1 CustomResourceDefinitions.
+	CRDDefinitionsStoreKey = "customresourcedefinitions.v1.apiextensions.k8s.io"
+)
 
 // DetectedInfra describes an infrastructure signature matched against
 // already-synced informer stores.
@@ -38,12 +43,16 @@ type DetectedInfra struct {
 
 // Detect inspects already-synced informer stores and returns all matching
 // signatures sorted by Name. It performs pure in-memory store lookups with no
-// Kubernetes API calls and matches a signature when any IndicatorCRD store is
-// non-empty or when any Namespace matches all IndicatorLabels.
+// Kubernetes API calls and matches a signature when any IndicatorCRD is
+// present as an installed CustomResourceDefinition (in CRDDefinitionsStoreKey,
+// even when zero resource instances exist) or has a non-empty instance store,
+// or when any Namespace matches all IndicatorLabels.
 func Detect(stores map[string]cache.Store, signatures []InfraSignature) []DetectedInfra {
 	if len(stores) == 0 || len(signatures) == 0 {
 		return nil
 	}
+
+	installedCRDs := collectInstalledCRDGVRs(stores[CRDDefinitionsStoreKey])
 
 	var detected []DetectedInfra
 	for _, sig := range signatures {
@@ -51,7 +60,7 @@ func Detect(stores map[string]cache.Store, signatures []InfraSignature) []Detect
 		if name == "" {
 			continue
 		}
-		matchedCRDs := findMatchedCRDs(stores, sig.IndicatorCRDs)
+		matchedCRDs := findMatchedCRDs(stores, installedCRDs, sig.IndicatorCRDs)
 		matchedLabels := hasMatchingNamespaceLabel(stores[NamespacesStoreKey], sig.IndicatorLabels)
 		if len(matchedCRDs) == 0 && !matchedLabels {
 			continue
@@ -71,7 +80,56 @@ func Detect(stores map[string]cache.Store, signatures []InfraSignature) []Detect
 	return detected
 }
 
-func findMatchedCRDs(stores map[string]cache.Store, indicatorCRDs []string) []string {
+func collectInstalledCRDGVRs(crdStore cache.Store) map[string]struct{} {
+	if crdStore == nil {
+		return nil
+	}
+	gvrs := make(map[string]struct{})
+	for _, obj := range crdStore.List() {
+		u, ok := obj.(*unstructured.Unstructured)
+		if !ok {
+			continue
+		}
+		for _, gvr := range crdObjectGVRs(u.Object) {
+			gvrs[gvr] = struct{}{}
+		}
+	}
+	return gvrs
+}
+
+func crdObjectGVRs(obj map[string]any) []string {
+	group, _, err := unstructured.NestedString(obj, "spec", "group")
+	if err != nil {
+		return nil
+	}
+	plural, _, err := unstructured.NestedString(obj, "spec", "names", "plural")
+	if err != nil || plural == "" {
+		return nil
+	}
+	versions, _, err := unstructured.NestedSlice(obj, "spec", "versions")
+	if err != nil || len(versions) == 0 {
+		return nil
+	}
+
+	gvrs := make([]string, 0, len(versions))
+	for _, raw := range versions {
+		vMap, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if served, found, err := unstructured.NestedBool(vMap, "served"); err == nil && found && !served {
+			continue
+		}
+		version, _, err := unstructured.NestedString(vMap, "name")
+		if err != nil || version == "" {
+			continue
+		}
+		gvrs = append(gvrs, plural+"."+version+"."+group)
+	}
+	return gvrs
+}
+
+func findMatchedCRDs(stores map[string]cache.Store, installedCRDs map[string]struct{}, indicatorCRDs []string) []string {
 	if len(indicatorCRDs) == 0 {
 		return nil
 	}
@@ -85,8 +143,9 @@ func findMatchedCRDs(stores map[string]cache.Store, indicatorCRDs []string) []st
 		if _, dup := seen[crd]; dup {
 			continue
 		}
+		_, installed := installedCRDs[crd]
 		store := stores[crd]
-		if store == nil || len(store.ListKeys()) == 0 {
+		if !installed && (store == nil || len(store.ListKeys()) == 0) {
 			continue
 		}
 		seen[crd] = struct{}{}

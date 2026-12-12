@@ -68,7 +68,7 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 ## Infrastructure Detection (`internal/infra`)
 
 - `signatures.go` defines `InfraSignature` (camelCase JSON/YAML tags) and `DefaultSignatures()`, which returns a fresh copy of the four MVP seed signatures (`istio`, `linkerd`, `prometheus-operator`, `grafana-operator`).
-- `detector.go` implements `Detect(stores map[string]cache.Store, signatures []InfraSignature) []DetectedInfra` as a pure, read-only lookup over already-synced informer stores (no Kubernetes API calls). A signature matches when any `IndicatorCRDs` store is non-empty or when any Namespace in `namespaces.v1.` matches all `IndicatorLabels` (with comma-ok `*unstructured.Unstructured` checks). Results and `MatchedCRDs` are sorted deterministically.
+- `detector.go` implements `Detect(stores map[string]cache.Store, signatures []InfraSignature) []DetectedInfra` as a pure, read-only lookup over already-synced informer stores (no Kubernetes API calls). A signature matches when any `IndicatorCRDs` GVR is derived from an installed `CustomResourceDefinition` (served versions) in `CRDDefinitionsStoreKey` (`customresourcedefinitions.v1.apiextensions.k8s.io`) even when zero custom-resource instances exist, when a matching instance store is non-empty, or when any Namespace in `namespaces.v1.` matches all `IndicatorLabels` (with comma-ok `*unstructured.Unstructured` checks). Results and `MatchedCRDs` are sorted deterministically.
 - No `error.go` is added yet because `Detect` has no error paths. Wiring `Detect` into `startDiscovery` and conditional Tier-3 pipeline lifecycle management is deferred to PR 3 under `#717`.
 
 ## Output (`internal/output`)

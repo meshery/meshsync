@@ -183,3 +183,60 @@ func TestDetect_NamespaceLabels(t *testing.T) {
 	assert.True(t, got[0].MatchedLabels)
 	assert.Empty(t, got[0].MatchedCRDs)
 }
+
+func newCRDDefinition(group, plural string, versions ...map[string]any) *unstructured.Unstructured {
+	rawVersions := make([]any, 0, len(versions))
+	for _, v := range versions {
+		rawVersions = append(rawVersions, v)
+	}
+	return &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "apiextensions.k8s.io/v1",
+			"kind":       "CustomResourceDefinition",
+			"metadata": map[string]any{
+				"name": plural + "." + group,
+			},
+			"spec": map[string]any{
+				"group": group,
+				"names": map[string]any{
+					"plural": plural,
+				},
+				"versions": rawVersions,
+			},
+		},
+	}
+}
+
+func TestDetect_CRDDefinitionsWithoutInstances(t *testing.T) {
+	// Include a non-Unstructured object to verify safe comma-ok skipping.
+	crdStore := cache.NewStore(func(obj any) (string, error) {
+		if u, ok := obj.(*unstructured.Unstructured); ok {
+			return u.GetName(), nil
+		}
+		return "non-unstructured", nil
+	})
+	require.NoError(t, crdStore.Add("unexpected"))
+	// Istio VirtualService CRD installed with served v1beta1 and unserved v1alpha3, zero instances.
+	require.NoError(t, crdStore.Add(newCRDDefinition(
+		"networking.istio.io",
+		"virtualservices",
+		map[string]any{"name": "v1beta1", "served": true},
+		map[string]any{"name": "v1alpha3", "served": false},
+	)))
+	// Linkerd ServiceProfile CRD installed with only served: false must not match.
+	require.NoError(t, crdStore.Add(newCRDDefinition(
+		"linkerd.io",
+		"serviceprofiles",
+		map[string]any{"name": "v1alpha2", "served": false},
+	)))
+
+	stores := map[string]cache.Store{
+		CRDDefinitionsStoreKey: crdStore,
+	}
+
+	got := Detect(stores, DefaultSignatures())
+	require.Len(t, got, 1)
+	assert.Equal(t, InfraIstio, got[0].Name)
+	assert.Equal(t, []string{testIstioVSGVR}, got[0].MatchedCRDs)
+	assert.Equal(t, InfraIstio, got[0].Tier3ResourceKey)
+}
