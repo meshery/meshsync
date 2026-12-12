@@ -118,7 +118,7 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 		if _, running := h.tier3Managers[name]; running {
 			continue
 		}
-		scoped := scopedTier3Configs(d.Tier3ResourceKey, pipelineConfigs)
+		scoped := scopedTier3Configs(d, pipelineConfigs)
 		if len(scoped) == 0 {
 			h.logDebugf("Skipping Tier-3 pipeline for %q: no scoped pipeline configs for key %q", name, d.Tier3ResourceKey)
 			continue
@@ -134,16 +134,32 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 	h.tier3Mu.Unlock()
 }
 
-func scopedTier3Configs(key string, all map[string]config.PipelineConfigs) map[string]config.PipelineConfigs {
-	if key == "" || len(all) == 0 {
-		return nil
+// scopedTier3Configs resolves the informer entries for a detected Tier-3
+// infrastructure and maps them under config.LocalResourceKey, which is a stage
+// key consumed by pipeline.New. It prefers explicit entries under
+// d.Tier3ResourceKey when present and otherwise derives default Tier-3 entries
+// from d.MatchedCRDs so standard startup and reload paths (which populate only
+// "global" and "local") work out of the box.
+func scopedTier3Configs(d infra.DetectedInfra, all map[string]config.PipelineConfigs) map[string]config.PipelineConfigs {
+	var entries config.PipelineConfigs
+	if d.Tier3ResourceKey != "" && len(all) > 0 && len(all[d.Tier3ResourceKey]) > 0 {
+		entries = slices.Clone(all[d.Tier3ResourceKey])
+	} else if len(d.MatchedCRDs) > 0 {
+		entries = make(config.PipelineConfigs, 0, len(d.MatchedCRDs))
+		for _, crd := range d.MatchedCRDs {
+			entries = append(entries, config.PipelineConfig{
+				Name:      crd,
+				PublishTo: config.DefaultPublishingSubject,
+				Events:    config.DefaultEvents,
+				Tier:      config.Tier3,
+			})
+		}
 	}
-	entries := all[key]
 	if len(entries) == 0 {
 		return nil
 	}
 	return map[string]config.PipelineConfigs{
-		key: slices.Clone(entries),
+		config.LocalResourceKey: entries,
 	}
 }
 

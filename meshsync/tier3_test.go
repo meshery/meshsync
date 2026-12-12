@@ -22,9 +22,14 @@ import (
 	"github.com/meshery/meshkit/config/provider"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/infra"
+	"github.com/meshery/meshsync/internal/pipeline"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/dynamic/dynamicinformer"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -36,6 +41,7 @@ const (
 	testPromGroup      = "monitoring.coreos.com"
 	testPromPlural     = "prometheuses"
 	testPromVersion    = "v1"
+	testIstioVSName    = "virtualservices.v1beta1.networking.istio.io"
 )
 
 func newTestCRDStore(t *testing.T, crds ...struct {
@@ -200,7 +206,10 @@ func TestTier3_DetectAndStartOnlyEnabledInfra(t *testing.T) {
 	h.tier3Mu.Unlock()
 
 	rec.mu.Lock()
-	assert.Contains(t, rec.configs[infra.InfraIstio], infra.InfraIstio)
+	localEntries := rec.configs[infra.InfraIstio][config.LocalResourceKey]
+	require.Len(t, localEntries, 1)
+	assert.Equal(t, testIstioVSName, localEntries[0].Name)
+	assert.NotContains(t, rec.configs[infra.InfraIstio], infra.InfraIstio)
 	assert.NotContains(t, rec.configs[infra.InfraIstio], infra.InfraPrometheusOperator)
 	rec.mu.Unlock()
 
@@ -310,16 +319,33 @@ func TestTier3_LoadDiscoveryConfigAndSkipsDelegatedOrMissingScope(t *testing.T) 
 	require.NotNil(t, loaded)
 	assert.Equal(t, config.DiscoveryModeWhitelistBlacklist, loaded.Mode)
 
-	// Delegated signature and signature with no scoped pipeline config are skipped.
+	// Delegated signature and label-only signature with no scoped pipeline config are skipped.
 	h.tier3Signatures = []infra.InfraSignature{
-		{Name: infra.InfraIstio, IndicatorCRDs: []string{"virtualservices.v1beta1.networking.istio.io"}, Tier3ResourceKey: infra.InfraIstio, DelegateToAdapter: true},
-		{Name: infra.InfraLinkerd, IndicatorCRDs: []string{"serviceprofiles.v1alpha2.linkerd.io"}, Tier3ResourceKey: infra.InfraLinkerd},
+		{Name: infra.InfraIstio, IndicatorCRDs: []string{testIstioVSName}, Tier3ResourceKey: infra.InfraIstio, DelegateToAdapter: true},
+		{Name: infra.InfraLinkerd, IndicatorLabels: map[string]string{"linkerd.io/inject": "enabled"}, Tier3ResourceKey: infra.InfraLinkerd},
 	}
+	nsStore := cache.NewStore(func(obj any) (string, error) {
+		if u, ok := obj.(*unstructured.Unstructured); ok {
+			return u.GetName(), nil
+		}
+		return "", nil
+	})
+	ns := &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "v1",
+			"kind":       "Namespace",
+			k8sKeyMetadata: map[string]any{
+				k8sKeyName: "linkerd-ns",
+				"labels":   map[string]any{"linkerd.io/inject": "enabled"},
+			},
+		},
+	}
+	require.NoError(t, nsStore.Add(ns))
 	stores := map[string]cache.Store{
 		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
-			struct{ group, plural, version string }{"networking.istio.io", "virtualservices", "v1beta1"},
-			struct{ group, plural, version string }{"linkerd.io", "serviceprofiles", "v1alpha2"},
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
 		),
+		infra.NamespacesStoreKey: nsStore,
 	}
 	h.runInfraDetectionAndTier3(&config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}, stores)
 
@@ -327,4 +353,101 @@ func TestTier3_LoadDiscoveryConfigAndSkipsDelegatedOrMissingScope(t *testing.T) 
 	assert.Empty(t, h.tier3Managers)
 	h.tier3Mu.Unlock()
 	assert.Empty(t, rec.events)
+}
+
+func TestTier3_DerivesEntriesWhenOnlyGlobalLocalConfigured(t *testing.T) {
+	cfgHandler, err := provider.NewInMem(provider.Options{})
+	require.NoError(t, err)
+	// Standard startup/reload configs only contain "global" and "local" keys.
+	require.NoError(t, cfgHandler.SetObject(config.ResourcesKey, map[string]config.PipelineConfigs{
+		config.GlobalResourceKey: {},
+		config.LocalResourceKey:  {},
+	}))
+
+	rec := newTier3TestRecorder()
+	h := &Handler{
+		Config:        cfgHandler,
+		tier3Managers: make(map[string]*tier3Pipeline),
+		tier3Starter:  rec.start,
+	}
+	t.Cleanup(h.ShutdownTier3Pipelines)
+
+	stores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+		),
+	}
+	h.runInfraDetectionAndTier3(&config.DiscoveryConfig{
+		Mode:         config.DiscoveryModeTiered,
+		EnabledInfra: []string{infra.InfraIstio},
+	}, stores)
+	rec.waitStarted(t, infra.InfraIstio)
+
+	rec.mu.Lock()
+	entries := rec.configs[infra.InfraIstio][config.LocalResourceKey]
+	rec.mu.Unlock()
+	require.Len(t, entries, 1)
+	assert.Equal(t, testIstioVSName, entries[0].Name)
+	assert.Equal(t, config.Tier3, entries[0].Tier)
+}
+
+func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {
+	vsGVR := schema.GroupVersionResource{
+		Group:    testIstioGroup,
+		Version:  testIstioVSVersion,
+		Resource: testIstioVSPlural,
+	}
+	scheme := runtime.NewScheme()
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		vsGVR: "VirtualServiceList",
+	})
+	inf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynClient, 0, "", nil)
+
+	h := &Handler{
+		informer:      inf,
+		tier3Managers: make(map[string]*tier3Pipeline),
+	}
+
+	// Production-shaped config map only contains "global" and "local" keys.
+	prodConfigs := map[string]config.PipelineConfigs{
+		config.GlobalResourceKey: {},
+		config.LocalResourceKey:  {},
+	}
+	scoped := scopedTier3Configs(infra.DetectedInfra{
+		Name:             infra.InfraIstio,
+		MatchedCRDs:      []string{testIstioVSName},
+		Tier3ResourceKey: infra.InfraIstio,
+	}, prodConfigs)
+	require.Contains(t, scoped, config.LocalResourceKey)
+
+	stopCh := make(chan struct{})
+	pl := pipeline.New(h.Log, inf, h.emit, scoped, stopCh, h.clusterID, h.outputFiltration)
+	type pipeOutcome struct {
+		err    error
+		stores map[string]cache.Store
+		hasMap bool
+	}
+	resCh := make(chan pipeOutcome, 1)
+	go func() {
+		result := pl.Run()
+		if result == nil {
+			resCh <- pipeOutcome{}
+			return
+		}
+		stores, ok := result.Data.(map[string]cache.Store)
+		resCh <- pipeOutcome{err: result.Error, stores: stores, hasMap: ok}
+	}()
+
+	close(stopCh)
+	// myntra/pipeline waits up to 5s during internal stage drain before returning.
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case out := <-resCh:
+		assert.NoError(t, out.err)
+		require.True(t, out.hasMap, "expected map[string]cache.Store from real pipeline.New")
+		assert.Contains(t, out.stores, testIstioVSName, "expected scoped informer to be registered")
+	case <-timer.C:
+		t.Fatal("timed out waiting for real Tier-3 pipeline to exit")
+	}
 }
