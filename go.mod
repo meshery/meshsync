@@ -2,7 +2,7 @@ module github.com/meshery/meshsync
 
 replace vbom.ml/util => github.com/fvbommel/util v0.0.0-20180919145318-efcd4e0f9787
 
-go 1.27.1
+go 1.27.5
 
 require (
 	github.com/google/uuid v1.6.0
