@@ -629,9 +629,9 @@ func TestStreamSessionNilBrokerDoesNotPanic(t *testing.T) {
 
 	h.streamSession(id, model.ExecRequest{
 		ID:        testNilBrokerID,
-		Namespace: "default",
-		Name:      "web-0",
-		Container: "app",
+		Namespace: testLogNamespace,
+		Name:      testLogPod,
+		Container: testLogContainer,
 	}, config.ListenerConfig{})
 
 	if _, ok := h.getSession(id); ok {
@@ -649,9 +649,9 @@ func TestProcessExecRequestNilBrokerReturnsErrorWithoutPanic(t *testing.T) {
 	reqs := model.ExecRequests{
 		"1": {
 			ID:        testNilBrokerID,
-			Namespace: "default",
-			Name:      "web-0",
-			Container: "app",
+			Namespace: testLogNamespace,
+			Name:      testLogPod,
+			Container: testLogContainer,
 		},
 	}
 
@@ -669,15 +669,15 @@ func TestProcessExecRequestNilBrokerStillProcessesStopInMixedBatch(t *testing.T)
 	reqs := model.ExecRequests{
 		"start": {
 			ID:        testNilBrokerID,
-			Namespace: "default",
-			Name:      "web-0",
-			Container: "app",
+			Namespace: testLogNamespace,
+			Name:      testLogPod,
+			Container: testLogContainer,
 		},
 		"stop": {
 			ID:        "stop-existing",
-			Namespace: "default",
-			Name:      "web-0",
-			Container: "app",
+			Namespace: testLogNamespace,
+			Name:      testLogPod,
+			Container: testLogContainer,
 			Stop:      true,
 		},
 	}
