@@ -167,4 +167,14 @@ func TestHandleRequestNilLogAndNilBrokerDoNotPanic(t *testing.T) {
 			Entity: broker.ReSyncDiscoveryEntity,
 		},
 	}, nil)
+	h.handleRequest(&broker.Message{
+		Request: &broker.RequestObject{
+			Entity: broker.LogRequestEntity,
+		},
+	}, nil)
+	h.handleRequest(&broker.Message{
+		Request: &broker.RequestObject{
+			Entity: broker.ExecRequestEntity,
+		},
+	}, nil)
 }

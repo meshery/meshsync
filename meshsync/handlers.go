@@ -376,6 +376,11 @@ func (h *Handler) handleLogRequest(
 
 // TODO: Add this to the broker pkg
 func (h *Handler) handleInformerStoreRequest(request *broker.Message) {
+	if h.Broker == nil {
+		h.logError(ErrNilBroker())
+		return
+	}
+
 	// TODO: Update broker pkg in Meshkit to include Reply types
 	var payload struct{ Reply string }
 
@@ -386,10 +391,6 @@ func (h *Handler) handleInformerStoreRequest(request *broker.Message) {
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
 		h.logError(err)
-		return
-	}
-	if h.Broker == nil {
-		h.logError(ErrNilBroker())
 		return
 	}
 
