@@ -17,6 +17,7 @@ const (
 	k8sKeyMetadata   = "metadata"
 	k8sKeyName       = "name"
 	k8sKeyNamespace  = "namespace"
+	k8sKeyUID        = "uid"
 	k8sKeyLabels     = "labels"
 	k8sKeyType       = "type"
 	k8sKeyData       = "data"
@@ -484,8 +485,8 @@ func BenchmarkParseList_Deployment(b *testing.B) {
 			k8sKeyKind:       "Deployment",
 			k8sKeyMetadata: map[string]interface{}{
 				k8sKeyName:          "web-app",
-				"namespace":         "production",
-				"uid":               "12345678-1234-1234-1234-1234567890ab",
+				k8sKeyNamespace:     "production",
+				k8sKeyUID:           "12345678-1234-1234-1234-1234567890ab",
 				"resourceVersion":   "987654",
 				"generation":        int64(3),
 				"creationTimestamp": "2026-01-01T00:00:00Z",
@@ -533,7 +534,7 @@ func TestParseList_PreservesMetadataLifecycleFields(t *testing.T) {
 			k8sKeyMetadata: map[string]interface{}{
 				k8sKeyName:                   "my-widget-abc",
 				"generateName":               "my-widget-",
-				"namespace":                  "default",
+				k8sKeyNamespace:              "default",
 				"selfLink":                   "/apis/example.com/v1/namespaces/default/widgets/my-widget-abc",
 				"clusterName":                "prod-cluster",
 				"deletionTimestamp":          "2026-12-10T12:00:00Z",
