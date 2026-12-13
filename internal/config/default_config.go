@@ -140,9 +140,9 @@ var (
 				Name:      "controllerrevision.v1.apps",
 				PublishTo: DefaultPublishingSubject,
 			},
-			// Added customresourcedefinition support
+			// Added customresourcedefinitions support
 			{
-				Name:      "customresourcedefinition.v1.apiextensions.k8s.io",
+				Name:      "customresourcedefinitions.v1.apiextensions.k8s.io",
 				PublishTo: DefaultPublishingSubject,
 			},
 			// Added  event support

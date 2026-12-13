@@ -15,7 +15,9 @@
 package meshsync
 
 import (
+	"cmp"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/meshery/meshsync/internal/config"
@@ -27,6 +29,7 @@ import (
 type tier3Pipeline struct {
 	stopCh   chan struct{}
 	stopOnce sync.Once
+	entries  config.PipelineConfigs
 }
 
 func (p *tier3Pipeline) stop() {
@@ -115,15 +118,23 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 	}
 
 	for name, d := range desired {
-		if _, running := h.tier3Managers[name]; running {
-			continue
-		}
 		scoped := scopedTier3Configs(d, pipelineConfigs)
+		nextEntries := normalizeScopedEntries(scoped)
+		if mgr, running := h.tier3Managers[name]; running {
+			if equalPipelineConfigs(mgr.entries, nextEntries) {
+				continue
+			}
+			// Scoped config changed (for example, a new indicator CRD was
+			// installed or PublishTo/Events updated); recycle the manager.
+			h.logDebugf("Restarting Tier-3 pipeline for %q (scoped config changed)", name)
+			mgr.stop()
+			delete(h.tier3Managers, name)
+		}
 		if len(scoped) == 0 {
 			h.logDebugf("Skipping Tier-3 pipeline for %q: no scoped pipeline configs for key %q", name, d.Tier3ResourceKey)
 			continue
 		}
-		mgr := &tier3Pipeline{stopCh: make(chan struct{})}
+		mgr := &tier3Pipeline{stopCh: make(chan struct{}), entries: nextEntries}
 		h.tier3Managers[name] = mgr
 		h.tier3Wg.Add(1)
 		go func(infraName string, cfgs map[string]config.PipelineConfigs, ch chan struct{}) {
@@ -132,6 +143,46 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 		}(name, scoped, mgr.stopCh)
 	}
 	h.tier3Mu.Unlock()
+}
+
+func normalizeScopedEntries(scoped map[string]config.PipelineConfigs) config.PipelineConfigs {
+	entries := scoped[config.LocalResourceKey]
+	if len(entries) == 0 {
+		return nil
+	}
+	normalized := make(config.PipelineConfigs, len(entries))
+	for i, entry := range entries {
+		events := slices.Clone(entry.Events)
+		slices.Sort(events)
+		entry.Events = slices.Compact(events)
+		normalized[i] = entry
+	}
+	slices.SortFunc(normalized, comparePipelineConfig)
+	return slices.CompactFunc(normalized, equalPipelineConfig)
+}
+
+func comparePipelineConfig(a, b config.PipelineConfig) int {
+	if c := cmp.Compare(a.Name, b.Name); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.PublishTo, b.PublishTo); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.Tier, b.Tier); c != 0 {
+		return c
+	}
+	return cmp.Compare(strings.Join(a.Events, "\x00"), strings.Join(b.Events, "\x00"))
+}
+
+func equalPipelineConfig(a, b config.PipelineConfig) bool {
+	return a.Name == b.Name &&
+		a.PublishTo == b.PublishTo &&
+		a.Tier == b.Tier &&
+		slices.Equal(a.Events, b.Events)
+}
+
+func equalPipelineConfigs(a, b config.PipelineConfigs) bool {
+	return slices.EqualFunc(a, b, equalPipelineConfig)
 }
 
 // scopedTier3Configs resolves the informer entries for a detected Tier-3
