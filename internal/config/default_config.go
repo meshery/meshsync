@@ -413,6 +413,11 @@ func init() {
 			if len(pipelines[i].Events) == 0 {
 				pipelines[i].Events = DefaultEvents
 			}
+			// Mark existing default Global/Local entries explicitly as Tier 1
+			// without changing current discovery behavior.
+			if pipelines[i].Tier == TierUnspecified {
+				pipelines[i].Tier = Tier1
+			}
 		}
 	}
 }

@@ -12,6 +12,7 @@ import (
 	"github.com/meshery/meshsync/internal/channels"
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
+	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/internal/output"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
@@ -70,6 +71,14 @@ type Handler struct {
 	discoveryWg       sync.WaitGroup
 	stopped           bool
 
+	// Tier-3 conditional pipeline tracking (guarded by tier3Mu)
+	tier3Mu       sync.Mutex
+	tier3Managers map[string]*tier3Pipeline
+	tier3Wg       sync.WaitGroup
+	// Optional test/extension hooks; nil uses defaults in tier3.go.
+	tier3Signatures []infra.InfraSignature
+	tier3Starter    func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})
+
 	// extraStop is the optional stop signal set by SetStopChannel; stopCh is
 	// the resolved signal every loop selects on, built once by stopSignal.
 	extraStop <-chan struct{}
@@ -125,6 +134,7 @@ func New(
 		clusterID:        clusterID,
 		channelPool:      pool,
 		sessions:         make(map[string]channels.StructChannel),
+		tier3Managers:    make(map[string]*tier3Pipeline),
 		outputFiltration: outputFiltration,
 	}, nil
 }
