@@ -179,3 +179,9 @@ func (h *Handler) logWarnf(format string, args ...any) {
 		h.Log.Warnf(format, args...)
 	}
 }
+
+func (h *Handler) logInfo(args ...any) {
+	if h.Log != nil {
+		h.Log.Info(args...)
+	}
+}

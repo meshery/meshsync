@@ -63,7 +63,7 @@ func (h *Handler) watchMeshsyncCRIteration() error {
 			return nil
 		case event, ok := <-crWatcher.ResultChan():
 			if !ok {
-				h.Log.Debug("meshsync::Handler::watchMeshsyncCRIteration crWatcher.ResultChan() was closed")
+				h.logDebugf("meshsync::Handler::watchMeshsyncCRIteration crWatcher.ResultChan() was closed")
 				return nil
 			}
 			if err := h.handleMeshsyncCREvent(event); err != nil {
@@ -81,7 +81,7 @@ func (h *Handler) handleMeshsyncCREvent(event watch.Event) error {
 	case watch.Added, watch.Modified:
 	case watch.Deleted:
 		// Fail safe: losing the CR is not a request to change what is watched.
-		h.Log.Warnf("MeshSync custom resource was deleted; keeping the current watch-list")
+		h.logWarnf("MeshSync custom resource was deleted; keeping the current watch-list")
 		return nil
 	case watch.Error:
 		return ErrWatchMeshsyncCR(apierrors.FromObject(event.Object))
@@ -91,21 +91,21 @@ func (h *Handler) handleMeshsyncCREvent(event watch.Event) error {
 	}
 
 	cr, ok := event.Object.(*unstructured.Unstructured)
-	if !ok {
-		h.Log.Debugf("Handler::WatchMeshsyncCR: unexpected object type %T, skipping", event.Object)
+	if !ok || cr == nil {
+		h.logDebugf("Handler::WatchMeshsyncCR: unexpected object type %T, skipping", event.Object)
 		return nil
 	}
 	if !h.reloadWatchList(cr) {
 		return nil
 	}
 
-	h.Log.Info("MeshSync watch-list changed; resyncing informers")
+	h.logInfo("MeshSync watch-list changed; resyncing informers")
 	// Sent after applyWatchList has released configMu: the send blocks until
 	// Run receives it, and must never wait while holding the lock.
 	_, resyncCh := h.getSystemChannels()
 	if resyncCh != nil {
 		if !resyncCh.ReSyncInformerWithStop(h.stopSignal()) {
-			h.Log.Debug("Dropping watch-list resync: stop signal received")
+			h.logDebugf("Dropping watch-list resync: stop signal received")
 		}
 	}
 	return nil
@@ -117,21 +117,21 @@ func (h *Handler) reloadWatchList(cr *unstructured.Unstructured) bool {
 	newCfg, err := config.ParseMeshsyncCR(cr)
 	if err != nil {
 		// Fail safe: an invalid watch-list never replaces the one in effect.
-		h.Log.Error(ErrReloadWatchList(err))
+		h.logError(ErrReloadWatchList(err))
 		return false
 	}
 
 	changed, err := h.applyWatchList(newCfg)
 	if err != nil {
 		// The watch-list is valid; storing the new discovery config failed.
-		h.Log.Error(ErrSetObject(err))
+		h.logError(err)
 		return false
 	}
 	if !changed {
 		// Status-only updates and the ADDED replay on every (re)connect leave
 		// the watch-list as it was; a resync would rebuild every informer for
 		// nothing.
-		h.Log.Debug("MeshSync CR event did not change the watch-list; skipping informer resync")
+		h.logDebugf("MeshSync CR event did not change the watch-list; skipping informer resync")
 	}
 	return changed
 }
@@ -142,13 +142,33 @@ func (h *Handler) reloadWatchList(cr *unstructured.Unstructured) bool {
 // blacklist. It reports changed=false, and writes nothing, when newCfg carries
 // the same watch-list as the one in effect.
 func (h *Handler) applyWatchList(newCfg *config.MeshsyncConfig) (changed bool, err error) {
+	if newCfg == nil {
+		return false, ErrReloadWatchList(ErrNilWatchListConfig())
+	}
 	h.configMu.Lock()
 	defer h.configMu.Unlock()
 
 	if h.watchList != nil && config.SameWatchList(h.watchList, newCfg) {
 		return false, nil
 	}
+	if h.Config == nil {
+		return false, ErrSetObject(ErrNilConfig())
+	}
 
+	resources := h.buildWatchListResourcesLocked(newCfg)
+
+	if err := h.Config.SetObject(config.ResourcesKey, resources); err != nil {
+		return false, ErrSetObject(err)
+	}
+	h.BlackList = newCfg.BlackList
+	h.watchList = newCfg
+	return true, nil
+}
+
+// buildWatchListResourcesLocked builds the ResourcesKey pipeline map for
+// newCfg, including dynamically discovered CRDs not excluded by BlackList.
+// The caller must hold configMu.
+func (h *Handler) buildWatchListResourcesLocked(newCfg *config.MeshsyncConfig) map[string]config.PipelineConfigs {
 	resources := make(map[string]config.PipelineConfigs, len(newCfg.Pipelines))
 	for key, pipelines := range newCfg.Pipelines {
 		resources[key] = slices.Clone(pipelines)
@@ -163,13 +183,7 @@ func (h *Handler) applyWatchList(newCfg *config.MeshsyncConfig) (changed bool, e
 	if len(global) > 0 {
 		resources[config.GlobalResourceKey] = global
 	}
-
-	if err := h.Config.SetObject(config.ResourcesKey, resources); err != nil {
-		return false, err
-	}
-	h.BlackList = newCfg.BlackList
-	h.watchList = newCfg
-	return true, nil
+	return resources
 }
 
 // rememberCRDLocked records a CRD pipeline name seen by the CRD watch. The
