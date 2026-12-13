@@ -180,6 +180,13 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 	h.discoveryWg.Wait()
 	h.Log.Debug("Existing discovery goroutine completed.")
 
+	// Stop active Tier-3 pipelines before UpdateInformer shuts down the shared
+	// informer factory, otherwise Tier-3-only informers can block shutdown and
+	// leave stale managers registered across factory replacement.
+	h.Log.Debug("Shutting down Tier-3 pipelines before informer update...")
+	h.ShutdownTier3Pipelines()
+	h.Log.Debug("Tier-3 pipelines shut down.")
+
 	// Stop may have arrived while the previous pipeline was draining; honor it
 	// before starting anything new.
 	if stopCh != nil {

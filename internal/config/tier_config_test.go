@@ -194,3 +194,18 @@ func TestDefaultPipelinesCarryTier1(t *testing.T) {
 		}
 	}
 }
+
+// TestDefaultPipelinesUsePluralCRDResource verifies that default_config.go uses
+// the plural customresourcedefinitions resource name exposed by Kubernetes API.
+func TestDefaultPipelinesUsePluralCRDResource(t *testing.T) {
+	const pluralCRD = "customresourcedefinitions.v1.apiextensions.k8s.io"
+	const singularCRD = "customresourcedefinition.v1.apiextensions.k8s.io"
+	var foundPlural bool
+	for key, pipelines := range Pipelines {
+		if pipelines.Contains(pluralCRD) {
+			foundPlural = true
+		}
+		assert.False(t, pipelines.Contains(singularCRD), "default pipelines in %q must not contain singular %s", key, singularCRD)
+	}
+	assert.True(t, foundPlural, "default pipelines must contain %s", pluralCRD)
+}

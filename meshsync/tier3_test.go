@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/meshery/meshkit/config/provider"
+	"github.com/meshery/meshkit/logger"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/internal/pipeline"
@@ -464,4 +465,112 @@ func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {
 	case <-timer.C:
 		t.Fatal("timed out waiting for real Tier-3 pipeline to exit")
 	}
+}
+
+func TestTier3_RestartManagerWhenMatchedCRDsChange(t *testing.T) {
+	cfgHandler, err := provider.NewInMem(provider.Options{})
+	require.NoError(t, err)
+	require.NoError(t, cfgHandler.SetObject(config.ResourcesKey, map[string]config.PipelineConfigs{
+		config.GlobalResourceKey: {},
+		config.LocalResourceKey:  {},
+	}))
+
+	rec := newTier3TestRecorder()
+	h := &Handler{
+		Config:        cfgHandler,
+		tier3Managers: make(map[string]*tier3Pipeline),
+		tier3Starter:  rec.start,
+	}
+	t.Cleanup(h.ShutdownTier3Pipelines)
+
+	discoveryCfg := &config.DiscoveryConfig{
+		Mode:         config.DiscoveryModeTiered,
+		EnabledInfra: []string{infra.InfraIstio},
+	}
+
+	// Start with only VirtualService CRD.
+	initialStores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+		),
+	}
+	h.runInfraDetectionAndTier3(discoveryCfg, initialStores)
+	rec.waitStarted(t, infra.InfraIstio)
+
+	h.tier3Mu.Lock()
+	firstMgr := h.tier3Managers[infra.InfraIstio]
+	h.tier3Mu.Unlock()
+	require.NotNil(t, firstMgr)
+
+	// Re-running with identical CRD set keeps the same manager.
+	h.runInfraDetectionAndTier3(discoveryCfg, initialStores)
+	h.tier3Mu.Lock()
+	assert.Same(t, firstMgr, h.tier3Managers[infra.InfraIstio])
+	h.tier3Mu.Unlock()
+
+	// Add Gateway CRD; the manager must be stopped and replaced with both CRDs.
+	expandedStores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+			struct{ group, plural, version string }{testIstioGroup, "gateways", testIstioVSVersion},
+		),
+	}
+	h.runInfraDetectionAndTier3(discoveryCfg, expandedStores)
+	rec.waitStarted(t, infra.InfraIstio)
+
+	h.tier3Mu.Lock()
+	secondMgr := h.tier3Managers[infra.InfraIstio]
+	h.tier3Mu.Unlock()
+	require.NotNil(t, secondMgr)
+	assert.NotSame(t, firstMgr, secondMgr)
+	assert.Equal(t, []string{
+		"gateways.v1beta1.networking.istio.io",
+		testIstioVSName,
+	}, secondMgr.resources)
+
+	select {
+	case <-firstMgr.stopCh:
+	default:
+		t.Fatal("expected previous Tier-3 manager stopCh to be closed after resource change")
+	}
+}
+
+func TestTier3_ResyncShutsDownTier3BeforeInformerUpdate(t *testing.T) {
+	log, err := logger.New("meshsync-test", logger.Options{})
+	require.NoError(t, err)
+	h, rec := newTier3TestHandler(t)
+	h.Log = log
+	h.DiscoveryStarter = func(chan struct{}) {}
+	t.Cleanup(h.discoveryWg.Wait)
+
+	stores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+		),
+	}
+	h.runInfraDetectionAndTier3(&config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}, stores)
+	rec.waitStarted(t, infra.InfraIstio)
+
+	var updaterSawEmptyManagers bool
+	var updaterSawStopped bool
+	h.tier3Mu.Lock()
+	activeMgr := h.tier3Managers[infra.InfraIstio]
+	h.tier3Mu.Unlock()
+	require.NotNil(t, activeMgr)
+
+	h.InformerUpdater = func() error {
+		h.tier3Mu.Lock()
+		updaterSawEmptyManagers = len(h.tier3Managers) == 0
+		h.tier3Mu.Unlock()
+		select {
+		case <-activeMgr.stopCh:
+			updaterSawStopped = true
+		default:
+		}
+		return nil
+	}
+
+	assert.False(t, h.restartDiscovery(nil))
+	assert.True(t, updaterSawStopped, "expected Tier-3 stopCh to close before UpdateInformer")
+	assert.True(t, updaterSawEmptyManagers, "expected tier3Managers to be cleared before UpdateInformer")
 }

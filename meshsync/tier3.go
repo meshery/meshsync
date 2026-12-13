@@ -25,8 +25,9 @@ import (
 )
 
 type tier3Pipeline struct {
-	stopCh   chan struct{}
-	stopOnce sync.Once
+	stopCh    chan struct{}
+	stopOnce  sync.Once
+	resources []string
 }
 
 func (p *tier3Pipeline) stop() {
@@ -115,15 +116,23 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 	}
 
 	for name, d := range desired {
-		if _, running := h.tier3Managers[name]; running {
-			continue
-		}
 		scoped := scopedTier3Configs(d, pipelineConfigs)
+		nextResources := scopedResourceNames(scoped)
+		if mgr, running := h.tier3Managers[name]; running {
+			if slices.Equal(mgr.resources, nextResources) {
+				continue
+			}
+			// Scoped resource set changed (for example, a new indicator CRD was
+			// installed for an already-detected infra); recycle the manager.
+			h.logDebugf("Restarting Tier-3 pipeline for %q (scoped resources changed)", name)
+			mgr.stop()
+			delete(h.tier3Managers, name)
+		}
 		if len(scoped) == 0 {
 			h.logDebugf("Skipping Tier-3 pipeline for %q: no scoped pipeline configs for key %q", name, d.Tier3ResourceKey)
 			continue
 		}
-		mgr := &tier3Pipeline{stopCh: make(chan struct{})}
+		mgr := &tier3Pipeline{stopCh: make(chan struct{}), resources: nextResources}
 		h.tier3Managers[name] = mgr
 		h.tier3Wg.Add(1)
 		go func(infraName string, cfgs map[string]config.PipelineConfigs, ch chan struct{}) {
@@ -132,6 +141,19 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 		}(name, scoped, mgr.stopCh)
 	}
 	h.tier3Mu.Unlock()
+}
+
+func scopedResourceNames(scoped map[string]config.PipelineConfigs) []string {
+	entries := scoped[config.LocalResourceKey]
+	if len(entries) == 0 {
+		return nil
+	}
+	names := make([]string, 0, len(entries))
+	for _, entry := range entries {
+		names = append(names, entry.Name)
+	}
+	slices.Sort(names)
+	return names
 }
 
 // scopedTier3Configs resolves the informer entries for a detected Tier-3
