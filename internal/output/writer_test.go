@@ -47,9 +47,11 @@ func (s *stubBrokerHandler) Publish(subject string, message *broker.Message) err
 	return s.err
 }
 
+const testPipelinePods = "pods"
+
 func TestProcessorWrite(t *testing.T) {
 	obj := model.KubernetesResource{Kind: "Pod"}
-	cfg := config.PipelineConfig{Name: "pods"}
+	cfg := config.PipelineConfig{Name: testPipelinePods}
 
 	var nilProc *Processor
 	nilProc.SetOutput(&stubWriter{})
@@ -134,4 +136,52 @@ func TestCompositeWriterWrite(t *testing.T) {
 	require.Equal(t, 1, wA.calls)
 	require.Equal(t, 1, wOK.calls)
 	require.Equal(t, 1, wB.calls)
+}
+
+func TestContentDeduplicatorWriterWrite(t *testing.T) {
+	obj := resourceWithUID("uid-dedup", "1")
+	cfg := config.PipelineConfig{Name: testPipelinePods}
+
+	var nilWriter *ContentDeduplicatorWriter
+	require.ErrorIs(t, nilWriter.Write(obj, broker.Add, cfg), errNilOutputWriter)
+	require.ErrorIs(t, NewContentDeduplicatorWriter(nil).Write(obj, broker.Add, cfg), errNilOutputWriter)
+	var typedNil *stubWriter
+	require.ErrorIs(t, NewContentDeduplicatorWriter(typedNil).Write(obj, broker.Add, cfg), errNilOutputWriter)
+
+	stub := &stubWriter{}
+	zeroVal := &ContentDeduplicatorWriter{realWriter: stub}
+	require.NoError(t, zeroVal.Write(obj, broker.Add, cfg))
+	require.NoError(t, zeroVal.Write(obj, broker.Update, cfg))
+	require.Equal(t, 1, stub.calls)
+}
+
+func TestInMemoryDeduplicatorStreamingWriterWrite(t *testing.T) {
+	obj := resourceWithUID("uid-stream", "1")
+	cfg := config.PipelineConfig{Name: testPipelinePods}
+
+	var nilWriter *InMemoryDeduplicatorStreamingWriter
+	require.ErrorIs(t, nilWriter.Write(obj, broker.Add, cfg), errNilOutputWriter)
+	require.ErrorIs(t, NewInMemoryDeduplicatorStreamingWriter(nil).Write(obj, broker.Add, cfg), errNilOutputWriter)
+	var typedNil *stubWriter
+	require.ErrorIs(t, NewInMemoryDeduplicatorStreamingWriter(typedNil).Write(obj, broker.Add, cfg), errNilOutputWriter)
+}
+
+func TestInMemoryDeduplicatorWriterNilAndZeroValue(t *testing.T) {
+	obj := resourceWithUID("uid-batch", "1")
+	cfg := config.PipelineConfig{Name: testPipelinePods}
+
+	var nilWriter *InMemoryDeduplicatorWriter
+	require.ErrorIs(t, nilWriter.Write(obj, broker.Add, cfg), errNilOutputWriter)
+	require.ErrorContains(t, nilWriter.Flush(), "nil underlying writer")
+
+	var typedNil *stubWriter
+	typedNilDedup := NewInMemoryDeduplicatorWriter(typedNil)
+	require.NoError(t, typedNilDedup.Write(obj, broker.Add, cfg))
+	require.ErrorContains(t, typedNilDedup.Flush(), "nil underlying writer")
+
+	stub := &stubWriter{}
+	zeroVal := &InMemoryDeduplicatorWriter{realWritter: stub}
+	require.NoError(t, zeroVal.Write(obj, broker.Add, cfg))
+	require.NoError(t, zeroVal.Flush())
+	require.Equal(t, 1, stub.calls)
 }

@@ -39,10 +39,11 @@ func (w *InMemoryDeduplicatorWriter) Write(
 	evtype broker.EventType,
 	config config.PipelineConfig,
 ) error {
-	uid := ""
-	if obj.KubernetesResourceMeta != nil {
-		uid = obj.KubernetesResourceMeta.UID
+	if w == nil {
+		return errNilOutputWriter
 	}
+
+	uid := resourceUID(obj)
 
 	entity := &inMemoryDeduplicatorContainer{
 		obj:    obj,
@@ -54,6 +55,9 @@ func (w *InMemoryDeduplicatorWriter) Write(
 	defer w.mu.Unlock()
 
 	if uid != "" {
+		if w.storage == nil {
+			w.storage = make(map[string]*inMemoryDeduplicatorContainer)
+		}
 		w.storage[uid] = entity
 	} else {
 		w.storageIfNoMetaUID = append(w.storageIfNoMetaUID, entity)
@@ -63,7 +67,7 @@ func (w *InMemoryDeduplicatorWriter) Write(
 }
 
 func (w *InMemoryDeduplicatorWriter) Flush() error {
-	if w.realWritter == nil {
+	if w == nil || isNil(w.realWritter) {
 		return errors.New("in-memory deduplicator writer: nil underlying writer")
 	}
 

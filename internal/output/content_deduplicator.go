@@ -67,10 +67,11 @@ func (w *ContentDeduplicatorWriter) Write(
 	evtype broker.EventType,
 	cfg config.PipelineConfig,
 ) error {
-	uid := ""
-	if obj.KubernetesResourceMeta != nil {
-		uid = obj.KubernetesResourceMeta.UID
+	if w == nil || isNil(w.realWriter) {
+		return errNilOutputWriter
 	}
+
+	uid := resourceUID(obj)
 
 	// No UID: cannot be tracked reliably, so always forward (never dedup).
 	if uid == "" {
@@ -118,10 +119,17 @@ func (w *ContentDeduplicatorWriter) Write(
 		return err
 	}
 
+	w.recordHash(uid, hash)
+	return nil
+}
+
+func (w *ContentDeduplicatorWriter) recordHash(uid string, hash [sha256.Size]byte) {
 	w.mu.Lock()
+	if w.hashByUID == nil {
+		w.hashByUID = make(map[string][sha256.Size]byte)
+	}
 	w.hashByUID[uid] = hash
 	w.mu.Unlock()
-	return nil
 }
 
 // hashResource returns the sha256 of the JSON encoding of obj. json.Marshal is

@@ -32,10 +32,11 @@ func (w *InMemoryDeduplicatorStreamingWriter) Write(
 	evtype broker.EventType,
 	cfg config.PipelineConfig,
 ) error {
-	uid := ""
-	if obj.KubernetesResourceMeta != nil {
-		uid = obj.KubernetesResourceMeta.UID
+	if w == nil || isNil(w.realWriter) {
+		return errNilOutputWriter
 	}
+
+	uid := resourceUID(obj)
 
 	// Case 1: No UID — treat as unique and write without touching seenUIDs.
 	if uid == "" {
@@ -56,12 +57,7 @@ func (w *InMemoryDeduplicatorStreamingWriter) Write(
 			<-waitCh
 			continue
 		}
-		if w.seenUIDs == nil {
-			w.seenUIDs = make(map[string]struct{})
-		}
-		if w.inFlight == nil {
-			w.inFlight = make(map[string]chan struct{})
-		}
+		w.ensureMapsLocked()
 		doneCh := make(chan struct{})
 		w.inFlight[uid] = doneCh
 		w.mu.Unlock()
@@ -77,5 +73,14 @@ func (w *InMemoryDeduplicatorStreamingWriter) Write(
 		w.mu.Unlock()
 
 		return err
+	}
+}
+
+func (w *InMemoryDeduplicatorStreamingWriter) ensureMapsLocked() {
+	if w.seenUIDs == nil {
+		w.seenUIDs = make(map[string]struct{})
+	}
+	if w.inFlight == nil {
+		w.inFlight = make(map[string]chan struct{})
 	}
 }
