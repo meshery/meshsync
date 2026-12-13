@@ -164,6 +164,12 @@ func TestInMemoryDeduplicatorStreamingWriterWrite(t *testing.T) {
 	require.ErrorIs(t, NewInMemoryDeduplicatorStreamingWriter(nil).Write(obj, broker.Add, cfg), errNilOutputWriter)
 	var typedNil *stubWriter
 	require.ErrorIs(t, NewInMemoryDeduplicatorStreamingWriter(typedNil).Write(obj, broker.Add, cfg), errNilOutputWriter)
+
+	stub := &stubWriter{}
+	zeroVal := &InMemoryDeduplicatorStreamingWriter{realWriter: stub}
+	require.NoError(t, zeroVal.Write(obj, broker.Add, cfg))
+	require.NoError(t, zeroVal.Write(obj, broker.Update, cfg))
+	require.Equal(t, 1, stub.calls)
 }
 
 func TestInMemoryDeduplicatorWriterNilAndZeroValue(t *testing.T) {
@@ -172,12 +178,12 @@ func TestInMemoryDeduplicatorWriterNilAndZeroValue(t *testing.T) {
 
 	var nilWriter *InMemoryDeduplicatorWriter
 	require.ErrorIs(t, nilWriter.Write(obj, broker.Add, cfg), errNilOutputWriter)
-	require.ErrorContains(t, nilWriter.Flush(), "nil underlying writer")
+	require.ErrorIs(t, nilWriter.Flush(), errNilOutputWriter)
 
 	var typedNil *stubWriter
 	typedNilDedup := NewInMemoryDeduplicatorWriter(typedNil)
 	require.NoError(t, typedNilDedup.Write(obj, broker.Add, cfg))
-	require.ErrorContains(t, typedNilDedup.Flush(), "nil underlying writer")
+	require.ErrorIs(t, typedNilDedup.Flush(), errNilOutputWriter)
 
 	stub := &stubWriter{}
 	zeroVal := &InMemoryDeduplicatorWriter{realWritter: stub}

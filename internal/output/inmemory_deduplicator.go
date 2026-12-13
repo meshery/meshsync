@@ -68,7 +68,7 @@ func (w *InMemoryDeduplicatorWriter) Write(
 
 func (w *InMemoryDeduplicatorWriter) Flush() error {
 	if w == nil || isNil(w.realWritter) {
-		return errors.New("in-memory deduplicator writer: nil underlying writer")
+		return errNilOutputWriter
 	}
 
 	// Serialize concurrent Flush calls without holding w.mu across I/O so Write
