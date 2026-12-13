@@ -523,15 +523,89 @@ func TestTier3_RestartManagerWhenMatchedCRDsChange(t *testing.T) {
 	h.tier3Mu.Unlock()
 	require.NotNil(t, secondMgr)
 	assert.NotSame(t, firstMgr, secondMgr)
+	gotNames := make([]string, 0, len(secondMgr.entries))
+	for _, entry := range secondMgr.entries {
+		gotNames = append(gotNames, entry.Name)
+	}
 	assert.Equal(t, []string{
 		"gateways.v1beta1.networking.istio.io",
 		testIstioVSName,
-	}, secondMgr.resources)
+	}, gotNames)
 
 	select {
 	case <-firstMgr.stopCh:
 	default:
 		t.Fatal("expected previous Tier-3 manager stopCh to be closed after resource change")
+	}
+}
+
+func TestTier3_RestartManagerOnSameNamesConfigChange(t *testing.T) {
+	cfgHandler, err := provider.NewInMem(provider.Options{})
+	require.NoError(t, err)
+	rec := newTier3TestRecorder()
+	h := &Handler{
+		Config:        cfgHandler,
+		tier3Managers: make(map[string]*tier3Pipeline),
+		tier3Starter:  rec.start,
+	}
+	t.Cleanup(h.ShutdownTier3Pipelines)
+
+	discoveryCfg := &config.DiscoveryConfig{
+		Mode:         config.DiscoveryModeTiered,
+		EnabledInfra: []string{infra.InfraIstio},
+	}
+	stores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+		),
+	}
+
+	require.NoError(t, cfgHandler.SetObject(config.ResourcesKey, map[string]config.PipelineConfigs{
+		infra.InfraIstio: {
+			{Name: testIstioVSName, PublishTo: config.DefaultPublishingSubject, Events: config.DefaultEvents, Tier: config.Tier3},
+		},
+	}))
+	h.runInfraDetectionAndTier3(discoveryCfg, stores)
+	rec.waitStarted(t, infra.InfraIstio)
+
+	h.tier3Mu.Lock()
+	firstMgr := h.tier3Managers[infra.InfraIstio]
+	h.tier3Mu.Unlock()
+	require.NotNil(t, firstMgr)
+
+	// Duplicate entry with identical fields must NOT trigger a spurious restart.
+	require.NoError(t, cfgHandler.SetObject(config.ResourcesKey, map[string]config.PipelineConfigs{
+		infra.InfraIstio: {
+			{Name: testIstioVSName, PublishTo: config.DefaultPublishingSubject, Events: config.DefaultEvents, Tier: config.Tier3},
+			{Name: testIstioVSName, PublishTo: config.DefaultPublishingSubject, Events: config.DefaultEvents, Tier: config.Tier3},
+		},
+	}))
+	h.runInfraDetectionAndTier3(discoveryCfg, stores)
+	h.tier3Mu.Lock()
+	assert.Same(t, firstMgr, h.tier3Managers[infra.InfraIstio])
+	h.tier3Mu.Unlock()
+
+	// Same resource name with a changed PublishTo MUST restart the manager.
+	require.NoError(t, cfgHandler.SetObject(config.ResourcesKey, map[string]config.PipelineConfigs{
+		infra.InfraIstio: {
+			{Name: testIstioVSName, PublishTo: "meshery.meshsync.custom", Events: config.DefaultEvents, Tier: config.Tier3},
+		},
+	}))
+	h.runInfraDetectionAndTier3(discoveryCfg, stores)
+	rec.waitStarted(t, infra.InfraIstio)
+
+	h.tier3Mu.Lock()
+	secondMgr := h.tier3Managers[infra.InfraIstio]
+	h.tier3Mu.Unlock()
+	require.NotNil(t, secondMgr)
+	assert.NotSame(t, firstMgr, secondMgr)
+	require.Len(t, secondMgr.entries, 1)
+	assert.Equal(t, "meshery.meshsync.custom", secondMgr.entries[0].PublishTo)
+
+	select {
+	case <-firstMgr.stopCh:
+	default:
+		t.Fatal("expected previous Tier-3 manager stopCh to be closed after PublishTo change")
 	}
 }
 
