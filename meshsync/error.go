@@ -19,25 +19,26 @@ import (
 )
 
 var (
-	ErrGetObjectCode         = "1004"
-	ErrNewPipelineCode       = "1005"
-	ErrNewInformerCode       = "1006"
-	ErrKubeConfigCode        = "1007"
-	ErrInitRequestCode       = "1008"
-	ErrSubscribeRequestCode  = "1009"
-	ErrLogStreamCode         = "1010"
-	ErrCopyBufferCode        = "1011"
-	ErrInvalidRequestCode    = "1012"
-	ErrExecTerminalCode      = "1013"
-	ErrNilClientCode         = "1016"
-	ErrReloadWatchListCode   = "1021"
-	ErrWatchMeshsyncCRCode   = "1022"
-	ErrSetObjectCode         = "1023"
-	ErrNilBrokerCode         = "1024"
-	ErrNilConfigCode         = "1030"
-	ErrNilPipelineResultCode = "1031"
-	ErrWatchCRDsCode         = "1040"
-	ErrNilEmitFuncCode       = "1041"
+	ErrGetObjectCode          = "1004"
+	ErrNewPipelineCode        = "1005"
+	ErrNewInformerCode        = "1006"
+	ErrKubeConfigCode         = "1007"
+	ErrInitRequestCode        = "1008"
+	ErrSubscribeRequestCode   = "1009"
+	ErrLogStreamCode          = "1010"
+	ErrCopyBufferCode         = "1011"
+	ErrInvalidRequestCode     = "1012"
+	ErrExecTerminalCode       = "1013"
+	ErrNilClientCode          = "1016"
+	ErrReloadWatchListCode    = "1021"
+	ErrWatchMeshsyncCRCode    = "1022"
+	ErrSetObjectCode          = "1023"
+	ErrNilBrokerCode          = "1024"
+	ErrNilConfigCode          = "1030"
+	ErrNilPipelineResultCode  = "1031"
+	ErrNilWatchListConfigCode = "1032"
+	ErrWatchCRDsCode          = "1040"
+	ErrNilEmitFuncCode        = "1041"
 
 	ErrInvalidRequest = errors.New(ErrInvalidRequestCode, errors.Alert, []string{"Request is invalid"}, []string{}, []string{"Stale request on the broker"}, []string{"Make sure the request format is correctly configured"})
 )
@@ -116,4 +117,8 @@ func ErrNilPipelineResult() error {
 
 func ErrNilEmitFunc() error {
 	return errors.New(ErrNilEmitFuncCode, errors.Alert, []string{"Emit function is nil"}, []string{"emitFuncWriter was invoked with a nil receiver or nil emit function"}, []string{"Discovery emit adapter was not initialized with a non-nil EmitFunc"}, []string{"Supply a non-nil discovery.EmitFunc before writing"})
+}
+
+func ErrNilWatchListConfig() error {
+	return errors.New(ErrNilWatchListConfigCode, errors.Alert, []string{"Watch-list config is nil"}, []string{"applyWatchList was called with a nil MeshsyncConfig"}, []string{"Caller passed an uninitialized or nil MeshsyncConfig"}, []string{"Supply a non-nil MeshsyncConfig to applyWatchList"})
 }

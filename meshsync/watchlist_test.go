@@ -542,3 +542,50 @@ func TestWatchCRDsAndApplyWatchList_RespectTier3GatingAndTrimmedBlacklist(t *tes
 		t.Fatalf("global pipelines after tiered reload = %+v, want empty", got)
 	}
 }
+
+func TestHandleMeshsyncCREventNilLogDoesNotPanic(t *testing.T) {
+	initialCR := meshsyncCRObject(podsWhitelist, "", "")
+	h := newWatchListTestHandler(t, parseCR(t, initialCR))
+	h.Log = nil
+
+	var typedNilCR *unstructured.Unstructured
+	invalidCR := meshsyncCRObject("{invalid", "", "")
+
+	events := []watch.Event{
+		{Type: watch.Deleted, Object: initialCR},
+		{Type: watch.Modified, Object: &metav1.Status{}},
+		{Type: watch.Modified, Object: typedNilCR},
+		{Type: watch.Modified, Object: invalidCR},
+		{Type: watch.Modified, Object: initialCR},
+	}
+	for _, ev := range events {
+		signaled, err := crResyncSignaled(t, h, ev)
+		if err != nil {
+			t.Fatalf("event %v returned unexpected error: %v", ev.Type, err)
+		}
+		if signaled {
+			t.Fatalf("event %v unexpectedly signaled resync", ev.Type)
+		}
+	}
+
+	signaled, err := crResyncSignaled(t, h, watch.Event{Type: watch.Modified, Object: meshsyncCRObject(podsAndNamespacesList, "", "")})
+	if err != nil {
+		t.Fatalf("valid watch-list change returned unexpected error: %v", err)
+	}
+	if !signaled {
+		t.Fatal("expected resync signal after valid watch-list change with nil Log")
+	}
+}
+
+func TestApplyWatchListNilGuardsReturnErrorsWithoutPanic(t *testing.T) {
+	h := newWatchListTestHandler(t, nil)
+	if _, err := h.applyWatchList(nil); meshkiterrors.GetCode(err) != ErrReloadWatchListCode {
+		t.Fatalf("applyWatchList(nil) error code = %q, want %q (err=%v)", meshkiterrors.GetCode(err), ErrReloadWatchListCode, err)
+	}
+
+	h.Config = nil
+	cfg := parseCR(t, meshsyncCRObject(podsWhitelist, "", ""))
+	if _, err := h.applyWatchList(cfg); meshkiterrors.GetCode(err) != ErrSetObjectCode {
+		t.Fatalf("applyWatchList with nil Config error code = %q, want %q (err=%v)", meshkiterrors.GetCode(err), ErrSetObjectCode, err)
+	}
+}
