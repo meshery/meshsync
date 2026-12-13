@@ -90,8 +90,12 @@ func (h *Handler) handleMeshsyncCREvent(event watch.Event) error {
 	}
 
 	cr, ok := event.Object.(*unstructured.Unstructured)
-	if !ok || cr == nil {
+	if !ok {
 		h.logDebugf("Handler::WatchMeshsyncCR: unexpected object type %T, skipping", event.Object)
+		return nil
+	}
+	if cr == nil {
+		h.logDebugf("Handler::WatchMeshsyncCR: nil MeshSync CR object, skipping")
 		return nil
 	}
 	if !h.reloadWatchList(cr) {
