@@ -7,9 +7,12 @@ import (
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/broker/channel"
 	configprovider "github.com/meshery/meshkit/config/provider"
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"go.uber.org/goleak"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/tools/cache"
 )
 
 type requestChannelCaptureBroker struct {
@@ -94,4 +97,74 @@ func TestListenToRequestsStopsOnClosedChannel(t *testing.T) {
 		<-done
 		t.Fatal("ListenToRequests did not exit after request channel closed")
 	}
+}
+
+func TestListenToRequestsNilDependenciesDoNotPanic(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	poolStop := make(channels.StopChannel)
+	h := &Handler{
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: poolStop,
+		},
+	}
+
+	if _, err := h.loadListenerConfigs(); meshkiterrors.GetCode(err) != ErrGetObjectCode {
+		t.Fatalf("loadListenerConfigs with nil Config error code = %q, want %q (err=%v)", meshkiterrors.GetCode(err), ErrGetObjectCode, err)
+	}
+	if _, _, err := h.initRequestListener(nil); meshkiterrors.GetCode(err) != ErrNilBrokerCode {
+		t.Fatalf("initRequestListener with nil Broker error code = %q, want %q (err=%v)", meshkiterrors.GetCode(err), ErrNilBrokerCode, err)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		h.ListenToRequests()
+		close(done)
+	}()
+
+	close(poolStop)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ListenToRequests did not exit after stop signal")
+	}
+}
+
+func TestHandleRequestNilLogAndNilBrokerDoNotPanic(t *testing.T) {
+	store := cache.NewStore(cache.MetaNamespaceKeyFunc)
+	pod := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			k8sKeyAPIVersion: "v1",
+			k8sKeyKind:       "Pod",
+			k8sKeyMetadata: map[string]interface{}{
+				k8sKeyName: "nil-broker-pod",
+			},
+		},
+	}
+	pod.SetNamespace("default")
+	if err := store.Add(pod); err != nil {
+		t.Fatalf("store.Add: %v", err)
+	}
+
+	h := &Handler{
+		stores: map[string]cache.Store{"pods.v1.": store},
+	}
+
+	h.handleRequest(nil, nil)
+	h.handleRequest(&broker.Message{
+		Request: &broker.RequestObject{
+			Entity:  "informer-store",
+			Payload: map[string]string{"Reply": "reply.subject"},
+		},
+	}, nil)
+	h.handleRequest(&broker.Message{
+		Request: &broker.RequestObject{
+			Entity: "meshsync-meta",
+		},
+	}, nil)
+	h.handleRequest(&broker.Message{
+		Request: &broker.RequestObject{
+			Entity: broker.ReSyncDiscoveryEntity,
+		},
+	}, nil)
 }

@@ -259,11 +259,11 @@ const requestChannelBuffer = 256
 func (h *Handler) ListenToRequests() {
 	listenerConfigs, err := h.loadListenerConfigs()
 	if err != nil {
-		h.Log.Error(err)
+		h.logError(err)
 	}
 	reqChan, subject, err := h.initRequestListener(listenerConfigs)
 	if err != nil {
-		h.Log.Error(ErrSubscribeRequest(err))
+		h.logError(ErrSubscribeRequest(err))
 	} else {
 		defer h.unsubscribeRequestListener(subject)
 	}
@@ -275,13 +275,13 @@ loop:
 			break loop
 		case request, ok := <-reqChan:
 			if !ok {
-				h.Log.Info("Request channel closed; stopping ListenToRequests")
+				h.logInfo("Request channel closed; stopping ListenToRequests")
 				break loop
 			}
 			h.handleRequest(request, listenerConfigs)
 		}
 	}
-	h.Log.Debug("Stopping ListenToRequests")
+	h.logDebugf("Stopping ListenToRequests")
 }
 
 // loadListenerConfigs reads the broker listener configuration. ListenersKey is
@@ -289,6 +289,9 @@ loop:
 // starts and is not mutated by updatePipelineConfig or applyWatchList, so it
 // does not need configMu.
 func (h *Handler) loadListenerConfigs() (map[string]config.ListenerConfig, error) {
+	if h.Config == nil {
+		return nil, ErrGetObject(ErrNilConfig())
+	}
 	listenerConfigs := make(map[string]config.ListenerConfig, 10)
 	if err := h.Config.GetObject(config.ListenersKey, &listenerConfigs); err != nil {
 		return nil, ErrGetObject(err)
@@ -302,10 +305,10 @@ func (h *Handler) initRequestListener(
 	reqChan := make(chan *broker.Message, requestChannelBuffer)
 	cfg := listenerConfigs[config.RequestStream]
 	if h.Broker == nil {
-		return reqChan, "", fmt.Errorf("broker handler is nil")
+		return reqChan, "", ErrNilBroker()
 	}
 
-	h.Log.Debugf("Listening for requests in: %s", cfg.SubscribeTo)
+	h.logDebugf("Listening for requests in: %s", cfg.SubscribeTo)
 	return reqChan, cfg.SubscribeTo, h.Broker.SubscribeWithChannel(
 		cfg.SubscribeTo,
 		cfg.ConnectionName,
@@ -323,7 +326,7 @@ func (h *Handler) unsubscribeRequestListener(subject string) {
 		return
 	}
 	if err := h.Broker.Unsubscribe(subject); err != nil {
-		h.Log.Error(ErrSubscribeRequest(err))
+		h.logError(ErrSubscribeRequest(err))
 	}
 }
 
@@ -332,7 +335,7 @@ func (h *Handler) handleRequest(
 	listenerConfigs map[string]config.ListenerConfig,
 ) {
 	if request == nil || request.Request == nil {
-		h.Log.Error(ErrInvalidRequest)
+		h.logError(ErrInvalidRequest)
 		return
 	}
 
@@ -361,12 +364,12 @@ func (h *Handler) handleLogRequest(
 	request *broker.Message,
 	listenerConfigs map[string]config.ListenerConfig,
 ) {
-	h.Log.Debug("Starting log session")
+	h.logDebugf("Starting log session")
 	if err := h.processLogRequest(
 		request.Request.Payload,
 		listenerConfigs[config.LogStream],
 	); err != nil {
-		h.Log.Error(err)
+		h.logError(err)
 		return
 	}
 }
@@ -378,30 +381,34 @@ func (h *Handler) handleInformerStoreRequest(request *broker.Message) {
 
 	data, err := json.Marshal(request.Request.Payload)
 	if err != nil {
-		h.Log.Error(err)
+		h.logError(err)
 		return
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
-		h.Log.Error(err)
+		h.logError(err)
+		return
+	}
+	if h.Broker == nil {
+		h.logError(ErrNilBroker())
 		return
 	}
 
 	objects := splitIntoMultipleSlices(h.listStoreObjects(), 5) //  performance of NATS is bound to degrade if huge messages are sent
-	h.Log.Debugf("Publishing the data from informer stores to the subject: %s", payload.Reply)
+	h.logDebugf("Publishing the data from informer stores to the subject: %s", payload.Reply)
 
 	for _, batch := range objects {
 		if err := h.Broker.Publish(payload.Reply, &broker.Message{Object: batch}); err != nil {
-			h.Log.Error(err)
+			h.logError(err)
 		}
 	}
 }
 
 func (h *Handler) handleResyncRequest() {
-	h.Log.Debug("Resyncing")
+	h.logDebugf("Resyncing")
 	_, resyncCh := h.getSystemChannels()
 	if resyncCh != nil {
 		if !resyncCh.ReSyncInformerWithStop(h.stopSignal()) {
-			h.Log.Debug("Dropping resync request: stop signal received")
+			h.logDebugf("Dropping resync request: stop signal received")
 		}
 	}
 }
@@ -410,31 +417,35 @@ func (h *Handler) handleExecRequest(
 	request *broker.Message,
 	listenerConfigs map[string]config.ListenerConfig,
 ) {
-	h.Log.Debug("Starting interactive session")
+	h.logDebugf("Starting interactive session")
 	if err := h.processExecRequest(
 		request.Request.Payload,
 		listenerConfigs[config.ExecShell],
 	); err != nil {
-		h.Log.Error(err)
+		h.logError(err)
 		return
 	}
 }
 
 func (h *Handler) handleActiveExecRequest() {
-	h.Log.Debug("Connecting to channel pool")
+	h.logDebugf("Connecting to channel pool")
 	if err := h.processActiveExecRequest(); err != nil {
-		h.Log.Error(err)
+		h.logError(err)
 		return
 	}
 }
 
 func (h *Handler) publishMeshSyncMeta() {
-	h.Log.Debug("Publishing MeshSync metadata to the subject")
+	h.logDebugf("Publishing MeshSync metadata to the subject")
+	if h.Broker == nil {
+		h.logError(ErrNilBroker())
+		return
+	}
 	err := h.Broker.Publish("meshsync-meta", &broker.Message{
 		Object: config.Server["version"],
 	})
 	if err != nil {
-		h.Log.Error(err)
+		h.logError(err)
 		return
 	}
 }
