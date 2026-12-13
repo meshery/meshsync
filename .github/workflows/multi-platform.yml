@@ -114,6 +114,9 @@ jobs:
         id: meta
         uses: docker/metadata-action@v5
         with:
+          # Take {{sha}} from the checkout, so a manual release run tags the
+          # image with the commit it built, not the commit it started from.
+          context: git
           images: ${{ secrets.IMAGE_NAME }}
           flavor: |
             latest=false

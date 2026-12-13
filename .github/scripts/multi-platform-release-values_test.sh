@@ -200,6 +200,19 @@ else
   fail "build uses the workspace checkout" "want: context: ." "got:  context: $context"
 fi
 
+# The {{sha}} tag must name that same checkout, not the triggering commit.
+meta_context=$(python3 - "$workflow" <<'PY'
+import sys, yaml
+steps = yaml.safe_load(open(sys.argv[1]))["jobs"]["docker-build"]["steps"]
+print(next(s for s in steps if s.get("id") == "meta")["with"].get("context", ""))
+PY
+)
+if [[ "$meta_context" == "git" ]]; then
+  echo "ok   image SHA tag uses the workspace checkout"
+else
+  fail "image SHA tag uses the workspace checkout" "want: context: git" "got:  context: $meta_context"
+fi
+
 # A master push is an edge build: it records the newest release (sorted by
 # version, so v1.0.10 beats v1.0.9, and skipping "^{}") but is not a release.
 check "master push" \
