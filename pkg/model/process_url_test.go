@@ -16,9 +16,9 @@ func TestParseListServiceIPv6ClusterIPURL(t *testing.T) {
 		"apiVersion": "v1",
 		"kind":       "Service",
 		"metadata": map[string]interface{}{
-			"name":      "web",
-			"namespace": "default",
-			"uid":       "svc-uid-2",
+			"name":          "web",
+			k8sKeyNamespace: "default",
+			k8sKeyUID:       "svc-uid-2",
 		},
 		"spec": map[string]interface{}{
 			"type":      "ClusterIP",
