@@ -651,6 +651,64 @@ func TestTier3_ResyncShutsDownTier3BeforeInformerUpdate(t *testing.T) {
 	assert.True(t, updaterSawEmptyManagers, "expected tier3Managers to be cleared before UpdateInformer")
 }
 
+func TestTier3_RespectsBlackListAtStartup(t *testing.T) {
+	cfgHandler, err := provider.NewInMem(provider.Options{})
+	require.NoError(t, err)
+	require.NoError(t, cfgHandler.SetObject(config.ResourcesKey, map[string]config.PipelineConfigs{
+		config.GlobalResourceKey: {},
+		config.LocalResourceKey:  {},
+	}))
+
+	discoveryCfg := &config.DiscoveryConfig{
+		Mode:         config.DiscoveryModeTiered,
+		EnabledInfra: []string{infra.InfraIstio},
+	}
+	stores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+			struct{ group, plural, version string }{testIstioGroup, testIstioGWPlural, testIstioVSVersion},
+		),
+	}
+
+	t.Run("all CRDs blacklisted before first run", func(t *testing.T) {
+		rec := newTier3TestRecorder()
+		h := &Handler{
+			Config:        cfgHandler,
+			BlackList:     []string{testIstioVSName, testIstioGWName},
+			tier3Managers: make(map[string]*tier3Pipeline),
+			tier3Starter:  rec.start,
+		}
+		t.Cleanup(h.ShutdownTier3Pipelines)
+
+		h.runInfraDetectionAndTier3(discoveryCfg, stores)
+
+		h.tier3Mu.Lock()
+		assert.Empty(t, h.tier3Managers)
+		h.tier3Mu.Unlock()
+		assert.Empty(t, rec.events)
+	})
+
+	t.Run("partial blacklist before first run", func(t *testing.T) {
+		rec := newTier3TestRecorder()
+		h := &Handler{
+			Config:        cfgHandler,
+			BlackList:     []string{testIstioVSName},
+			tier3Managers: make(map[string]*tier3Pipeline),
+			tier3Starter:  rec.start,
+		}
+		t.Cleanup(h.ShutdownTier3Pipelines)
+
+		h.runInfraDetectionAndTier3(discoveryCfg, stores)
+		rec.waitStarted(t, infra.InfraIstio)
+
+		rec.mu.Lock()
+		entries := rec.configs[infra.InfraIstio][config.LocalResourceKey]
+		rec.mu.Unlock()
+		require.Len(t, entries, 1)
+		assert.Equal(t, testIstioGWName, entries[0].Name)
+	})
+}
+
 func TestTier3_RespectsBlackList(t *testing.T) {
 	// Explicit Tier-3 entries respect the blacklist as well as derived CRD entries.
 	explicitScoped := scopedTier3Configs(infra.DetectedInfra{
