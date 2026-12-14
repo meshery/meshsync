@@ -503,7 +503,7 @@ func (h *Handler) WatchCRDs() {
 // closed or the API server closes a healthy watch, and an error when the watch
 // could not be established or reported an error.
 func (h *Handler) runWatchLoop(name string, iteration func() error) {
-	h.Log.Debugf("meshsync::Handler::%s: starting %s", name, name)
+	h.logDebugf("meshsync::Handler::%s: starting %s", name, name)
 
 	backoff := watchBaseDelay
 loop:
@@ -523,9 +523,9 @@ loop:
 			delay = watchBaseDelay
 		} else {
 			if err != nil {
-				h.Log.Warnf("meshsync::Handler::%s: watch iteration failed, backing off %s: %v", name, backoff, err)
+				h.logWarnf("meshsync::Handler::%s: watch iteration failed, backing off %s: %v", name, backoff, err)
 			} else {
-				h.Log.Debugf("meshsync::Handler::%s: watch collapsed after %s, backing off %s", name, lasted, backoff)
+				h.logDebugf("meshsync::Handler::%s: watch collapsed after %s, backing off %s", name, lasted, backoff)
 			}
 			delay = jitter(backoff)
 			backoff = min(backoff*2, watchMaxDelay)
@@ -539,7 +539,7 @@ loop:
 		case <-time.After(delay):
 		}
 	}
-	h.Log.Debugf("meshsync::Handler::%s: stopping %s", name, name)
+	h.logDebugf("meshsync::Handler::%s: stopping %s", name, name)
 }
 
 // jitter returns a duration in [d/2, d] to spread out watch re-establishment
@@ -572,7 +572,7 @@ func (h *Handler) watchCRDsIteration() error {
 			return nil
 		case event, ok := <-crdWatcher.ResultChan():
 			if !ok {
-				h.Log.Debug("meshsync::Handler::watchCRDsIteration crdWatcher.ResultChan() was closed")
+				h.logDebugf("meshsync::Handler::watchCRDsIteration crdWatcher.ResultChan() was closed")
 				return nil
 			}
 			h.handleCRDEvent(event)
@@ -597,18 +597,18 @@ func (h *Handler) createCRDWatcher(
 
 func (h *Handler) handleCRDEvent(event watch.Event) {
 	if event.Object == nil {
-		h.Log.Debug("Handler::WatchCRDs::processEvent event.Object is nil, skipping")
+		h.logDebugf("Handler::WatchCRDs::processEvent event.Object is nil, skipping")
 		return
 	}
 
 	crd, data, err := parseCRDEvent(event)
 	if err != nil {
-		h.Log.Error(err)
+		h.logError(err)
 		return
 	}
 
 	if len(crd.Spec.Versions) == 0 {
-		h.Log.Debugf(
+		h.logDebugf(
 			"Handler::WatchCRDs::processEvent: event.Object has empty spec.Versions [%s]",
 			string(data),
 		)
@@ -621,8 +621,8 @@ func (h *Handler) handleCRDEvent(event watch.Event) {
 
 	changed, err := h.updatePipelineConfig(event.Type, gvr)
 	if err != nil {
-		h.Log.Error(err)
-		h.Log.Debug("skipping informer resync")
+		h.logError(err)
+		h.logDebugf("skipping informer resync")
 		return
 	}
 
@@ -630,15 +630,15 @@ func (h *Handler) handleCRDEvent(event watch.Event) {
 		// The set of watched resources is unchanged (e.g. a MODIFIED event), so a
 		// resync would tear down and rebuild every informer - re-listing all
 		// watched resource types cluster-wide - for no benefit. Skip it.
-		h.Log.Debugf("crd %s event for %s did not change discovery config; skipping informer resync", event.Type, gvr.String())
+		h.logDebugf("crd %s event for %s did not change discovery config; skipping informer resync", event.Type, gvr.String())
 		return
 	}
 
-	h.Log.Debug("Resyncing informer from watch crd")
+	h.logDebugf("Resyncing informer from watch crd")
 	_, resyncCh := h.getSystemChannels()
 	if resyncCh != nil {
 		if !resyncCh.ReSyncInformerWithStop(h.stopSignal()) {
-			h.Log.Debug("Dropping CRD resync: stop signal received")
+			h.logDebugf("Dropping CRD resync: stop signal received")
 		}
 	}
 }
@@ -669,6 +669,12 @@ func (h *Handler) updatePipelineConfig(
 	eventType watch.EventType,
 	gvr *schema.GroupVersionResource,
 ) (changed bool, err error) {
+	if gvr == nil {
+		return false, nil
+	}
+	if h.Config == nil {
+		return false, ErrGetObject(ErrNilConfig())
+	}
 	// The MeshSync CR watch rewrites the same config (see applyWatchList), so
 	// the whole read-modify-write runs under configMu; otherwise one writer
 	// could overwrite the other's change.
@@ -683,6 +689,23 @@ func (h *Handler) updatePipelineConfig(
 	pipelines := existing[config.GlobalResourceKey]
 	name := fmt.Sprintf("%s.%s.%s", gvr.Resource, gvr.Version, gvr.Group)
 
+	pipelines, changed = h.applyCRDToPipelinesLocked(eventType, name, pipelines)
+	if !changed {
+		return false, nil
+	}
+
+	existing[config.GlobalResourceKey] = pipelines
+	if err := h.Config.SetObject(config.ResourcesKey, existing); err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (h *Handler) applyCRDToPipelinesLocked(
+	eventType watch.EventType,
+	name string,
+	pipelines config.PipelineConfigs,
+) (config.PipelineConfigs, bool) {
 	switch eventType {
 	case watch.Added:
 		// Remember every CRD, blacklisted or not, so a watch-list reload can
@@ -695,26 +718,20 @@ func (h *Handler) updatePipelineConfig(
 		// resync for) resources we are not already watching. A CRD named in the
 		// watch-list blacklist is never registered.
 		if pipelines.Contains(name) || slices.Contains(h.BlackList, name) {
-			return false, nil
+			return pipelines, false
 		}
-		pipelines = pipelines.Add(crdPipelineConfig(name))
+		return pipelines.Add(crdPipelineConfig(name)), true
 	case watch.Deleted:
 		delete(h.knownCRDs, name)
 		if !pipelines.Contains(name) {
-			return false, nil
+			return pipelines, false
 		}
-		pipelines = pipelines.Delete(config.PipelineConfig{Name: name})
+		return pipelines.Delete(config.PipelineConfig{Name: name}), true
 	default:
 		// MODIFIED, BOOKMARK, ERROR: the watched-resource set is unchanged, so
 		// there is nothing to persist and no reason to resync.
-		return false, nil
+		return pipelines, false
 	}
-
-	existing[config.GlobalResourceKey] = pipelines
-	if err := h.Config.SetObject(config.ResourcesKey, existing); err != nil {
-		return false, err
-	}
-	return true, nil
 }
 
 // TODO: move this to meshkit

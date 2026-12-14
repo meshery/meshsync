@@ -936,3 +936,48 @@ func TestNilKubeClientGuards(t *testing.T) {
 		})
 	}
 }
+
+func TestWatchCRDsNilLogAndNilConfigDoNotPanic(t *testing.T) {
+	stopCh := make(channels.StopChannel)
+	h := &Handler{
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: stopCh,
+		},
+	}
+
+	if changed, err := h.updatePipelineConfig(watch.Added, nil); err != nil || changed {
+		t.Fatalf("updatePipelineConfig(nil gvr) = (%v, %v), want (false, nil)", changed, err)
+	}
+
+	gvr := &schema.GroupVersionResource{Group: "example.io", Version: "v1", Resource: "widgets"}
+	if _, err := h.updatePipelineConfig(watch.Added, gvr); meshkiterrors.GetCode(err) != ErrGetObjectCode {
+		t.Fatalf("updatePipelineConfig with nil Config error code = %q, want %q (err=%v)", meshkiterrors.GetCode(err), ErrGetObjectCode, err)
+	}
+
+	h.handleCRDEvent(watch.Event{Type: watch.Added, Object: nil})
+	emptyVersionsEv := crdEvent(watch.Added, "example.io", "widgets", "v1")
+	emptyVersionsSpec := emptyVersionsEv.Object.(*unstructured.Unstructured).Object[k8sKeySpec].(map[string]interface{})
+	emptyVersionsSpec["versions"] = []interface{}{}
+	h.handleCRDEvent(emptyVersionsEv)
+	h.handleCRDEvent(crdEvent(watch.Added, "example.io", "widgets", "v1"))
+
+	calls := 0
+	done := make(chan struct{})
+	go func() {
+		h.runWatchLoop("TestWatchCRDs", func() error {
+			calls++
+			if calls == 1 {
+				return ErrNilClient()
+			}
+			close(stopCh)
+			return nil
+		})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("runWatchLoop did not exit after stop signal")
+	}
+}
