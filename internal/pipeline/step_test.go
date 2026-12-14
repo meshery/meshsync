@@ -1,18 +1,22 @@
 package pipeline
 
 import (
+	"errors"
 	"testing"
 	"time"
 
 	"github.com/meshery/meshkit/logger"
 	"github.com/myntra/pipeline"
 	"github.com/sirupsen/logrus"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -86,6 +90,55 @@ func TestStartInformersExec_PrimesCache(t *testing.T) {
 	outData, ok := res.Data.(map[string]cache.Store)
 	if !ok || outData[widgetGVR.Resource] == nil {
 		t.Fatalf("Exec dropped the accumulated store map: got %#v", res.Data)
+	}
+}
+
+// TestStartInformersExec_UnlistableResource covers a resource the API server
+// refuses to list. Its cache never syncs, which must not keep Exec from handing
+// over the stores of the other resources.
+func TestStartInformersExec_UnlistableResource(t *testing.T) {
+	gadgetGVR := widgetGVR.GroupVersion().WithResource("gadgets")
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{widgetGVR: "WidgetList", gadgetGVR: "GadgetList"},
+		newWidget("w1"), newWidget("w2"),
+	)
+	forbidden := apierrors.NewForbidden(gadgetGVR.GroupResource(), "", errors.New("not allowed by the ClusterRole"))
+	client.PrependReactor("list", gadgetGVR.Resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, forbidden
+	})
+	client.PrependWatchReactor(gadgetGVR.Resource, func(k8stesting.Action) (bool, watch.Interface, error) {
+		return true, nil, forbidden
+	})
+
+	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, metav1.NamespaceAll, nil)
+	stores := map[string]cache.Store{
+		widgetGVR.Resource: factory.ForResource(widgetGVR).Informer().GetStore(),
+		gadgetGVR.Resource: factory.ForResource(gadgetGVR).Informer().GetStore(),
+	}
+	stopChan := make(chan struct{})
+	defer close(stopChan)
+
+	step := newStartInformersStep(stopChan, newTestLogger(t), factory)
+	step.timeout = 2 * time.Second
+
+	done := make(chan *pipeline.Result, 1)
+	go func() { done <- step.Exec(&pipeline.Request{Data: stores}) }()
+
+	select {
+	case res := <-done:
+		if res.Error != nil {
+			t.Fatalf("Exec returned error: %v", res.Error)
+		}
+		outData, ok := res.Data.(map[string]cache.Store)
+		if !ok {
+			t.Fatalf("Exec dropped the accumulated store map: got %#v", res.Data)
+		}
+		if got := len(outData[widgetGVR.Resource].List()); got != 2 {
+			t.Fatalf("widgets store holds %d objects, want 2", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Exec is still waiting for a cache that can't sync")
 	}
 }
 
