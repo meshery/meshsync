@@ -52,7 +52,7 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 
 - Built on `github.com/myntra/pipeline`. `pipeline.New(...)` constructs **fresh stages on every call** - it runs once at startup and again on every resync, so stages/steps must never be cached in package-level state (a shared stage would retain a shut-down informer factory and a closed stop channel from a prior run).
 - Three stages, run in order: **global-resource discovery**, **local-resource discovery** (both register one informer step per configured resource kind, skipping any kind excluded by `outputFiltration.ResourceSet`), then **StartInformers** (starts every registered informer against the given stop channel, then waits for their caches to sync, two minutes at most).
-- `internal/pipeline/step.go` defines the per-resource-kind informer registration step; `internal/pipeline/handlers.go` are the Add/Update/Delete event callbacks that convert an informer event into a `model.KubernetesResource`, wrap it in a `model.DiscoveredResource`, and hand it to the injected `discovery.EmitFunc`.
+- `internal/pipeline/step.go` defines the per-resource-kind informer registration step; `internal/pipeline/handlers.go` defines the Add/Update/Delete event callbacks. `UpdateFunc` compares `oldObj.GetResourceVersion()` and `obj.GetResourceVersion()` to suppress no-op informer resyncs, and `publishItem` checks `config.Events` (`ADDED`, `MODIFIED`, `DELETED`) and namespace filtration before converting an informer object into a `model.KubernetesResource`, wrapping it in a `model.DiscoveredResource`, and handing it to the injected `discovery.EmitFunc`.
 
 ## Config (`internal/config`)
 
@@ -82,9 +82,16 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 ## Output (`internal/output`)
 
 - `output.Writer` is the single interface consumed by the pipeline: `Write(obj model.KubernetesResource, evtype broker.EventType, config config.PipelineConfig) error`.
-- Implementations: `broker.go` (publishes to the MeshKit `broker.Handler`, i.e. NATS), `file.go` (writes a cluster snapshot via `internal/file`), `composite.go` (fans out to multiple writers - used when both broker and file output are needed).
-- `inmemory_deduplicator*.go` suppresses redundant republishes of unchanged resources; `processor.go` is the shared write-path plumbing.
-- `queue.go` / `metrics.go` (`QueuingWriter`, implementing `Writer` and `ShutdownableWriter`) wrap a downstream writer behind a bounded `client-go` `TypedRateLimitingInterface` workqueue with per-key `Add`/`Update` coalescing, never-drop `Delete` overflow semantics, rate-limited retries, and timeout-bounded `Shutdown(drain)` (unwired in PR 1 of [FD2](../design/fd2-rate-limited-work-queue.md)).
+- Implementations:
+  - `broker.go` (`BrokerWriter`): publishes a `broker.Message` (`ObjectType: broker.MeshSync`, `EventType`, and the full `model.KubernetesResource` as `Object`) to the MeshKit `broker.Handler` (i.e. NATS) on `config.PublishTo` (default `meshery.meshsync.core`).
+  - `file.go` (`FileWriter`): writes a cluster snapshot via `internal/file`.
+  - `composite.go` (`CompositeWriter`): fans out writes to multiple `output.Writer` instances (used in `file` output mode to write both the deduplicated snapshot YAML and, when `OutputExtendedFile` is enabled, the `-extended` all-events file; `broker` and `file` output modes in `pkg/lib/meshsync.Run` are mutually exclusive).
+- Deduplication and write-path plumbing:
+  - `content_deduplicator.go` (`ContentDeduplicatorWriter`): opt-in streaming wrapper on the `broker` output path enabled via `MESHSYNC_BROKER_CONTENT_DEDUP` (`config.EnvBrokerContentDedup`, off by default). It hashes the JSON-serialized `KubernetesResource` per `metadata.uid` (`sha256`), skips byte-identical `ADDED`/`MODIFIED` payloads, always forwards `DELETED` (evicting the UID), and persists across informer resyncs.
+  - `inmemory_deduplicator_streaming.go` (`InMemoryDeduplicatorStreamingWriter`): the active UID-keyed deduplicator on the `file` output path (constructed by `pkg/lib/meshsync.Run` in `file` mode, not used on the broker path). It writes each UID once upon first sight and drops subsequent writes for that UID so the snapshot file holds one manifest per resource.
+  - `inmemory_deduplicator.go` (`InMemoryDeduplicatorWriter`): an available, currently unused UID-keyed deduplicator with no production caller in `Run` (referenced only by its unit tests); it buffers the latest entry per UID in memory and writes on `Flush`.
+  - `processor.go` (`Processor`): shared `output.Writer` delegate wired into `meshsync.New`.
+  - `queue.go` / `metrics.go` (`QueuingWriter`, implementing `Writer` and `ShutdownableWriter`): bounded `client-go` `TypedRateLimitingInterface` workqueue wrapper with per-key `Add`/`Update` coalescing, never-drop `Delete` overflow semantics, rate-limited retries, and timeout-bounded `Shutdown(drain)` (unwired in PR 1 of [FD2](../design/fd2-rate-limited-work-queue.md)).
 
 ## Model (`pkg/model`)
 

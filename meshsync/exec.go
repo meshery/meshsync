@@ -47,6 +47,11 @@ const KB = 1024
 // correctness dependency: teardown unsubscribes the subject regardless.
 const execInputChannelBuffer = 256
 
+const (
+	execSessionPrefix         = "exec."
+	activeExecSessionsSubject = "active_sessions.exec"
+)
+
 // terminalSizeQueueAdapter adapts kubectl's term.TerminalSizeQueue to client-go's remotecommand.TerminalSizeQueue
 type terminalSizeQueueAdapter struct {
 	queue term.TerminalSizeQueue
@@ -92,7 +97,7 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 
 	var brokerErr error
 	for _, req := range reqs {
-		id := fmt.Sprintf("exec.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
+		id := execSessionID(req)
 		if bool(req.Stop) {
 			// Stop request: tear down the running session if any (no-op otherwise).
 			// The session's terminate() unsubscribes its input.<id> subject; the
@@ -118,7 +123,7 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 		}
 		h.logDebugf("Starting session")
 
-		err := h.Broker.Publish("active_sessions.exec", &broker.Message{
+		err := h.Broker.Publish(activeExecSessionsSubject, &broker.Message{
 			ObjectType: broker.ActiveExecObject,
 			Object:     h.getActiveChannels(),
 		})
@@ -136,10 +141,21 @@ func (h *Handler) processActiveExecRequest() error {
 
 	return nil
 }
+
+// execSessionID builds the per-request session key for an exec terminal,
+// matching logSessionID's format under execSessionPrefix so getActiveChannels
+// can distinguish exec sessions from log streams in Handler.sessions.
+func execSessionID(req model.ExecRequest) string {
+	return fmt.Sprintf("%s%s.%s.%s.%s", execSessionPrefix, req.Namespace, req.Name, req.Container, req.ID)
+}
+
 func (h *Handler) getActiveChannels() []*string {
 	ids := h.activeSessionIDs()
 	activeChannels := make([]*string, 0, len(ids))
 	for i := range ids {
+		if !strings.HasPrefix(ids[i], execSessionPrefix) {
+			continue
+		}
 		activeChannels = append(activeChannels, &ids[i])
 	}
 
@@ -163,7 +179,7 @@ func (h *Handler) streamChannelPool() {
 			}
 			return
 		}
-		err := h.Broker.Publish("active_sessions.exec", &broker.Message{
+		err := h.Broker.Publish(activeExecSessionsSubject, &broker.Message{
 			ObjectType: broker.ActiveExecObject,
 			Object:     h.getActiveChannels(),
 		})
