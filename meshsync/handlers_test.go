@@ -23,8 +23,10 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -979,5 +981,63 @@ func TestWatchCRDsNilLogAndNilConfigDoNotPanic(t *testing.T) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("runWatchLoop did not exit after stop signal")
+	}
+}
+
+func TestRunLifecycleAndChannelsNilLogDoNotPanic(t *testing.T) {
+	badPoolHandler := &Handler{
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop:   make(channels.ReSyncChannel),
+			channels.ReSync: make(channels.StopChannel),
+		},
+	}
+	if stopCh, resyncCh := badPoolHandler.getSystemChannels(); stopCh != nil || resyncCh != nil {
+		t.Fatalf("getSystemChannels() = (%v, %v), want (nil, nil)", stopCh, resyncCh)
+	}
+
+	stopCh := make(channels.StopChannel)
+	resyncCh := make(channels.ReSyncChannel)
+	restarted := make(chan struct{}, 1)
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), nil)
+
+	h := &Handler{
+		informer:         GetDynamicInformer(nil, client, func(*metav1.ListOptions) {}),
+		DebounceDuration: 10 * time.Millisecond,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop:   stopCh,
+			channels.ReSync: resyncCh,
+		},
+		DiscoveryStarter: func(ch chan struct{}) {
+			<-ch
+		},
+		InformerUpdater: func() error {
+			select {
+			case restarted <- struct{}{}:
+			default:
+			}
+			return ErrNilClient()
+		},
+	}
+
+	runDone := make(chan struct{})
+	go func() {
+		h.Run()
+		close(runDone)
+	}()
+
+	resyncCh <- struct{}{}
+	select {
+	case <-restarted:
+	case <-time.After(2 * time.Second):
+		close(stopCh)
+		<-runDone
+		t.Fatal("Run() did not trigger restartDiscovery after resync")
+	}
+
+	close(stopCh)
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run() did not exit after stop signal")
 	}
 }
