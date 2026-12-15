@@ -516,7 +516,7 @@ func TestQueuingWriter_DrainRetriesFailedEventDuringShutdown(t *testing.T) {
 
 	downstream := &fakeQueueDownstream{
 		writeFn: func(_ model.KubernetesResource, evtype broker.EventType, _ config.PipelineConfig) error {
-			if evtype == broker.Add && failedOnce.CompareAndSwap(false, true) {
+			if evtype == broker.Delete && failedOnce.CompareAndSwap(false, true) {
 				close(firstStarted)
 				<-releaseFirst
 				return errors.New("transient error during drain")
@@ -533,9 +533,9 @@ func TestQueuingWriter_DrainRetriesFailedEventDuringShutdown(t *testing.T) {
 	}, false)
 	cfg := testQueuePipelineConfig()
 
-	// Enqueue Add + Delete, begin Shutdown(true) while Add is in-flight and fails once; both must finish.
-	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "drain-retry", "1"), broker.Add, cfg))
-	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "drain-retry", "2"), broker.Delete, cfg))
+	// Enqueue Delete + recreate Add, begin Shutdown(true) while Delete is in-flight and fails once; both must finish.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "drain-retry", "1"), broker.Delete, cfg))
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "drain-retry", "2"), broker.Add, cfg))
 
 	qw.startWorkers()
 	<-firstStarted
@@ -546,7 +546,7 @@ func TestQueuingWriter_DrainRetriesFailedEventDuringShutdown(t *testing.T) {
 		qw.Shutdown(true)
 	}()
 
-	// Wait until Shutdown(true) has closed admission, then verify new writes are rejected before letting Add fail.
+	// Wait until Shutdown(true) has closed admission, then verify new writes are rejected before letting Delete fail.
 	require.Eventually(t, func() bool {
 		qw.mu.Lock()
 		closed := qw.closed
@@ -567,8 +567,8 @@ func TestQueuingWriter_DrainRetriesFailedEventDuringShutdown(t *testing.T) {
 
 	writes := downstream.snapshot()
 	require.Len(t, writes, 2)
-	assert.Equal(t, broker.Add, writes[0].evtype)
-	assert.Equal(t, broker.Delete, writes[1].evtype)
+	assert.Equal(t, broker.Delete, writes[0].evtype)
+	assert.Equal(t, broker.Add, writes[1].evtype)
 }
 
 func TestQueuingWriter_DrainWaitsForDelayedRetry(t *testing.T) {
@@ -811,7 +811,59 @@ func TestQueuingWriter_PopNextEventHonorsDrainDeadlineBeforeForcedStop(t *testin
 	qw.drainDeadline = time.Now().Add(-time.Millisecond)
 	qw.mu.Unlock()
 
-	ev, _, stopped, _ := qw.popNextEvent(queuedKeyFor(res))
+	ev, _, stopped := qw.popNextEvent(queuedKeyFor(res))
 	assert.True(t, stopped)
 	assert.Nil(t, ev)
+}
+
+func TestQueuingWriter_FailedAddDoesNotBlockDeleteAcceptedDuringBackoff(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	firstFailed := make(chan struct{})
+	var firstFailOnce sync.Once
+
+	// Downstream permanently rejects Add but accepts Delete.
+	downstream := &fakeQueueDownstream{
+		writeFn: func(_ model.KubernetesResource, evtype broker.EventType, _ config.PipelineConfig) error {
+			if evtype == broker.Add {
+				firstFailOnce.Do(func() { close(firstFailed) })
+				return errors.New("permanent add rejection")
+			}
+			return nil
+		},
+	}
+
+	qw := NewQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount:  1,
+		QueueSize:    10,
+		DrainTimeout: time.Second,
+		RateLimiter:  workqueue.NewTypedItemExponentialFailureRateLimiter[queuedKey](40*time.Millisecond, 40*time.Millisecond),
+	})
+	cfg := testQueuePipelineConfig()
+
+	// Let Add fail and enter its backoff window, then enqueue Delete during backoff:
+	// when Add retries and fails again, it must be dropped because Delete has seq > ev.seq.
+	addRes := queueTestResource("v1", testQueueKindPod, "default", "backoff-doomed", "1")
+	require.NoError(t, qw.Write(addRes, broker.Add, cfg))
+	<-firstFailed
+
+	// Wait until the failed Add has been restored with an active retryAfter backoff window.
+	key := queuedKeyFor(addRes)
+	require.Eventually(t, func() bool {
+		qw.mu.Lock()
+		st := qw.pending[key]
+		inBackoff := st != nil && !st.retryAfter.IsZero()
+		qw.mu.Unlock()
+		return inBackoff
+	}, time.Second, time.Millisecond)
+
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "backoff-doomed", "2"), broker.Delete, cfg))
+
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 1)
+	assert.Equal(t, broker.Delete, writes[0].evtype)
+	assert.Equal(t, "backoff-doomed", writes[0].obj.KubernetesResourceMeta.Name)
+	assert.Equal(t, "2", writes[0].obj.KubernetesResourceMeta.ResourceVersion)
 }

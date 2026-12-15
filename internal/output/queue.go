@@ -371,7 +371,7 @@ func (w *QueuingWriter) processNextItem() bool {
 	defer w.queue.Done(key)
 
 	for {
-		ev, isDelete, stopped, dispatchSeq := w.popNextEvent(key)
+		ev, isDelete, stopped := w.popNextEvent(key)
 		if stopped {
 			return false
 		}
@@ -384,7 +384,7 @@ func (w *QueuingWriter) processNextItem() bool {
 				"meshsync: queued write failed for %s/%s (%s, %s), will retry: %v",
 				key.namespace, key.name, key.kind, ev.evtype, err,
 			)
-			w.finishFailedEvent(key, ev, isDelete, dispatchSeq)
+			w.finishFailedEvent(key, ev, isDelete)
 			return true
 		}
 
@@ -400,22 +400,22 @@ func (w *QueuingWriter) processNextItem() bool {
 // never observes an empty pending map while an event is actively being written.
 // If the key is still within its retryAfter backoff window, popNextEvent leaves
 // all pending events untouched so an early dirty wakeup cannot bypass backoff.
-func (w *QueuingWriter) popNextEvent(key queuedKey) (*queuedEvent, bool, bool, uint64) {
+func (w *QueuingWriter) popNextEvent(key queuedKey) (*queuedEvent, bool, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	if w.isStoppedLocked() {
-		return nil, false, true, 0
+		return nil, false, true
 	}
 
 	st := w.pending[key]
 	if st == nil {
-		return nil, false, false, 0
+		return nil, false, false
 	}
 
 	if !st.retryAfter.IsZero() {
 		if time.Now().Before(st.retryAfter) {
-			return nil, false, false, 0
+			return nil, false, false
 		}
 		st.retryAfter = time.Time{}
 	}
@@ -430,7 +430,7 @@ func (w *QueuingWriter) popNextEvent(key queuedKey) (*queuedEvent, bool, bool, u
 		w.inFlight++
 	}
 
-	return ev, isDelete, false, w.seq
+	return ev, isDelete, false
 }
 
 func takeEarliestEvent(st *keyState) (*queuedEvent, bool) {
@@ -451,15 +451,15 @@ func takeEarliestEvent(st *keyState) (*queuedEvent, bool) {
 // unless forcedStop or drainDeadline has been reached.
 //
 // Two load-bearing rules:
-//   - A failed Add/Update is dropped if a Delete for the same key arrived while
-//     that write was in flight (seq > dispatchSeq), so a persistently failing
-//     upsert can never block a subsequent Delete. If the Delete was already
-//     pending before dispatch (seq <= dispatchSeq) and nothing superseded the
-//     upsert during the call, the upsert is still retried.
+//   - A failed Add/Update is dropped if any pending Delete for the same key has
+//     seq > ev.seq (whether that Delete arrived while queued, in flight, or
+//     during retry backoff), so a persistently failing upsert can never block a
+//     subsequent Delete. A Delete with seq < ev.seq belongs to an earlier UID
+//     lifetime and does not supersede the upsert.
 //   - Retries record st.retryAfter before calling queue.AddAfter(key, delay) so
 //     an early dirty wakeup from a concurrent same-key Write cannot bypass the
 //     rate limiter's backoff delay.
-func (w *QueuingWriter) finishFailedEvent(key queuedKey, ev *queuedEvent, isDelete bool, dispatchSeq uint64) {
+func (w *QueuingWriter) finishFailedEvent(key queuedKey, ev *queuedEvent, isDelete bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
@@ -470,9 +470,9 @@ func (w *QueuingWriter) finishFailedEvent(key queuedKey, ev *queuedEvent, isDele
 	}
 
 	st := w.pending[key]
-	if !isDelete && st != nil && st.hasDeleteAfter(dispatchSeq) {
-		// Superseded by a Delete accepted while this upsert was in flight: drop
-		// the failed upsert, reset backoff, and ensure the pending Delete runs.
+	if !isDelete && st != nil && st.hasDeleteAfter(ev.seq) {
+		// Superseded by a newer Delete for this key: drop the failed upsert,
+		// reset backoff, and ensure the pending Delete runs.
 		st.retryAfter = time.Time{}
 		w.queue.Forget(key)
 		w.queue.Add(key)
