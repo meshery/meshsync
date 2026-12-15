@@ -27,6 +27,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -984,6 +985,39 @@ func TestWatchCRDsNilLogAndNilConfigDoNotPanic(t *testing.T) {
 	}
 }
 
+func assertRunResyncAndStop(t *testing.T, h *Handler, stopCh channels.StopChannel, resyncCh channels.ReSyncChannel, restarted <-chan struct{}) {
+	t.Helper()
+
+	runDone := make(chan struct{})
+	go func() {
+		h.Run()
+		close(runDone)
+	}()
+
+	select {
+	case resyncCh <- struct{}{}:
+	case <-runDone:
+		t.Fatal("Run() exited before receiving resync")
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run() did not receive resync")
+	}
+
+	select {
+	case <-restarted:
+	case <-time.After(2 * time.Second):
+		close(stopCh)
+		<-runDone
+		t.Fatal("Run() did not trigger restartDiscovery after resync")
+	}
+
+	close(stopCh)
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run() did not exit after stop signal")
+	}
+}
+
 func TestRunLifecycleAndChannelsNilLogDoNotPanic(t *testing.T) {
 	badPoolHandler := &Handler{
 		channelPool: map[string]channels.GenericChannel{
@@ -1001,6 +1035,7 @@ func TestRunLifecycleAndChannelsNilLogDoNotPanic(t *testing.T) {
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), nil)
 
 	h := &Handler{
+		kubeClient:       &mesherykube.Client{RestConfig: rest.Config{Host: "https://localhost:6443"}},
 		informer:         GetDynamicInformer(nil, client, func(*metav1.ListOptions) {}),
 		DebounceDuration: 10 * time.Millisecond,
 		channelPool: map[string]channels.GenericChannel{
@@ -1019,25 +1054,9 @@ func TestRunLifecycleAndChannelsNilLogDoNotPanic(t *testing.T) {
 		},
 	}
 
-	runDone := make(chan struct{})
-	go func() {
-		h.Run()
-		close(runDone)
-	}()
-
-	resyncCh <- struct{}{}
-	select {
-	case <-restarted:
-	case <-time.After(2 * time.Second):
-		close(stopCh)
-		<-runDone
-		t.Fatal("Run() did not trigger restartDiscovery after resync")
+	if err := h.UpdateInformer(); err != nil {
+		t.Fatalf("UpdateInformer() error = %v", err)
 	}
 
-	close(stopCh)
-	select {
-	case <-runDone:
-	case <-time.After(2 * time.Second):
-		t.Fatal("Run() did not exit after stop signal")
-	}
+	assertRunResyncAndStop(t, h, stopCh, resyncCh, restarted)
 }
