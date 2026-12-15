@@ -1,6 +1,7 @@
 package output
 
 import (
+	"slices"
 	"sync"
 	"time"
 
@@ -105,13 +106,17 @@ type queuedEvent struct {
 	seq    uint64
 }
 
-// keyState holds at most one pending Delete and one latest Add/Update for a
-// single resource key. Keeping them in separate slots with monotonic sequence
-// numbers ensures rapid updates coalesce (latest wins) while a Delete is never
-// overwritten by a quick recreate or an Add/Delete pair before drain.
+// keyState retains every accepted Delete for a key in ascending sequence order
+// alongside a single latest Add/Update slot. This lets rapid updates coalesce
+// (latest wins) while ensuring no accepted Delete — including across multiple
+// UID lifetimes of the same namespace/name — is overwritten or dropped.
 type keyState struct {
-	pendingDelete *queuedEvent
-	latestUpsert  *queuedEvent
+	pendingDeletes []*queuedEvent
+	latestUpsert   *queuedEvent
+}
+
+func (s *keyState) empty() bool {
+	return len(s.pendingDeletes) == 0 && s.latestUpsert == nil
 }
 
 // QueuingWriter wraps an output.Writer behind a bounded, rate-limited
@@ -124,12 +129,14 @@ type QueuingWriter struct {
 	metrics QueueMetrics
 	queue   workqueue.TypedRateLimitingInterface[queuedKey]
 
-	mu        sync.Mutex
-	pending   map[queuedKey]*keyState
-	seq       uint64
-	dropCount uint64
-	closed    bool
-	slotFreed chan struct{}
+	mu           sync.Mutex
+	pending      map[queuedKey]*keyState
+	inFlight     int
+	seq          uint64
+	dropCount    uint64
+	closed       bool // admission closed: Write returns ErrQueueClosed
+	forcedStop   bool // hard stop: workers stop dispatching further writes and retries
+	stateChanged chan struct{}
 
 	workersWg    sync.WaitGroup
 	shutdownOnce sync.Once
@@ -157,13 +164,13 @@ func newQueuingWriter(real Writer, log logger.Handler, cfg QueueConfig, startWor
 	)
 
 	w := &QueuingWriter{
-		real:      real,
-		log:       log,
-		cfg:       normalized,
-		metrics:   normalized.Metrics,
-		queue:     q,
-		pending:   make(map[queuedKey]*keyState),
-		slotFreed: make(chan struct{}),
+		real:         real,
+		log:          log,
+		cfg:          normalized,
+		metrics:      normalized.Metrics,
+		queue:        q,
+		pending:      make(map[queuedKey]*keyState),
+		stateChanged: make(chan struct{}),
 	}
 
 	if startWorkers {
@@ -261,7 +268,7 @@ func (w *QueuingWriter) waitForDeleteSlotLocked(key queuedKey) error {
 		if _, exists := w.pending[key]; exists {
 			return nil
 		}
-		ch := w.slotFreed
+		ch := w.stateChanged
 		w.mu.Unlock()
 
 		select {
@@ -307,7 +314,7 @@ func (w *QueuingWriter) storeAndAddLocked(
 	}
 
 	if evtype == broker.Delete {
-		st.pendingDelete = ev
+		st.pendingDeletes = append(st.pendingDeletes, ev)
 	} else {
 		st.latestUpsert = ev
 	}
@@ -315,9 +322,9 @@ func (w *QueuingWriter) storeAndAddLocked(
 	w.queue.Add(key)
 }
 
-func (w *QueuingWriter) notifySlotFreedLocked() {
-	close(w.slotFreed)
-	w.slotFreed = make(chan struct{})
+func (w *QueuingWriter) notifyStateChangedLocked() {
+	close(w.stateChanged)
+	w.stateChanged = make(chan struct{})
 }
 
 func (w *QueuingWriter) runWorker() {
@@ -333,7 +340,10 @@ func (w *QueuingWriter) processNextItem() bool {
 	defer w.queue.Done(key)
 
 	for {
-		ev, isDelete := w.popNextEvent(key)
+		ev, isDelete, stopped := w.popNextEvent(key)
+		if stopped {
+			return false
+		}
 		if ev == nil {
 			return true
 		}
@@ -343,58 +353,68 @@ func (w *QueuingWriter) processNextItem() bool {
 				"meshsync: queued write failed for %s/%s (%s, %s), will retry: %v",
 				key.namespace, key.name, key.kind, ev.evtype, err,
 			)
-			w.restoreFailedEvent(key, ev, isDelete)
+			w.finishFailedEvent(key, ev, isDelete)
 			return true
 		}
 
 		w.queue.Forget(key)
-		if !w.hasPending(key) {
+		if !w.finishSucceededEvent(key) {
 			return true
 		}
 	}
 }
 
 // popNextEvent removes and returns the chronologically earliest pending event
-// for key. When both a Delete and an Add/Update are queued for the same key,
-// comparing their sequence numbers preserves the true order (Add then Delete,
-// or Delete then recreate Add).
-func (w *QueuingWriter) popNextEvent(key queuedKey) (*queuedEvent, bool) {
+// for key while incrementing inFlight under the same lock so Shutdown(true)
+// never observes an empty pending map while an event is actively being written.
+func (w *QueuingWriter) popNextEvent(key queuedKey) (*queuedEvent, bool, bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
+	if w.forcedStop {
+		return nil, false, true
+	}
+
 	st := w.pending[key]
 	if st == nil {
-		return nil, false
+		return nil, false, false
 	}
 
 	var ev *queuedEvent
 	var isDelete bool
 
-	if st.pendingDelete != nil && (st.latestUpsert == nil || st.pendingDelete.seq < st.latestUpsert.seq) {
-		ev = st.pendingDelete
-		st.pendingDelete = nil
+	if len(st.pendingDeletes) > 0 && (st.latestUpsert == nil || st.pendingDeletes[0].seq < st.latestUpsert.seq) {
+		ev = st.pendingDeletes[0]
+		st.pendingDeletes = st.pendingDeletes[1:]
 		isDelete = true
 	} else if st.latestUpsert != nil {
 		ev = st.latestUpsert
 		st.latestUpsert = nil
 	}
 
-	if st.pendingDelete == nil && st.latestUpsert == nil {
+	if st.empty() {
 		delete(w.pending, key)
-		w.notifySlotFreedLocked()
+		w.notifyStateChangedLocked()
 	}
 
-	return ev, isDelete
+	if ev != nil {
+		w.inFlight++
+	}
+
+	return ev, isDelete, false
 }
 
-// restoreFailedEvent puts a failed event back into its slot only when no newer
-// event has already replaced that slot while real.Write was in flight, then
-// schedules a rate-limited retry.
-func (w *QueuingWriter) restoreFailedEvent(key queuedKey, ev *queuedEvent, isDelete bool) {
+// finishFailedEvent restores a failed event and schedules a rate-limited retry
+// unless forcedStop has already been triggered (admission closure alone keeps
+// accepted events retryable during Shutdown(true)). Delete events are restored
+// in their original sequence position so no accepted Delete is ever discarded.
+func (w *QueuingWriter) finishFailedEvent(key queuedKey, ev *queuedEvent, isDelete bool) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.closed {
+	w.inFlight--
+	if w.forcedStop {
+		w.notifyStateChangedLocked()
 		return
 	}
 
@@ -405,26 +425,50 @@ func (w *QueuingWriter) restoreFailedEvent(key queuedKey, ev *queuedEvent, isDel
 	}
 
 	if isDelete {
-		if st.pendingDelete == nil {
-			st.pendingDelete = ev
-		}
+		insertDeleteBySeq(st, ev)
 	} else if st.latestUpsert == nil {
 		st.latestUpsert = ev
 	}
 
 	w.queue.AddRateLimited(key)
+	w.notifyStateChangedLocked()
 }
 
-func (w *QueuingWriter) hasPending(key queuedKey) bool {
+func insertDeleteBySeq(st *keyState, ev *queuedEvent) {
+	idx, _ := slices.BinarySearchFunc(st.pendingDeletes, ev.seq, func(item *queuedEvent, target uint64) int {
+		if item.seq < target {
+			return -1
+		}
+		if item.seq > target {
+			return 1
+		}
+		return 0
+	})
+	st.pendingDeletes = slices.Insert(st.pendingDeletes, idx, ev)
+}
+
+// finishSucceededEvent marks the in-flight write complete and returns true if
+// another event for key should be drained immediately before releasing the key.
+func (w *QueuingWriter) finishSucceededEvent(key queuedKey) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+
+	w.inFlight--
+	w.notifyStateChangedLocked()
+
+	if w.forcedStop {
+		return false
+	}
 	return w.pending[key] != nil
 }
 
-// Shutdown stops accepting new writes and shuts down the underlying workqueue.
-// When drain is true it waits for in-flight workers up to cfg.DrainTimeout; if
-// a downstream write remains wedged past the timeout, Shutdown forces an
-// immediate queue stop and returns so teardown never hangs indefinitely.
+// Shutdown stops accepting new writes and shuts down the worker pool.
+//
+// When drain is true, Shutdown keeps the underlying workqueue open up to
+// cfg.DrainTimeout so both already-queued items and delayed retries can finish.
+// Once all accepted work finishes — or if DrainTimeout expires — forcedStop is
+// set so no further queued work is dispatched and ShutDown() closes client-go's
+// internal delaying loop and heartbeat ticker cleanly.
 func (w *QueuingWriter) Shutdown(drain bool) {
 	if w == nil {
 		return
@@ -433,32 +477,70 @@ func (w *QueuingWriter) Shutdown(drain bool) {
 	w.shutdownOnce.Do(func() {
 		w.mu.Lock()
 		w.closed = true
-		w.notifySlotFreedLocked()
+		if !drain {
+			w.forcedStop = true
+		}
+		w.notifyStateChangedLocked()
 		w.mu.Unlock()
 
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			if drain {
-				w.queue.ShutDownWithDrain()
-			}
-			// client-go's delayingType only closes its internal waitingLoop
-			// stopCh and heartbeat ticker in ShutDown(), not ShutDownWithDrain(),
-			// so always invoke ShutDown() to avoid leaking a goroutine per run.
-			w.queue.ShutDown()
-			w.workersWg.Wait()
-		}()
+		timedOut := false
+		if drain {
+			timedOut = !w.waitForDrain()
+		}
 
-		timer := time.NewTimer(w.cfg.DrainTimeout)
-		defer timer.Stop()
+		w.mu.Lock()
+		w.forcedStop = true
+		w.notifyStateChangedLocked()
+		w.mu.Unlock()
+
+		// Always call ShutDown() so client-go's delayingType closes its
+		// waitingLoop goroutine and heartbeat ticker without leaking.
+		w.queue.ShutDown()
+
+		if timedOut {
+			w.logWarnf("meshsync: output work queue shutdown timed out after %s; forcing stop", w.cfg.DrainTimeout)
+			return
+		}
+
+		w.waitForWorkers()
+	})
+}
+
+func (w *QueuingWriter) waitForDrain() bool {
+	timer := time.NewTimer(w.cfg.DrainTimeout)
+	defer timer.Stop()
+
+	w.mu.Lock()
+	for len(w.pending) > 0 || w.inFlight > 0 {
+		ch := w.stateChanged
+		w.mu.Unlock()
 
 		select {
-		case <-done:
+		case <-ch:
+			w.mu.Lock()
 		case <-timer.C:
-			w.logWarnf("meshsync: output work queue shutdown timed out after %s; forcing stop", w.cfg.DrainTimeout)
-			w.queue.ShutDown()
+			return false
 		}
-	})
+	}
+	w.mu.Unlock()
+	return true
+}
+
+func (w *QueuingWriter) waitForWorkers() {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		w.workersWg.Wait()
+	}()
+
+	timer := time.NewTimer(w.cfg.DrainTimeout)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+	case <-timer.C:
+		w.logWarnf("meshsync: timed out waiting for output workers to exit after %s", w.cfg.DrainTimeout)
+	}
 }
 
 func (w *QueuingWriter) logWarnf(format string, args ...any) {
