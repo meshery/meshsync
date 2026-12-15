@@ -21,8 +21,10 @@ const (
 	// goroutines draining queued discovery events.
 	DefaultQueueWorkerCount = 4
 
-	// DefaultQueueSize is the default maximum number of distinct pending keys
-	// buffered before Add/Update events are dropped under backpressure.
+	// DefaultQueueSize is the default soft cap on distinct pending keys used to
+	// bound Add/Update admission under backpressure. Because Delete events are
+	// never dropped, retained Deletes (across keys or repeated UID lifetimes of
+	// the same key during a sustained outage) can exceed QueueSize.
 	DefaultQueueSize = 2000
 
 	// DefaultQueueDrainTimeout bounds Shutdown(true) so a wedged downstream
@@ -215,7 +217,9 @@ func (w *QueuingWriter) startWorkers() {
 //   - DELETE events are NEVER dropped: a lost delete causes permanent state
 //     divergence in Meshery Server. At capacity, a new DELETE waits up to
 //     DeleteBlockTimeout for a slot to open and is accepted anyway if the
-//     timeout expires.
+//     timeout expires. Consequently, QueueSize bounds Add/Update memory only;
+//     retained Delete payloads are intentionally unbounded during a sustained
+//     outage rather than dropped.
 func (w *QueuingWriter) Write(
 	obj model.KubernetesResource,
 	evtype broker.EventType,
@@ -414,7 +418,8 @@ func (w *QueuingWriter) popNextEvent(key queuedKey) (*queuedEvent, bool, bool) {
 	}
 
 	if !st.retryAfter.IsZero() {
-		if time.Now().Before(st.retryAfter) {
+		if remaining := time.Until(st.retryAfter); remaining > 0 {
+			w.queue.AddAfter(key, remaining)
 			return nil, false, false
 		}
 		st.retryAfter = time.Time{}
