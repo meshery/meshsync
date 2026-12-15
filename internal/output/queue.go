@@ -107,16 +107,27 @@ type queuedEvent struct {
 }
 
 // keyState retains every accepted Delete for a key in ascending sequence order
-// alongside a single latest Add/Update slot. This lets rapid updates coalesce
-// (latest wins) while ensuring no accepted Delete — including across multiple
-// UID lifetimes of the same namespace/name — is overwritten or dropped.
+// alongside a single latest Add/Update slot and an optional retryAfter gate.
+// Rapid updates coalesce (latest wins), every accepted Delete stays deliverable
+// across UID lifetimes, and retryAfter prevents same-key dirty wakeups from
+// defeating rate-limiter backoff.
 type keyState struct {
 	pendingDeletes []*queuedEvent
 	latestUpsert   *queuedEvent
+	retryAfter     time.Time
 }
 
 func (s *keyState) empty() bool {
 	return len(s.pendingDeletes) == 0 && s.latestUpsert == nil
+}
+
+func (s *keyState) hasDeleteAfter(seq uint64) bool {
+	for _, d := range s.pendingDeletes {
+		if d.seq > seq {
+			return true
+		}
+	}
+	return false
 }
 
 // QueuingWriter wraps an output.Writer behind a bounded, rate-limited
@@ -129,14 +140,15 @@ type QueuingWriter struct {
 	metrics QueueMetrics
 	queue   workqueue.TypedRateLimitingInterface[queuedKey]
 
-	mu           sync.Mutex
-	pending      map[queuedKey]*keyState
-	inFlight     int
-	seq          uint64
-	dropCount    uint64
-	closed       bool // admission closed: Write returns ErrQueueClosed
-	forcedStop   bool // hard stop: workers stop dispatching further writes and retries
-	stateChanged chan struct{}
+	mu            sync.Mutex
+	pending       map[queuedKey]*keyState
+	inFlight      int
+	seq           uint64
+	dropCount     uint64
+	closed        bool      // admission closed: Write returns ErrQueueClosed
+	forcedStop    bool      // hard stop: workers stop dispatching further writes and retries
+	drainDeadline time.Time // single absolute deadline shared by drain, workers, and cleanup
+	stateChanged  chan struct{}
 
 	workersWg    sync.WaitGroup
 	shutdownOnce sync.Once
@@ -258,8 +270,9 @@ func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.Event
 }
 
 // waitForDeleteSlotLocked waits up to DeleteBlockTimeout for queue capacity to
-// open while w.mu is released across the select. On timeout it logs a warning
-// and returns nil so the Delete is still enqueued rather than dropped.
+// open while w.mu is released across the select. On timeout it rechecks whether
+// the key became pending before logging a warning and returning nil so the
+// Delete is still enqueued rather than dropped.
 func (w *QueuingWriter) waitForDeleteSlotLocked(key queuedKey) error {
 	timer := time.NewTimer(w.cfg.DeleteBlockTimeout)
 	defer timer.Stop()
@@ -278,6 +291,9 @@ func (w *QueuingWriter) waitForDeleteSlotLocked(key queuedKey) error {
 			w.mu.Lock()
 			if w.closed {
 				return ErrQueueClosed()
+			}
+			if _, exists := w.pending[key]; exists || len(w.pending) < w.cfg.QueueSize {
+				return nil
 			}
 			w.logWarnf(
 				"meshsync: output work queue still full after %s while waiting to enqueue DELETE for %s/%s (%s); accepting delete anyway",
@@ -308,9 +324,11 @@ func (w *QueuingWriter) storeAndAddLocked(
 	}
 
 	st := w.pending[key]
+	created := false
 	if st == nil {
 		st = &keyState{}
 		w.pending[key] = st
+		created = true
 	}
 
 	if evtype == broker.Delete {
@@ -319,12 +337,25 @@ func (w *QueuingWriter) storeAndAddLocked(
 		st.latestUpsert = ev
 	}
 
-	w.queue.Add(key)
+	if created {
+		// Wake other Delete waiters for this same key now that it exists in pending.
+		w.notifyStateChangedLocked()
+	}
+
+	// Only mark the key ready immediately when it is not currently backing off;
+	// an active retryAfter already has a delayed wakeup scheduled in workqueue.
+	if st.retryAfter.IsZero() || !time.Now().Before(st.retryAfter) {
+		w.queue.Add(key)
+	}
 }
 
 func (w *QueuingWriter) notifyStateChangedLocked() {
 	close(w.stateChanged)
 	w.stateChanged = make(chan struct{})
+}
+
+func (w *QueuingWriter) isStoppedLocked() bool {
+	return w.forcedStop || (!w.drainDeadline.IsZero() && !time.Now().Before(w.drainDeadline))
 }
 
 func (w *QueuingWriter) runWorker() {
@@ -340,7 +371,7 @@ func (w *QueuingWriter) processNextItem() bool {
 	defer w.queue.Done(key)
 
 	for {
-		ev, isDelete, stopped := w.popNextEvent(key)
+		ev, isDelete, stopped, dispatchSeq := w.popNextEvent(key)
 		if stopped {
 			return false
 		}
@@ -353,7 +384,7 @@ func (w *QueuingWriter) processNextItem() bool {
 				"meshsync: queued write failed for %s/%s (%s, %s), will retry: %v",
 				key.namespace, key.name, key.kind, ev.evtype, err,
 			)
-			w.finishFailedEvent(key, ev, isDelete)
+			w.finishFailedEvent(key, ev, isDelete, dispatchSeq)
 			return true
 		}
 
@@ -367,31 +398,29 @@ func (w *QueuingWriter) processNextItem() bool {
 // popNextEvent removes and returns the chronologically earliest pending event
 // for key while incrementing inFlight under the same lock so Shutdown(true)
 // never observes an empty pending map while an event is actively being written.
-func (w *QueuingWriter) popNextEvent(key queuedKey) (*queuedEvent, bool, bool) {
+// If the key is still within its retryAfter backoff window, popNextEvent leaves
+// all pending events untouched so an early dirty wakeup cannot bypass backoff.
+func (w *QueuingWriter) popNextEvent(key queuedKey) (*queuedEvent, bool, bool, uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.forcedStop {
-		return nil, false, true
+	if w.isStoppedLocked() {
+		return nil, false, true, 0
 	}
 
 	st := w.pending[key]
 	if st == nil {
-		return nil, false, false
+		return nil, false, false, 0
 	}
 
-	var ev *queuedEvent
-	var isDelete bool
-
-	if len(st.pendingDeletes) > 0 && (st.latestUpsert == nil || st.pendingDeletes[0].seq < st.latestUpsert.seq) {
-		ev = st.pendingDeletes[0]
-		st.pendingDeletes = st.pendingDeletes[1:]
-		isDelete = true
-	} else if st.latestUpsert != nil {
-		ev = st.latestUpsert
-		st.latestUpsert = nil
+	if !st.retryAfter.IsZero() {
+		if time.Now().Before(st.retryAfter) {
+			return nil, false, false, 0
+		}
+		st.retryAfter = time.Time{}
 	}
 
+	ev, isDelete := takeEarliestEvent(st)
 	if st.empty() {
 		delete(w.pending, key)
 		w.notifyStateChangedLocked()
@@ -401,24 +430,56 @@ func (w *QueuingWriter) popNextEvent(key queuedKey) (*queuedEvent, bool, bool) {
 		w.inFlight++
 	}
 
-	return ev, isDelete, false
+	return ev, isDelete, false, w.seq
+}
+
+func takeEarliestEvent(st *keyState) (*queuedEvent, bool) {
+	if len(st.pendingDeletes) > 0 && (st.latestUpsert == nil || st.pendingDeletes[0].seq < st.latestUpsert.seq) {
+		ev := st.pendingDeletes[0]
+		st.pendingDeletes = st.pendingDeletes[1:]
+		return ev, true
+	}
+	if st.latestUpsert != nil {
+		ev := st.latestUpsert
+		st.latestUpsert = nil
+		return ev, false
+	}
+	return nil, false
 }
 
 // finishFailedEvent restores a failed event and schedules a rate-limited retry
-// unless forcedStop has already been triggered (admission closure alone keeps
-// accepted events retryable during Shutdown(true)). Delete events are restored
-// in their original sequence position so no accepted Delete is ever discarded.
-func (w *QueuingWriter) finishFailedEvent(key queuedKey, ev *queuedEvent, isDelete bool) {
+// unless forcedStop or drainDeadline has been reached.
+//
+// Two load-bearing rules:
+//   - A failed Add/Update is dropped if a Delete for the same key arrived while
+//     that write was in flight (seq > dispatchSeq), so a persistently failing
+//     upsert can never block a subsequent Delete. If the Delete was already
+//     pending before dispatch (seq <= dispatchSeq) and nothing superseded the
+//     upsert during the call, the upsert is still retried.
+//   - Retries record st.retryAfter before calling queue.AddAfter(key, delay) so
+//     an early dirty wakeup from a concurrent same-key Write cannot bypass the
+//     rate limiter's backoff delay.
+func (w *QueuingWriter) finishFailedEvent(key queuedKey, ev *queuedEvent, isDelete bool, dispatchSeq uint64) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
 	w.inFlight--
-	if w.forcedStop {
+	if w.isStoppedLocked() {
 		w.notifyStateChangedLocked()
 		return
 	}
 
 	st := w.pending[key]
+	if !isDelete && st != nil && st.hasDeleteAfter(dispatchSeq) {
+		// Superseded by a Delete accepted while this upsert was in flight: drop
+		// the failed upsert, reset backoff, and ensure the pending Delete runs.
+		st.retryAfter = time.Time{}
+		w.queue.Forget(key)
+		w.queue.Add(key)
+		w.notifyStateChangedLocked()
+		return
+	}
+
 	if st == nil {
 		st = &keyState{}
 		w.pending[key] = st
@@ -430,7 +491,9 @@ func (w *QueuingWriter) finishFailedEvent(key queuedKey, ev *queuedEvent, isDele
 		st.latestUpsert = ev
 	}
 
-	w.queue.AddRateLimited(key)
+	delay := w.cfg.RateLimiter.When(key)
+	st.retryAfter = time.Now().Add(delay)
+	w.queue.AddAfter(key, delay)
 	w.notifyStateChangedLocked()
 }
 
@@ -456,7 +519,7 @@ func (w *QueuingWriter) finishSucceededEvent(key queuedKey) bool {
 	w.inFlight--
 	w.notifyStateChangedLocked()
 
-	if w.forcedStop {
+	if w.isStoppedLocked() {
 		return false
 	}
 	return w.pending[key] != nil
@@ -464,20 +527,25 @@ func (w *QueuingWriter) finishSucceededEvent(key queuedKey) bool {
 
 // Shutdown stops accepting new writes and shuts down the worker pool.
 //
-// When drain is true, Shutdown keeps the underlying workqueue open up to
-// cfg.DrainTimeout so both already-queued items and delayed retries can finish.
-// Once all accepted work finishes — or if DrainTimeout expires — forcedStop is
-// set so no further queued work is dispatched and ShutDown() closes client-go's
-// internal delaying loop and heartbeat ticker cleanly.
+// When drain is true, Shutdown records a single absolute deadline
+// (now + cfg.DrainTimeout) shared across draining, worker event claiming, and
+// worker exit cleanup. While before the deadline, already-accepted items and
+// delayed retries continue draining. Once everything drains — or the deadline
+// expires — forcedStop is set and ShutDown() closes client-go's delaying loop
+// and heartbeat ticker cleanly.
 func (w *QueuingWriter) Shutdown(drain bool) {
 	if w == nil {
 		return
 	}
 
 	w.shutdownOnce.Do(func() {
+		deadline := time.Now().Add(w.cfg.DrainTimeout)
+
 		w.mu.Lock()
 		w.closed = true
-		if !drain {
+		if drain {
+			w.drainDeadline = deadline
+		} else {
 			w.forcedStop = true
 		}
 		w.notifyStateChangedLocked()
@@ -485,7 +553,7 @@ func (w *QueuingWriter) Shutdown(drain bool) {
 
 		timedOut := false
 		if drain {
-			timedOut = !w.waitForDrain()
+			timedOut = !w.waitForDrain(deadline)
 		}
 
 		w.mu.Lock()
@@ -502,12 +570,20 @@ func (w *QueuingWriter) Shutdown(drain bool) {
 			return
 		}
 
-		w.waitForWorkers()
+		w.waitForWorkers(deadline)
 	})
 }
 
-func (w *QueuingWriter) waitForDrain() bool {
-	timer := time.NewTimer(w.cfg.DrainTimeout)
+func (w *QueuingWriter) waitForDrain(deadline time.Time) bool {
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		w.mu.Lock()
+		drained := len(w.pending) == 0 && w.inFlight == 0
+		w.mu.Unlock()
+		return drained
+	}
+
+	timer := time.NewTimer(remaining)
 	defer timer.Stop()
 
 	w.mu.Lock()
@@ -526,20 +602,30 @@ func (w *QueuingWriter) waitForDrain() bool {
 	return true
 }
 
-func (w *QueuingWriter) waitForWorkers() {
+func (w *QueuingWriter) waitForWorkers(deadline time.Time) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		w.workersWg.Wait()
 	}()
 
-	timer := time.NewTimer(w.cfg.DrainTimeout)
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		select {
+		case <-done:
+		default:
+			w.logWarnf("meshsync: timed out waiting for output workers to exit within %s", w.cfg.DrainTimeout)
+		}
+		return
+	}
+
+	timer := time.NewTimer(remaining)
 	defer timer.Stop()
 
 	select {
 	case <-done:
 	case <-timer.C:
-		w.logWarnf("meshsync: timed out waiting for output workers to exit after %s", w.cfg.DrainTimeout)
+		w.logWarnf("meshsync: timed out waiting for output workers to exit within %s", w.cfg.DrainTimeout)
 	}
 }
 

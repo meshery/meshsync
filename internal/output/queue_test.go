@@ -642,3 +642,176 @@ func TestQueuingWriter_ForcedStopDoesNotDispatchQueuedWorkAfterDeadline(t *testi
 	require.Len(t, writes, 1)
 	assert.Equal(t, "pod-a", writes[0].obj.KubernetesResourceMeta.Name)
 }
+
+func TestQueuingWriter_FailedAddDoesNotBlockDeleteAcceptedInFlight(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	addStarted := make(chan struct{})
+	releaseAdd := make(chan struct{})
+	var addStartOnce sync.Once
+
+	// Downstream permanently rejects Add for this pod but accepts Delete.
+	downstream := &fakeQueueDownstream{
+		writeFn: func(_ model.KubernetesResource, evtype broker.EventType, _ config.PipelineConfig) error {
+			if evtype == broker.Add {
+				addStartOnce.Do(func() { close(addStarted) })
+				<-releaseAdd
+				return errors.New("permanent add rejection")
+			}
+			return nil
+		},
+	}
+
+	qw := NewQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount:  1,
+		QueueSize:    10,
+		DrainTimeout: time.Second,
+		RateLimiter:  fastRateLimiter(),
+	})
+	cfg := testQueuePipelineConfig()
+
+	// Dispatch failing Add, enqueue Delete while Add is in flight, then let Add fail: Delete must deliver.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "doomed-pod", "1"), broker.Add, cfg))
+	<-addStarted
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "doomed-pod", "2"), broker.Delete, cfg))
+	close(releaseAdd)
+
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 1)
+	assert.Equal(t, broker.Delete, writes[0].evtype)
+	assert.Equal(t, "doomed-pod", writes[0].obj.KubernetesResourceMeta.Name)
+	assert.Equal(t, "2", writes[0].obj.KubernetesResourceMeta.ResourceVersion)
+}
+
+func TestQueuingWriter_RetryBackoffRespectedWhenSecondDeleteArrivesInFlight(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const backoff = 60 * time.Millisecond
+
+	d1Started := make(chan struct{})
+	releaseD1 := make(chan struct{})
+	var mu sync.Mutex
+	var d1FailTime time.Time
+	var d1RetryTime time.Time
+	var d1Attempts int
+
+	downstream := &fakeQueueDownstream{
+		writeFn: func(obj model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
+			if obj.KubernetesResourceMeta.UID == "uid-backoff-1" {
+				mu.Lock()
+				d1Attempts++
+				attempt := d1Attempts
+				mu.Unlock()
+				if attempt == 1 {
+					close(d1Started)
+					<-releaseD1
+					mu.Lock()
+					d1FailTime = time.Now()
+					mu.Unlock()
+					return errors.New("transient broker failure")
+				}
+				mu.Lock()
+				d1RetryTime = time.Now()
+				mu.Unlock()
+			}
+			return nil
+		},
+	}
+
+	qw := NewQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount:  1,
+		QueueSize:    10,
+		DrainTimeout: time.Second,
+		RateLimiter:  workqueue.NewTypedItemExponentialFailureRateLimiter[queuedKey](backoff, backoff),
+	})
+	cfg := testQueuePipelineConfig()
+
+	d1 := queueTestResource("v1", testQueueKindPod, "default", "backoff-pod", "1")
+	d1.KubernetesResourceMeta.UID = "uid-backoff-1"
+	d2 := queueTestResource("v1", testQueueKindPod, "default", "backoff-pod", "2")
+	d2.KubernetesResourceMeta.UID = "uid-backoff-2"
+
+	// Enqueue D2 while D1 is in flight (marking the key dirty), then fail D1: retry must still honor backoff.
+	require.NoError(t, qw.Write(d1, broker.Delete, cfg))
+	<-d1Started
+	require.NoError(t, qw.Write(d2, broker.Delete, cfg))
+	close(releaseD1)
+
+	qw.Shutdown(true)
+
+	mu.Lock()
+	waited := d1RetryTime.Sub(d1FailTime)
+	mu.Unlock()
+
+	assert.GreaterOrEqual(t, waited, backoff-10*time.Millisecond, "D1 retried before rate-limiter backoff elapsed")
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 2)
+	assert.Equal(t, "uid-backoff-1", writes[0].obj.KubernetesResourceMeta.UID)
+	assert.Equal(t, "uid-backoff-2", writes[1].obj.KubernetesResourceMeta.UID)
+}
+
+func TestQueuingWriter_SecondDeleteWaiterWakesWhenFirstCreatesKey(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const blockTimeout = 80 * time.Millisecond
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount:        1,
+		QueueSize:          1,
+		DeleteBlockTimeout: blockTimeout,
+	}, false)
+	cfg := testQueuePipelineConfig()
+
+	// Fill QueueSize=1 with an unrelated key while workers are paused.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "blocker", "1"), broker.Add, cfg))
+
+	d1 := queueTestResource("v1", testQueueKindPod, "default", "shared-del", "1")
+	d1.KubernetesResourceMeta.UID = "uid-shared-1"
+	d2 := queueTestResource("v1", testQueueKindPod, "default", "shared-del", "2")
+	d2.KubernetesResourceMeta.UID = "uid-shared-2"
+
+	// Start waiter 1 at t=0 (times out at ~80ms and creates "shared-del"); start waiter 2 at t=40ms.
+	// Waiter 2 must wake when waiter 1 creates the key (~40ms wait) instead of sitting out a full 80ms.
+	errCh1 := make(chan error, 1)
+	go func() {
+		errCh1 <- qw.Write(d1, broker.Delete, cfg)
+	}()
+
+	time.Sleep(blockTimeout / 2)
+	start2 := time.Now()
+	require.NoError(t, qw.Write(d2, broker.Delete, cfg))
+	elapsed2 := time.Since(start2)
+	require.NoError(t, <-errCh1)
+
+	assert.Less(t, elapsed2, blockTimeout-10*time.Millisecond)
+
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 3)
+}
+
+func TestQueuingWriter_PopNextEventHonorsDrainDeadlineBeforeForcedStop(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{WorkerCount: 1, QueueSize: 10}, false)
+	defer qw.Shutdown(false)
+	cfg := testQueuePipelineConfig()
+
+	res := queueTestResource("v1", testQueueKindPod, "default", "late-pod", "1")
+	require.NoError(t, qw.Write(res, broker.Add, cfg))
+
+	// Simulate the window where DrainTimeout has passed before Shutdown sets forcedStop.
+	qw.mu.Lock()
+	qw.drainDeadline = time.Now().Add(-time.Millisecond)
+	qw.mu.Unlock()
+
+	ev, _, stopped, _ := qw.popNextEvent(queuedKeyFor(res))
+	assert.True(t, stopped)
+	assert.Nil(t, ev)
+}
