@@ -332,7 +332,57 @@ func validateLists(cfg *MeshsyncConfig) error {
 func populatePipelinesFromWhiteList(cfg *MeshsyncConfig) {
 	globalPipelines := filterWhitelistedPipelines(Pipelines[GlobalResourceKey], cfg.WhiteList)
 	localPipelines := filterWhitelistedPipelines(Pipelines[LocalResourceKey], cfg.WhiteList)
+	globalPipelines = appendCustomWhitelistedPipelines(globalPipelines, localPipelines, cfg.WhiteList)
 
+	assignFilteredPipelines(cfg, globalPipelines, localPipelines)
+}
+
+// appendCustomWhitelistedPipelines registers valid whitelist entries absent from
+// default Global/Local templates under GlobalResourceKey so custom CRDs (and
+// LocalMeshsyncConfig CRDs) are neither dropped nor overwritten with default
+// events by WatchCRDs.
+func appendCustomWhitelistedPipelines(
+	globalPipelines, localPipelines PipelineConfigs,
+	whiteList []ResourceConfig,
+) PipelineConfigs {
+	seen := make(map[string]struct{}, len(whiteList))
+	for _, entry := range whiteList {
+		name := strings.TrimSpace(entry.Resource)
+		if name == "" || !isValidResourceArg(name) {
+			continue
+		}
+		if globalPipelines.Contains(name) || localPipelines.Contains(name) {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		globalPipelines = globalPipelines.Add(PipelineConfig{
+			Name:      name,
+			PublishTo: DefaultPublishingSubject,
+			Events:    resolvePipelineEvents(entry.Events),
+		})
+	}
+	return globalPipelines
+}
+
+func isValidResourceArg(name string) bool {
+	gvr, _ := schema.ParseResourceArg(name)
+	return gvr != nil && gvr.Resource != "" && gvr.Version != ""
+}
+
+// resolvePipelineEvents preserves explicit non-empty event filters and falls back
+// to DefaultEvents when Events is omitted or empty so publishItem does not
+// silently drop all broker deliveries.
+func resolvePipelineEvents(events []string) []string {
+	if len(events) == 0 {
+		return DefaultEvents
+	}
+	return events
+}
+
+func assignFilteredPipelines(cfg *MeshsyncConfig, globalPipelines, localPipelines PipelineConfigs) {
 	if len(globalPipelines) > 0 || len(localPipelines) > 0 {
 		cfg.Pipelines = make(map[string]PipelineConfigs)
 	}
@@ -348,9 +398,9 @@ func populatePipelinesFromWhiteList(cfg *MeshsyncConfig) {
 func filterWhitelistedPipelines(pipelines PipelineConfigs, whiteList []ResourceConfig) PipelineConfigs {
 	result := make(PipelineConfigs, 0)
 	for _, v := range pipelines {
-		if idx := slices.IndexFunc(whiteList, func(c ResourceConfig) bool { return c.Resource == v.Name }); idx != -1 {
+		if idx := slices.IndexFunc(whiteList, func(c ResourceConfig) bool { return strings.TrimSpace(c.Resource) == v.Name }); idx != -1 {
 			config := whiteList[idx]
-			v.Events = config.Events
+			v.Events = resolvePipelineEvents(config.Events)
 			result = append(result, v)
 		}
 	}
@@ -362,15 +412,7 @@ func populatePipelinesFromBlackList(cfg *MeshsyncConfig) {
 	globalPipelines := filterBlacklistedPipelines(Pipelines[GlobalResourceKey], cfg.BlackList)
 	localPipelines := filterBlacklistedPipelines(Pipelines[LocalResourceKey], cfg.BlackList)
 
-	if len(globalPipelines) > 0 || len(localPipelines) > 0 {
-		cfg.Pipelines = make(map[string]PipelineConfigs)
-	}
-	if len(globalPipelines) > 0 {
-		cfg.Pipelines[GlobalResourceKey] = globalPipelines
-	}
-	if len(localPipelines) > 0 {
-		cfg.Pipelines[LocalResourceKey] = localPipelines
-	}
+	assignFilteredPipelines(cfg, globalPipelines, localPipelines)
 }
 
 // Filter pipelines based on blacklist

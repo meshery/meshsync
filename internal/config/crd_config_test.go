@@ -202,3 +202,119 @@ func TestDefaultPipelinesCarryDefaultEvents(t *testing.T) {
 		t.Fatal("expected default Pipelines to be non-empty")
 	}
 }
+
+const testCustomCRD = "widgets.v1.example.com"
+
+func pipelineByName(pipelines PipelineConfigs, name string) (PipelineConfig, bool) {
+	for _, p := range pipelines {
+		if p.Name == name {
+			return p, true
+		}
+	}
+	return PipelineConfig{}, false
+}
+
+func countPipelinesNamed(pipelines PipelineConfigs, name string) int {
+	n := 0
+	for _, p := range pipelines {
+		if p.Name == name {
+			n++
+		}
+	}
+	return n
+}
+
+// TestWhiteListIncludesCustomAndLocalCRDs verifies that custom CRDs absent from
+// default_config.go (including LocalMeshsyncConfig's operator CRDs) are kept
+// under GlobalResourceKey rather than silently dropped, deduplicated, and guarded
+// against malformed resource names.
+func TestWhiteListIncludesCustomAndLocalCRDs(t *testing.T) {
+	const trimmedCRD = "certificates.v1.cert-manager.io"
+
+	cfg, err := PopulateConfigsFromMap(map[string]string{
+		testWhitelistKey: `[{"Resource":"pods.v1.","Events":["ADDED"]},{"Resource":"widgets.v1.example.com","Events":["ADDED"]},{"Resource":"widgets.v1.example.com","Events":["DELETED"]},{"Resource":" certificates.v1.cert-manager.io ","Events":["MODIFIED"]},{"Resource":"not-a-gvr"},{"Resource":"bad..group"},{"Resource":""}]`,
+	})
+	if err != nil {
+		t.Fatalf("PopulateConfigsFromMap returned unexpected error: %v", err)
+	}
+
+	if got := len(cfg.Pipelines[LocalResourceKey]); got != 1 || cfg.Pipelines[LocalResourceKey][0].Name != testPodsPipeline {
+		t.Fatalf("local pipelines = %+v, want single %s entry", cfg.Pipelines[LocalResourceKey], testPodsPipeline)
+	}
+
+	globals := cfg.Pipelines[GlobalResourceKey]
+	if len(globals) != 2 {
+		t.Fatalf("global pipelines = %+v, want 2 custom CRD entries", globals)
+	}
+	if got := countPipelinesNamed(globals, testCustomCRD); got != 1 {
+		t.Fatalf("duplicate entries registered for %s: count=%d", testCustomCRD, got)
+	}
+	widget, ok := pipelineByName(globals, testCustomCRD)
+	if !ok {
+		t.Fatalf("custom CRD %s missing from global pipelines", testCustomCRD)
+	}
+	if widget.PublishTo != DefaultPublishingSubject || !reflect.DeepEqual(widget.Events, []string{string(broker.Add)}) {
+		t.Fatalf("custom CRD pipeline = %+v, want PublishTo=%q Events=[ADDED]", widget, DefaultPublishingSubject)
+	}
+	if cert, ok := pipelineByName(globals, trimmedCRD); !ok || cert.PublishTo != DefaultPublishingSubject {
+		t.Fatalf("trimmed CRD %s missing or invalid in global pipelines: %+v", trimmedCRD, globals)
+	}
+
+	localCfg, err := GetMeshsyncCRDConfigsLocal()
+	if err != nil {
+		t.Fatalf("GetMeshsyncCRDConfigsLocal returned unexpected error: %v", err)
+	}
+	for _, crd := range []string{
+		"grafanas.v1beta1.grafana.integreatly.org",
+		"prometheuses.v1.monitoring.coreos.com",
+	} {
+		p, found := pipelineByName(localCfg.Pipelines[GlobalResourceKey], crd)
+		if !found {
+			t.Errorf("GetMeshsyncCRDConfigsLocal dropped %s", crd)
+			continue
+		}
+		if p.PublishTo != DefaultPublishingSubject || len(p.Events) == 0 {
+			t.Errorf("local CRD %s has invalid pipeline config: %+v", crd, p)
+		}
+	}
+}
+
+// TestWhiteListEmptyEventsFallBackToDefaultEvents checks that whitelist entries
+// omitting Events or providing an empty slice inherit DefaultEvents (like
+// blacklist entries), while explicit non-empty Events remain untouched.
+func TestWhiteListEmptyEventsFallBackToDefaultEvents(t *testing.T) {
+	const servicesPipeline = "services.v1."
+
+	cfg, err := PopulateConfigsFromMap(map[string]string{
+		testWhitelistKey: `[{"Resource":"pods.v1."},{"Resource":"namespaces.v1.","Events":[]},{"Resource":"widgets.v1.example.com"},{"Resource":"services.v1.","Events":["ADDED"]}]`,
+	})
+	if err != nil {
+		t.Fatalf("PopulateConfigsFromMap returned unexpected error: %v", err)
+	}
+
+	expectedDefaults := []struct {
+		bucket string
+		name   string
+	}{
+		{bucket: LocalResourceKey, name: testPodsPipeline},
+		{bucket: GlobalResourceKey, name: testNamespacesPipeline},
+		{bucket: GlobalResourceKey, name: testCustomCRD},
+	}
+	for _, tc := range expectedDefaults {
+		p, ok := pipelineByName(cfg.Pipelines[tc.bucket], tc.name)
+		if !ok {
+			t.Fatalf("pipeline %s missing from bucket %s", tc.name, tc.bucket)
+		}
+		if !reflect.DeepEqual(p.Events, DefaultEvents) {
+			t.Errorf("pipeline %s Events = %v, want DefaultEvents %v", tc.name, p.Events, DefaultEvents)
+		}
+	}
+
+	svc, ok := pipelineByName(cfg.Pipelines[LocalResourceKey], servicesPipeline)
+	if !ok {
+		t.Fatalf("%s missing from local pipelines", servicesPipeline)
+	}
+	if !reflect.DeepEqual(svc.Events, []string{string(broker.Add)}) {
+		t.Errorf("%s Events = %v, want [ADDED]", servicesPipeline, svc.Events)
+	}
+}
