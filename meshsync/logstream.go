@@ -113,6 +113,10 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 // to keep a character whole).
 const logStreamReadSize = 2000
 
+// logSessionPrefix namespaces log-stream session keys inside Handler.sessions,
+// matching execSessionPrefix so getActiveChannels excludes log streams.
+const logSessionPrefix = "logs."
+
 // awaitLogStreamStop closes resp when the session receives an explicit stop
 // signal or the process is shutting down (channels.Stop), and returns without
 // closing when the stream has already ended on its own (done is closed by
@@ -122,7 +126,7 @@ const logStreamReadSize = 2000
 // exec.go's per-request keying so concurrent viewers of the same container run
 // and stop independently.
 func logSessionID(req model.LogRequest) string {
-	return fmt.Sprintf("logs.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
+	return fmt.Sprintf("%s%s.%s.%s.%s", logSessionPrefix, req.Namespace, req.Name, req.Container, req.ID)
 }
 
 // podLogOptions builds the Kubernetes log options for a log request. TailLines
