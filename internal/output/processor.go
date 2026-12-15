@@ -1,14 +1,10 @@
 package output
 
 import (
-	"errors"
-
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
 )
-
-var errNilOutputWriter = errors.New("output writer is nil")
 
 type Processor struct {
 	output Writer

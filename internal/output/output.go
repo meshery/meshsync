@@ -28,3 +28,10 @@ func isNil(v any) bool {
 		return false
 	}
 }
+
+func resourceUID(obj model.KubernetesResource) string {
+	if obj.KubernetesResourceMeta == nil {
+		return ""
+	}
+	return obj.KubernetesResourceMeta.UID
+}
