@@ -91,6 +91,19 @@ func TestRunWithoutVersionStartsMeshSync(t *testing.T) {
 				stopAfterDuration: 8 * time.Second,
 			},
 		},
+		{
+			name: "spaces and empty items in the lists",
+			args: []string{
+				"-outputNamespaces", "default, kube-system,,",
+				"-outputResources", ",pod, service",
+			},
+			want: cliOptions{
+				outputMode:        config.OutputModeBroker,
+				outputNamespaces:  []string{"default", "kube-system"},
+				outputResources:   []string{"pod", "service"},
+				stopAfterDuration: -1,
+			},
+		},
 	}
 
 	for _, tt := range tests {
