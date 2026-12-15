@@ -282,6 +282,9 @@ func TestUnsyncedResources(t *testing.T) {
 		}
 	}
 
+	if got := unsyncedResources(nil); len(got) != 0 {
+		t.Fatalf("unsyncedResources() with no caches = %q, want none", got)
+	}
 	if got := unsyncedResources(map[schema.GroupVersionResource]bool{{Version: "v1", Resource: "pods"}: true}); len(got) != 0 {
 		t.Fatalf("unsyncedResources() with every cache synced = %q, want none", got)
 	}
