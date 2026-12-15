@@ -224,11 +224,24 @@ func countPipelinesNamed(pipelines PipelineConfigs, name string) int {
 	return n
 }
 
-// TestWhiteListIncludesCustomAndLocalCRDs verifies that custom CRDs absent from
-// default_config.go (including LocalMeshsyncConfig's operator CRDs) are kept
-// under GlobalResourceKey rather than silently dropped, deduplicated, and guarded
-// against malformed resource names.
-func TestWhiteListIncludesCustomAndLocalCRDs(t *testing.T) {
+func assertPipelineMatches(t *testing.T, pipelines PipelineConfigs, name string, wantEvents []string) {
+	t.Helper()
+	p, ok := pipelineByName(pipelines, name)
+	if !ok {
+		t.Fatalf("pipeline %s missing from %+v", name, pipelines)
+	}
+	if p.PublishTo != DefaultPublishingSubject {
+		t.Fatalf("pipeline %s PublishTo = %q, want %q", name, p.PublishTo, DefaultPublishingSubject)
+	}
+	if !reflect.DeepEqual(p.Events, wantEvents) {
+		t.Fatalf("pipeline %s Events = %v, want %v", name, p.Events, wantEvents)
+	}
+}
+
+// TestWhiteListIncludesCustomCRDs verifies that custom CRDs absent from
+// default_config.go are kept under GlobalResourceKey, trimmed, deduplicated, and
+// guarded against malformed resource names.
+func TestWhiteListIncludesCustomCRDs(t *testing.T) {
 	const trimmedCRD = "certificates.v1.cert-manager.io"
 
 	cfg, err := PopulateConfigsFromMap(map[string]string{
@@ -238,28 +251,22 @@ func TestWhiteListIncludesCustomAndLocalCRDs(t *testing.T) {
 		t.Fatalf("PopulateConfigsFromMap returned unexpected error: %v", err)
 	}
 
-	if got := len(cfg.Pipelines[LocalResourceKey]); got != 1 || cfg.Pipelines[LocalResourceKey][0].Name != testPodsPipeline {
-		t.Fatalf("local pipelines = %+v, want single %s entry", cfg.Pipelines[LocalResourceKey], testPodsPipeline)
+	if len(cfg.Pipelines[LocalResourceKey]) != 1 {
+		t.Fatalf("local pipelines = %+v, want 1 entry", cfg.Pipelines[LocalResourceKey])
 	}
+	assertPipelineMatches(t, cfg.Pipelines[LocalResourceKey], testPodsPipeline, []string{string(broker.Add)})
 
 	globals := cfg.Pipelines[GlobalResourceKey]
-	if len(globals) != 2 {
-		t.Fatalf("global pipelines = %+v, want 2 custom CRD entries", globals)
+	if len(globals) != 2 || countPipelinesNamed(globals, testCustomCRD) != 1 {
+		t.Fatalf("global pipelines = %+v, want 2 deduplicated custom CRD entries", globals)
 	}
-	if got := countPipelinesNamed(globals, testCustomCRD); got != 1 {
-		t.Fatalf("duplicate entries registered for %s: count=%d", testCustomCRD, got)
-	}
-	widget, ok := pipelineByName(globals, testCustomCRD)
-	if !ok {
-		t.Fatalf("custom CRD %s missing from global pipelines", testCustomCRD)
-	}
-	if widget.PublishTo != DefaultPublishingSubject || !reflect.DeepEqual(widget.Events, []string{string(broker.Add)}) {
-		t.Fatalf("custom CRD pipeline = %+v, want PublishTo=%q Events=[ADDED]", widget, DefaultPublishingSubject)
-	}
-	if cert, ok := pipelineByName(globals, trimmedCRD); !ok || cert.PublishTo != DefaultPublishingSubject {
-		t.Fatalf("trimmed CRD %s missing or invalid in global pipelines: %+v", trimmedCRD, globals)
-	}
+	assertPipelineMatches(t, globals, testCustomCRD, []string{string(broker.Add)})
+	assertPipelineMatches(t, globals, trimmedCRD, []string{string(broker.Update)})
+}
 
+// TestLocalMeshsyncConfigIncludesOperatorCRDs verifies GetMeshsyncCRDConfigsLocal
+// retains the Grafana and Prometheus CRDs listed in LocalMeshsyncConfig.
+func TestLocalMeshsyncConfigIncludesOperatorCRDs(t *testing.T) {
 	localCfg, err := GetMeshsyncCRDConfigsLocal()
 	if err != nil {
 		t.Fatalf("GetMeshsyncCRDConfigsLocal returned unexpected error: %v", err)
@@ -268,14 +275,7 @@ func TestWhiteListIncludesCustomAndLocalCRDs(t *testing.T) {
 		"grafanas.v1beta1.grafana.integreatly.org",
 		"prometheuses.v1.monitoring.coreos.com",
 	} {
-		p, found := pipelineByName(localCfg.Pipelines[GlobalResourceKey], crd)
-		if !found {
-			t.Errorf("GetMeshsyncCRDConfigsLocal dropped %s", crd)
-			continue
-		}
-		if p.PublishTo != DefaultPublishingSubject || len(p.Events) == 0 {
-			t.Errorf("local CRD %s has invalid pipeline config: %+v", crd, p)
-		}
+		assertPipelineMatches(t, localCfg.Pipelines[GlobalResourceKey], crd, DefaultEvents)
 	}
 }
 
@@ -301,20 +301,13 @@ func TestWhiteListEmptyEventsFallBackToDefaultEvents(t *testing.T) {
 		{bucket: GlobalResourceKey, name: testCustomCRD},
 	}
 	for _, tc := range expectedDefaults {
-		p, ok := pipelineByName(cfg.Pipelines[tc.bucket], tc.name)
-		if !ok {
-			t.Fatalf("pipeline %s missing from bucket %s", tc.name, tc.bucket)
-		}
-		if !reflect.DeepEqual(p.Events, DefaultEvents) {
-			t.Errorf("pipeline %s Events = %v, want DefaultEvents %v", tc.name, p.Events, DefaultEvents)
-		}
+		assertPipelineMatches(t, cfg.Pipelines[tc.bucket], tc.name, DefaultEvents)
 	}
 
-	svc, ok := pipelineByName(cfg.Pipelines[LocalResourceKey], servicesPipeline)
-	if !ok {
-		t.Fatalf("%s missing from local pipelines", servicesPipeline)
-	}
-	if !reflect.DeepEqual(svc.Events, []string{string(broker.Add)}) {
-		t.Errorf("%s Events = %v, want [ADDED]", servicesPipeline, svc.Events)
+	assertPipelineMatches(t, cfg.Pipelines[LocalResourceKey], servicesPipeline, []string{string(broker.Add)})
+
+	var nilCfg *MeshsyncConfig
+	if got := nilCfg.PipelineEventsFor(testCustomCRD); !reflect.DeepEqual(got, DefaultEvents) {
+		t.Fatalf("nilCfg.PipelineEventsFor = %v, want %v", got, DefaultEvents)
 	}
 }

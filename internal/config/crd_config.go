@@ -372,6 +372,29 @@ func isValidResourceArg(name string) bool {
 	return gvr != nil && gvr.Resource != "" && gvr.Version != ""
 }
 
+// PipelineEventsFor returns the Events configured for name in c's whitelist,
+// falling back to DefaultEvents when c is nil, name has no whitelist entry, or
+// the matching entry leaves Events empty.
+func (c *MeshsyncConfig) PipelineEventsFor(name string) []string {
+	if c == nil {
+		return DefaultEvents
+	}
+	if entry, ok := findWhitelistEntry(c.WhiteList, name); ok {
+		return resolvePipelineEvents(entry.Events)
+	}
+	return DefaultEvents
+}
+
+func findWhitelistEntry(whiteList []ResourceConfig, name string) (ResourceConfig, bool) {
+	idx := slices.IndexFunc(whiteList, func(c ResourceConfig) bool {
+		return strings.TrimSpace(c.Resource) == name
+	})
+	if idx == -1 {
+		return ResourceConfig{}, false
+	}
+	return whiteList[idx], true
+}
+
 // resolvePipelineEvents preserves explicit non-empty event filters and falls back
 // to DefaultEvents when Events is omitted or empty so publishItem does not
 // silently drop all broker deliveries.
@@ -398,8 +421,7 @@ func assignFilteredPipelines(cfg *MeshsyncConfig, globalPipelines, localPipeline
 func filterWhitelistedPipelines(pipelines PipelineConfigs, whiteList []ResourceConfig) PipelineConfigs {
 	result := make(PipelineConfigs, 0)
 	for _, v := range pipelines {
-		if idx := slices.IndexFunc(whiteList, func(c ResourceConfig) bool { return strings.TrimSpace(c.Resource) == v.Name }); idx != -1 {
-			config := whiteList[idx]
+		if config, ok := findWhitelistEntry(whiteList, v.Name); ok {
 			v.Events = resolvePipelineEvents(config.Events)
 			result = append(result, v)
 		}
