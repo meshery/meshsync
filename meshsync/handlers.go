@@ -27,7 +27,7 @@ func (h *Handler) getSystemChannels() (channels.StopChannel, channels.ReSyncChan
 		var asserted bool
 		stopCh, asserted = rawStop.(channels.StopChannel)
 		if !asserted {
-			h.Log.Warnf("channelPool[%q] has unexpected type %T, expected channels.StopChannel", channels.Stop, rawStop)
+			h.logWarnf("channelPool[%q] has unexpected type %T, expected channels.StopChannel", channels.Stop, rawStop)
 		}
 	}
 	var resyncCh channels.ReSyncChannel
@@ -35,7 +35,7 @@ func (h *Handler) getSystemChannels() (channels.StopChannel, channels.ReSyncChan
 		var asserted bool
 		resyncCh, asserted = rawResync.(channels.ReSyncChannel)
 		if !asserted {
-			h.Log.Warnf("channelPool[%q] has unexpected type %T, expected channels.ReSyncChannel", channels.ReSync, rawResync)
+			h.logWarnf("channelPool[%q] has unexpected type %T, expected channels.ReSyncChannel", channels.ReSync, rawResync)
 		}
 	}
 	return stopCh, resyncCh
@@ -50,9 +50,9 @@ func (h *Handler) startAndTrackDiscoveryLocked() {
 	h.discoveryWg.Add(1)
 	go func(ch chan struct{}) {
 		defer h.discoveryWg.Done()
-		h.Log.Debugf("h.startDiscovery starting with channel %p", ch)
+		h.logDebugf("h.startDiscovery starting with channel %p", ch)
 		h.runDiscovery(ch)
-		h.Log.Debugf("h.startDiscovery completed for channel %p", ch)
+		h.logDebugf("h.startDiscovery completed for channel %p", ch)
 	}(pipelineCh)
 }
 
@@ -73,7 +73,7 @@ func (h *Handler) stopCurrentDiscoveryLocked() {
 		case <-h.currentPipelineCh:
 			// already closed
 		default:
-			h.Log.Debugf("Closing previous pipelineCh (%p) to stop existing discovery.", h.currentPipelineCh)
+			h.logDebugf("Closing previous pipelineCh (%p) to stop existing discovery.", h.currentPipelineCh)
 			close(h.currentPipelineCh)
 		}
 	}
@@ -104,25 +104,25 @@ func (h *Handler) Run() {
 	h.lifecycleMu.Unlock()
 
 	defer func() {
-		h.Log.Debug("Run: defer function executing.")
+		h.logDebugf("Run: defer function executing.")
 		h.lifecycleMu.Lock()
 		h.stopped = true
 		h.stopCurrentDiscoveryLocked()
 		h.lifecycleMu.Unlock()
 
-		h.Log.Debug("Run: Waiting for final discovery goroutine to complete...")
+		h.logDebugf("Run: Waiting for final discovery goroutine to complete...")
 		h.discoveryWg.Wait()
-		h.Log.Debug("Run: Final discovery goroutine completed.")
+		h.logDebugf("Run: Final discovery goroutine completed.")
 
-		h.Log.Debug("Run: Shutting down Tier-3 pipelines...")
+		h.logDebugf("Run: Shutting down Tier-3 pipelines...")
 		h.ShutdownTier3Pipelines()
-		h.Log.Debug("Run: Tier-3 pipelines shut down.")
+		h.logDebugf("Run: Tier-3 pipelines shut down.")
 
 		h.ShutdownInformer()
 
-		h.Log.Debug("Run: Waiting for active session goroutines to complete...")
+		h.logDebugf("Run: Waiting for active session goroutines to complete...")
 		h.sessionsWg.Wait()
-		h.Log.Debug("Run: Active session goroutines completed.")
+		h.logDebugf("Run: Active session goroutines completed.")
 	}()
 
 	var debounceTimer *time.Timer
@@ -137,11 +137,11 @@ loop:
 	for {
 		select {
 		case <-stopCh:
-			h.Log.Debug("Run: Received stop signal. Breaking loop.")
+			h.logDebugf("Run: Received stop signal. Breaking loop.")
 			break loop
 
 		case <-resyncCh:
-			h.Log.Debug("Run: Received ReSync signal.")
+			h.logDebugf("Run: Received ReSync signal.")
 			if debounceTimer != nil {
 				debounceTimer.Stop()
 			}
@@ -159,7 +159,7 @@ loop:
 			}
 		}
 	}
-	h.Log.Debug("Stopping Run function.")
+	h.logDebugf("Stopping Run function.")
 }
 
 // restartDiscovery drains the previous discovery pipeline and starts a fresh
@@ -176,23 +176,23 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 	h.lifecycleMu.Unlock()
 
 	// Wait for existing discovery goroutine to finish
-	h.Log.Debug("Waiting for existing discovery goroutine to complete...")
+	h.logDebugf("Waiting for existing discovery goroutine to complete...")
 	h.discoveryWg.Wait()
-	h.Log.Debug("Existing discovery goroutine completed.")
+	h.logDebugf("Existing discovery goroutine completed.")
 
 	// Stop active Tier-3 pipelines before UpdateInformer shuts down the shared
 	// informer factory, otherwise Tier-3-only informers can block shutdown and
 	// leave stale managers registered across factory replacement.
-	h.Log.Debug("Shutting down Tier-3 pipelines before informer update...")
+	h.logDebugf("Shutting down Tier-3 pipelines before informer update...")
 	h.ShutdownTier3Pipelines()
-	h.Log.Debug("Tier-3 pipelines shut down.")
+	h.logDebugf("Tier-3 pipelines shut down.")
 
 	// Stop may have arrived while the previous pipeline was draining; honor it
 	// before starting anything new.
 	if stopCh != nil {
 		select {
 		case <-stopCh:
-			h.Log.Debug("Run: Received stop signal while waiting for discovery. Breaking loop.")
+			h.logDebugf("Run: Received stop signal while waiting for discovery. Breaking loop.")
 			return true
 		default:
 		}
@@ -200,7 +200,7 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 
 	// Update informer before starting new discovery
 	if err := h.updateInformer(); err != nil {
-		h.Log.Error(ErrNewInformer(err))
+		h.logError(ErrNewInformer(err))
 	}
 
 	h.lifecycleMu.Lock()
@@ -208,7 +208,7 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 		h.lifecycleMu.Unlock()
 		return true
 	}
-	h.Log.Debug("Starting new discovery process...")
+	h.logDebugf("Starting new discovery process...")
 	h.startAndTrackDiscoveryLocked()
 	h.lifecycleMu.Unlock()
 	return false
@@ -229,10 +229,10 @@ func (h *Handler) UpdateInformer() error {
 	h.lifecycleMu.Lock()
 	defer h.lifecycleMu.Unlock()
 	if h.informer != nil {
-		h.Log.Debug("Shutting down existing informer before update.")
+		h.logDebugf("Shutting down existing informer before update.")
 		h.informer.Shutdown()
 	}
-	h.Log.Debug("Creating new dynamic shared informer factory.")
+	h.logDebugf("Creating new dynamic shared informer factory.")
 	h.informer = GetDynamicInformer(h.Config, dynamicClient, listOptionsFunc)
 	return nil
 }
@@ -241,12 +241,12 @@ func (h *Handler) ShutdownInformer() {
 	h.lifecycleMu.Lock()
 	defer h.lifecycleMu.Unlock()
 	if h.informer != nil {
-		h.Log.Debug("Shutting down informer...")
+		h.logDebugf("Shutting down informer...")
 		h.informer.Shutdown()
 		// Informer is nulled after shutdown so that the deferred ShutdownInformer call
 		// in pkg/lib/meshsync/meshsync.go remains an idempotent safe no-op.
 		h.informer = nil
-		h.Log.Debug("Shutting down informer done.")
+		h.logDebugf("Shutting down informer done.")
 	}
 }
 
