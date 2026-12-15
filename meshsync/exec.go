@@ -152,11 +152,11 @@ func execSessionID(req model.ExecRequest) string {
 func (h *Handler) getActiveChannels() []*string {
 	ids := h.activeSessionIDs()
 	activeChannels := make([]*string, 0, len(ids))
-	for _, id := range ids {
-		if !strings.HasPrefix(id, execSessionPrefix) {
+	for i := range ids {
+		if !strings.HasPrefix(ids[i], execSessionPrefix) {
 			continue
 		}
-		activeChannels = append(activeChannels, &id)
+		activeChannels = append(activeChannels, &ids[i])
 	}
 
 	return activeChannels

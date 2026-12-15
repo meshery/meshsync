@@ -2,6 +2,7 @@ package meshsync
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -785,34 +786,72 @@ func activeChannelStrings(t *testing.T, msg *broker.Message) []string {
 }
 
 func TestGetActiveChannelsFiltersOutNonExecSessions(t *testing.T) {
-	h := newSessionsHandler()
 	execID1 := execSessionID(model.ExecRequest{ID: "exec-1", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer})
 	execID2 := execSessionID(model.ExecRequest{ID: "exec-2", Namespace: testLogNamespace, Name: "api-0", Container: testLogContainer})
 	logID1 := logSessionID(model.LogRequest{ID: "log-1", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer})
 	// Pod name containing "exec" exercises prefix matching rather than substring matching.
 	logID2 := logSessionID(model.LogRequest{ID: "log-2", Namespace: testLogNamespace, Name: "exec-worker", Container: testLogContainer})
 
-	h.addSession(execID1)
-	h.addSession(execID2)
-	h.addSession(logID1)
-	h.addSession(logID2)
-
-	gotPtrs := h.getActiveChannels()
-	got := make([]string, 0, len(gotPtrs))
-	for _, p := range gotPtrs {
-		if p != nil {
-			got = append(got, *p)
-		}
+	cases := []struct {
+		name      string
+		sessionID []string
+		want      []string
+	}{
+		{
+			name:      "no sessions returns non-nil empty slice",
+			sessionID: nil,
+			want:      []string{},
+		},
+		{
+			name:      "logs only returns non-nil empty slice",
+			sessionID: []string{logID1, logID2},
+			want:      []string{},
+		},
+		{
+			name:      "mixed exec and log sessions returns only exec sessions",
+			sessionID: []string{execID1, execID2, logID1, logID2},
+			want:      []string{execID1, execID2},
+		},
 	}
-	slices.Sort(got)
 
-	want := []string{execID1, execID2}
-	slices.Sort(want)
-	if !slices.Equal(got, want) {
-		t.Fatalf("getActiveChannels() = %v, want %v", got, want)
-	}
-	if all := h.activeSessionIDs(); len(all) != 4 {
-		t.Fatalf("activeSessionIDs() len = %d, want 4", len(all))
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSessionsHandler()
+			for _, id := range tc.sessionID {
+				h.addSession(id)
+			}
+
+			gotPtrs := h.getActiveChannels()
+			if gotPtrs == nil {
+				t.Fatal("getActiveChannels() = nil, want non-nil slice")
+			}
+			if len(tc.want) == 0 {
+				raw, err := json.Marshal(gotPtrs)
+				if err != nil {
+					t.Fatalf("json.Marshal(getActiveChannels()): %v", err)
+				}
+				if string(raw) != "[]" {
+					t.Fatalf("json.Marshal(getActiveChannels()) = %s, want []", raw)
+				}
+			}
+
+			got := make([]string, 0, len(gotPtrs))
+			for _, p := range gotPtrs {
+				if p != nil {
+					got = append(got, *p)
+				}
+			}
+			slices.Sort(got)
+
+			want := slices.Clone(tc.want)
+			slices.Sort(want)
+			if !slices.Equal(got, want) {
+				t.Fatalf("getActiveChannels() = %v, want %v", got, want)
+			}
+			if all := h.activeSessionIDs(); len(all) != len(tc.sessionID) {
+				t.Fatalf("activeSessionIDs() len = %d, want %d", len(all), len(tc.sessionID))
+			}
+		})
 	}
 }
 
