@@ -28,6 +28,7 @@ import (
 	"github.com/meshery/meshsync/internal/file"
 	"github.com/meshery/meshsync/internal/output"
 	"github.com/meshery/meshsync/pkg/model"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 // TODO fix cyclop error
@@ -576,6 +577,12 @@ func determineUseCRDFlag(
 			)
 			return true, crNamespace
 		}
+		// A missing CR is the expected case and needs no warning. Any other
+		// error (RBAC, an unreachable API server) would otherwise hide behind
+		// the next namespace or the default watch-list.
+		if errGetMeshsyncCRD != nil && !apierrors.IsNotFound(errGetMeshsyncCRD) {
+			logWarnf(log, "meshsync: could not read the MeshSync CR in namespace %s: %v", crNamespace, errGetMeshsyncCRD)
+		}
 	}
 	logDebugf(
 		log,
@@ -590,6 +597,7 @@ func determineUseCRDFlag(
 // crNamespace, if it is set, and then config.DefaultMeshsyncCRNamespace, so a
 // CR in the default namespace is still found as before.
 func meshsyncCRNamespaces(crNamespace string) []string {
+	crNamespace = strings.TrimSpace(crNamespace)
 	if crNamespace == "" || crNamespace == config.DefaultMeshsyncCRNamespace {
 		return []string{config.DefaultMeshsyncCRNamespace}
 	}
