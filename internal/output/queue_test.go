@@ -756,13 +756,29 @@ func TestQueuingWriter_RetryBackoffRespectedWhenSecondDeleteArrivesInFlight(t *t
 func TestQueuingWriter_SecondDeleteWaiterWakesWhenFirstCreatesKey(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	const blockTimeout = 80 * time.Millisecond
 	downstream := &fakeQueueDownstream{}
 	qw := newQueuingWriter(downstream, nil, QueueConfig{
 		WorkerCount:        1,
 		QueueSize:          1,
-		DeleteBlockTimeout: blockTimeout,
+		DeleteBlockTimeout: time.Minute,
 	}, false)
+
+	// Controlled timers: waiter 1's timer fires on demand; waiter 2's timer never fires,
+	// so waiter 2 can only finish when waiter 1 creates the key and broadcasts stateChanged.
+	timer1Ch := make(chan time.Time, 1)
+	timer2Ch := make(chan time.Time)
+	waiter1Registered := make(chan struct{})
+	waiter2Registered := make(chan struct{})
+	var waiterCount atomic.Int32
+	qw.newDeleteWaitTimer = func(_ time.Duration) (<-chan time.Time, func()) {
+		if waiterCount.Add(1) == 1 {
+			close(waiter1Registered)
+			return timer1Ch, func() {}
+		}
+		close(waiter2Registered)
+		return timer2Ch, func() {}
+	}
+
 	cfg := testQueuePipelineConfig()
 
 	// Fill QueueSize=1 with an unrelated key while workers are paused.
@@ -773,20 +789,35 @@ func TestQueuingWriter_SecondDeleteWaiterWakesWhenFirstCreatesKey(t *testing.T) 
 	d2 := queueTestResource("v1", testQueueKindPod, "default", "shared-del", "2")
 	d2.KubernetesResourceMeta.UID = "uid-shared-2"
 
-	// Start waiter 1 at t=0 (times out at ~80ms and creates "shared-del"); start waiter 2 at t=40ms.
-	// Waiter 2 must wake when waiter 1 creates the key (~40ms wait) instead of sitting out a full 80ms.
+	// Register waiter 1, then waiter 2, then trigger ONLY waiter 1's timeout.
 	errCh1 := make(chan error, 1)
 	go func() {
 		errCh1 <- qw.Write(d1, broker.Delete, cfg)
 	}()
+	<-waiter1Registered
 
-	time.Sleep(blockTimeout / 2)
-	start2 := time.Now()
-	require.NoError(t, qw.Write(d2, broker.Delete, cfg))
-	elapsed2 := time.Since(start2)
-	require.NoError(t, <-errCh1)
+	errCh2 := make(chan error, 1)
+	go func() {
+		errCh2 <- qw.Write(d2, broker.Delete, cfg)
+	}()
+	<-waiter2Registered
 
-	assert.Less(t, elapsed2, blockTimeout-10*time.Millisecond)
+	// Let waiter 2 release w.mu and enter its select before firing waiter 1's timer.
+	timer1Ch <- time.Now()
+
+	select {
+	case err := <-errCh1:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for first Delete waiter")
+	}
+
+	select {
+	case err := <-errCh2:
+		require.NoError(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("second Delete waiter was not woken when first created the key")
+	}
 
 	qw.startWorkers()
 	qw.Shutdown(true)
@@ -820,47 +851,58 @@ func TestQueuingWriter_FailedAddDoesNotBlockDeleteAcceptedDuringBackoff(t *testi
 	defer goleak.VerifyNone(t)
 
 	firstFailed := make(chan struct{})
-	var firstFailOnce sync.Once
+	var addAttempts atomic.Int32
 
 	// Downstream permanently rejects Add but accepts Delete.
 	downstream := &fakeQueueDownstream{
 		writeFn: func(_ model.KubernetesResource, evtype broker.EventType, _ config.PipelineConfig) error {
 			if evtype == broker.Add {
-				firstFailOnce.Do(func() { close(firstFailed) })
+				if addAttempts.Add(1) == 1 {
+					close(firstFailed)
+				}
 				return errors.New("permanent add rejection")
 			}
 			return nil
 		},
 	}
 
+	// Use a long backoff so the retry gate stays held until the test explicitly releases it
+	// after confirming Delete was accepted inside the backoff window.
 	qw := NewQueuingWriter(downstream, nil, QueueConfig{
 		WorkerCount:  1,
 		QueueSize:    10,
 		DrainTimeout: time.Second,
-		RateLimiter:  workqueue.NewTypedItemExponentialFailureRateLimiter[queuedKey](40*time.Millisecond, 40*time.Millisecond),
+		RateLimiter:  workqueue.NewTypedItemExponentialFailureRateLimiter[queuedKey](10*time.Second, 10*time.Second),
 	})
 	cfg := testQueuePipelineConfig()
 
-	// Let Add fail and enter its backoff window, then enqueue Delete during backoff:
-	// when Add retries and fails again, it must be dropped because Delete has seq > ev.seq.
 	addRes := queueTestResource("v1", testQueueKindPod, "default", "backoff-doomed", "1")
 	require.NoError(t, qw.Write(addRes, broker.Add, cfg))
 	<-firstFailed
 
-	// Wait until the failed Add has been restored with an active retryAfter backoff window.
+	// Wait until the failed Add is restored behind the active retryAfter gate.
 	key := queuedKeyFor(addRes)
 	require.Eventually(t, func() bool {
 		qw.mu.Lock()
 		st := qw.pending[key]
-		inBackoff := st != nil && !st.retryAfter.IsZero()
+		inBackoff := st != nil && !st.retryAfter.IsZero() && qw.inFlight == 0
 		qw.mu.Unlock()
 		return inBackoff
 	}, time.Second, time.Millisecond)
 
+	// Enqueue Delete while the retry wake is still held; Add attempt #2 must not have started yet.
 	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "backoff-doomed", "2"), broker.Delete, cfg))
+	assert.Equal(t, int32(1), addAttempts.Load())
+
+	// Release the retry gate deterministically so Add runs attempt #2, fails, sees Delete(seq > ev.seq), and drops.
+	qw.mu.Lock()
+	qw.pending[key].retryAfter = time.Now().Add(-time.Millisecond)
+	qw.queue.Add(key)
+	qw.mu.Unlock()
 
 	qw.Shutdown(true)
 
+	assert.Equal(t, int32(2), addAttempts.Load())
 	writes := downstream.snapshot()
 	require.Len(t, writes, 1)
 	assert.Equal(t, broker.Delete, writes[0].evtype)

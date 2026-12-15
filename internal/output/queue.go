@@ -154,6 +154,9 @@ type QueuingWriter struct {
 
 	workersWg    sync.WaitGroup
 	shutdownOnce sync.Once
+
+	// Optional test hook replacing time.NewTimer in waitForDeleteSlotLocked.
+	newDeleteWaitTimer func(d time.Duration) (<-chan time.Time, func())
 }
 
 var (
@@ -273,13 +276,21 @@ func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.Event
 	return w.waitForDeleteSlotLocked(key), false
 }
 
+func (w *QueuingWriter) startDeleteWaitTimer(d time.Duration) (<-chan time.Time, func()) {
+	if w.newDeleteWaitTimer != nil {
+		return w.newDeleteWaitTimer(d)
+	}
+	timer := time.NewTimer(d)
+	return timer.C, func() { timer.Stop() }
+}
+
 // waitForDeleteSlotLocked waits up to DeleteBlockTimeout for queue capacity to
 // open while w.mu is released across the select. On timeout it rechecks whether
 // the key became pending before logging a warning and returning nil so the
 // Delete is still enqueued rather than dropped.
 func (w *QueuingWriter) waitForDeleteSlotLocked(key queuedKey) error {
-	timer := time.NewTimer(w.cfg.DeleteBlockTimeout)
-	defer timer.Stop()
+	timerC, stopTimer := w.startDeleteWaitTimer(w.cfg.DeleteBlockTimeout)
+	defer stopTimer()
 
 	for !w.closed && len(w.pending) >= w.cfg.QueueSize {
 		if _, exists := w.pending[key]; exists {
@@ -291,7 +302,7 @@ func (w *QueuingWriter) waitForDeleteSlotLocked(key queuedKey) error {
 		select {
 		case <-ch:
 			w.mu.Lock()
-		case <-timer.C:
+		case <-timerC:
 			w.mu.Lock()
 			if w.closed {
 				return ErrQueueClosed()
