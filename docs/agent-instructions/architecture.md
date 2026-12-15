@@ -84,6 +84,7 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 - `output.Writer` is the single interface consumed by the pipeline: `Write(obj model.KubernetesResource, evtype broker.EventType, config config.PipelineConfig) error`.
 - Implementations: `broker.go` (publishes to the MeshKit `broker.Handler`, i.e. NATS), `file.go` (writes a cluster snapshot via `internal/file`), `composite.go` (fans out to multiple writers - used when both broker and file output are needed).
 - `inmemory_deduplicator*.go` suppresses redundant republishes of unchanged resources; `processor.go` is the shared write-path plumbing.
+- `queue.go` / `metrics.go` (`QueuingWriter`, implementing `Writer` and `ShutdownableWriter`) wrap a downstream writer behind a bounded `client-go` `TypedRateLimitingInterface` workqueue with per-key `Add`/`Update` coalescing, never-drop `Delete` overflow semantics, rate-limited retries, and timeout-bounded `Shutdown(drain)` (unwired in PR 1 of [FD2](../design/fd2-rate-limited-work-queue.md)).
 
 ## Model (`pkg/model`)
 

@@ -1,0 +1,469 @@
+package output
+
+import (
+	"sync"
+	"time"
+
+	"github.com/meshery/meshkit/broker"
+	"github.com/meshery/meshkit/logger"
+	"github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/pkg/model"
+	"k8s.io/client-go/util/workqueue"
+)
+
+const (
+	// DefaultQueueName is the workqueue name registered with MetricsProvider.
+	// client-go skips metrics registration when the name is empty.
+	DefaultQueueName = "meshsync_output"
+
+	// DefaultQueueWorkerCount is the default number of concurrent worker
+	// goroutines draining queued discovery events.
+	DefaultQueueWorkerCount = 4
+
+	// DefaultQueueSize is the default maximum number of distinct pending keys
+	// buffered before Add/Update events are dropped under backpressure.
+	DefaultQueueSize = 2000
+
+	// DefaultQueueDrainTimeout bounds Shutdown(true) so a wedged downstream
+	// writer cannot hang discovery resync or process shutdown indefinitely.
+	DefaultQueueDrainTimeout = 5 * time.Second
+
+	// DefaultQueueDeleteBlockTimeout bounds how long a Delete waits for a free
+	// slot when the queue is at capacity before being accepted anyway.
+	DefaultQueueDeleteBlockTimeout = 5 * time.Second
+
+	// DropReasonQueueFull is the reason passed to QueueMetrics.IncDrops when an
+	// Add/Update event is dropped because the queue reached QueueSize.
+	DropReasonQueueFull = "queue_full"
+
+	defaultDropLogInterval = 100
+)
+
+// QueueConfig tunes QueuingWriter's concurrency, capacity, and shutdown bounds.
+// Zero or negative values fall back to the package defaults.
+type QueueConfig struct {
+	Name               string
+	WorkerCount        int
+	QueueSize          int
+	DrainTimeout       time.Duration
+	DeleteBlockTimeout time.Duration
+	Metrics            QueueMetrics
+	RateLimiter        workqueue.TypedRateLimiter[queuedKey]
+}
+
+func normalizeQueueConfig(cfg QueueConfig) QueueConfig {
+	if cfg.Name == "" {
+		cfg.Name = DefaultQueueName
+	}
+	if cfg.WorkerCount <= 0 {
+		cfg.WorkerCount = DefaultQueueWorkerCount
+	}
+	if cfg.QueueSize <= 0 {
+		cfg.QueueSize = DefaultQueueSize
+	}
+	if cfg.DrainTimeout <= 0 {
+		cfg.DrainTimeout = DefaultQueueDrainTimeout
+	}
+	if cfg.DeleteBlockTimeout <= 0 {
+		cfg.DeleteBlockTimeout = DefaultQueueDeleteBlockTimeout
+	}
+	if isNil(cfg.Metrics) {
+		cfg.Metrics = noopQueueMetrics{}
+	}
+	if isNil(cfg.RateLimiter) {
+		cfg.RateLimiter = workqueue.DefaultTypedControllerRateLimiter[queuedKey]()
+	}
+	return cfg
+}
+
+// queuedKey uniquely identifies a Kubernetes resource across kinds and
+// namespaces. It is comparable so it can be used directly as a map key and a
+// client-go TypedRateLimitingInterface item.
+type queuedKey struct {
+	apiVersion string
+	kind       string
+	namespace  string
+	name       string
+}
+
+func queuedKeyFor(obj model.KubernetesResource) queuedKey {
+	key := queuedKey{
+		apiVersion: obj.APIVersion,
+		kind:       obj.Kind,
+	}
+	if obj.KubernetesResourceMeta != nil {
+		key.namespace = obj.KubernetesResourceMeta.Namespace
+		key.name = obj.KubernetesResourceMeta.Name
+	}
+	return key
+}
+
+type queuedEvent struct {
+	obj    model.KubernetesResource
+	evtype broker.EventType
+	config config.PipelineConfig
+	seq    uint64
+}
+
+// keyState holds at most one pending Delete and one latest Add/Update for a
+// single resource key. Keeping them in separate slots with monotonic sequence
+// numbers ensures rapid updates coalesce (latest wins) while a Delete is never
+// overwritten by a quick recreate or an Add/Delete pair before drain.
+type keyState struct {
+	pendingDelete *queuedEvent
+	latestUpsert  *queuedEvent
+}
+
+// QueuingWriter wraps an output.Writer behind a bounded, rate-limited
+// client-go workqueue and a fixed worker pool so a slow or unavailable broker
+// cannot stall informer event-processing goroutines.
+type QueuingWriter struct {
+	real    Writer
+	log     logger.Handler
+	cfg     QueueConfig
+	metrics QueueMetrics
+	queue   workqueue.TypedRateLimitingInterface[queuedKey]
+
+	mu        sync.Mutex
+	pending   map[queuedKey]*keyState
+	seq       uint64
+	dropCount uint64
+	closed    bool
+	slotFreed chan struct{}
+
+	workersWg    sync.WaitGroup
+	shutdownOnce sync.Once
+}
+
+var (
+	_ Writer             = (*QueuingWriter)(nil)
+	_ ShutdownableWriter = (*QueuingWriter)(nil)
+)
+
+// NewQueuingWriter constructs a QueuingWriter wrapping real and immediately
+// starts cfg.WorkerCount worker goroutines draining the queue.
+func NewQueuingWriter(real Writer, log logger.Handler, cfg QueueConfig) *QueuingWriter {
+	return newQueuingWriter(real, log, cfg, true)
+}
+
+func newQueuingWriter(real Writer, log logger.Handler, cfg QueueConfig, startWorkers bool) *QueuingWriter {
+	normalized := normalizeQueueConfig(cfg)
+	q := workqueue.NewTypedRateLimitingQueueWithConfig(
+		normalized.RateLimiter,
+		workqueue.TypedRateLimitingQueueConfig[queuedKey]{
+			Name:            normalized.Name,
+			MetricsProvider: newWorkqueueMetricsAdapter(normalized.Metrics),
+		},
+	)
+
+	w := &QueuingWriter{
+		real:      real,
+		log:       log,
+		cfg:       normalized,
+		metrics:   normalized.Metrics,
+		queue:     q,
+		pending:   make(map[queuedKey]*keyState),
+		slotFreed: make(chan struct{}),
+	}
+
+	if startWorkers {
+		w.startWorkers()
+	}
+
+	return w
+}
+
+func (w *QueuingWriter) startWorkers() {
+	for range w.cfg.WorkerCount {
+		w.workersWg.Add(1)
+		go func() {
+			defer w.workersWg.Done()
+			w.runWorker()
+		}()
+	}
+}
+
+// Write enqueues a discovery event for asynchronous delivery to the downstream
+// writer.
+//
+// Asymmetric overflow policy (load-bearing — do not collapse into one uniform
+// rule):
+//   - Existing keys already in w.pending always succeed (coalescing adds no
+//     new map entry).
+//   - New ADD/UPDATE keys when len(w.pending) >= QueueSize are dropped
+//     immediately with a metric increment and rate-limited warning so informer
+//     goroutines never stall under broker outage or rollout bursts.
+//   - DELETE events are NEVER dropped: a lost delete causes permanent state
+//     divergence in Meshery Server. At capacity, a new DELETE waits up to
+//     DeleteBlockTimeout for a slot to open and is accepted anyway if the
+//     timeout expires.
+func (w *QueuingWriter) Write(
+	obj model.KubernetesResource,
+	evtype broker.EventType,
+	cfg config.PipelineConfig,
+) error {
+	if w == nil || isNil(w.real) {
+		return ErrNilOutputWriter()
+	}
+
+	key := queuedKeyFor(obj)
+
+	w.mu.Lock()
+	if w.closed {
+		w.mu.Unlock()
+		return ErrQueueClosed()
+	}
+
+	if err, dropped := w.enforceCapacityLocked(key, evtype); err != nil || dropped {
+		w.mu.Unlock()
+		if dropped {
+			w.metrics.IncDrops(DropReasonQueueFull)
+		}
+		return err
+	}
+
+	w.storeAndAddLocked(key, obj, evtype, cfg)
+	w.mu.Unlock()
+	return nil
+}
+
+// enforceCapacityLocked checks the QueueSize bound while w.mu is held. It
+// returns (nil, true) when an Add/Update was dropped, (ErrQueueClosed, false)
+// if Shutdown occurred while a Delete was waiting, or (nil, false) when the
+// caller should proceed to enqueue.
+func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.EventType) (error, bool) {
+	if _, exists := w.pending[key]; exists || len(w.pending) < w.cfg.QueueSize {
+		return nil, false
+	}
+
+	if evtype != broker.Delete {
+		w.dropCount++
+		if w.dropCount == 1 || w.dropCount%defaultDropLogInterval == 0 {
+			w.logWarnf(
+				"meshsync: output work queue full (%d/%d); dropping %s event for %s/%s (%s) (total drops: %d)",
+				len(w.pending), w.cfg.QueueSize, evtype, key.namespace, key.name, key.kind, w.dropCount,
+			)
+		}
+		return nil, true
+	}
+
+	return w.waitForDeleteSlotLocked(key), false
+}
+
+// waitForDeleteSlotLocked waits up to DeleteBlockTimeout for queue capacity to
+// open while w.mu is released across the select. On timeout it logs a warning
+// and returns nil so the Delete is still enqueued rather than dropped.
+func (w *QueuingWriter) waitForDeleteSlotLocked(key queuedKey) error {
+	timer := time.NewTimer(w.cfg.DeleteBlockTimeout)
+	defer timer.Stop()
+
+	for !w.closed && len(w.pending) >= w.cfg.QueueSize {
+		if _, exists := w.pending[key]; exists {
+			return nil
+		}
+		ch := w.slotFreed
+		w.mu.Unlock()
+
+		select {
+		case <-ch:
+			w.mu.Lock()
+		case <-timer.C:
+			w.mu.Lock()
+			if w.closed {
+				return ErrQueueClosed()
+			}
+			w.logWarnf(
+				"meshsync: output work queue still full after %s while waiting to enqueue DELETE for %s/%s (%s); accepting delete anyway",
+				w.cfg.DeleteBlockTimeout, key.namespace, key.name, key.kind,
+			)
+			return nil
+		}
+	}
+
+	if w.closed {
+		return ErrQueueClosed()
+	}
+	return nil
+}
+
+func (w *QueuingWriter) storeAndAddLocked(
+	key queuedKey,
+	obj model.KubernetesResource,
+	evtype broker.EventType,
+	cfg config.PipelineConfig,
+) {
+	w.seq++
+	ev := &queuedEvent{
+		obj:    obj,
+		evtype: evtype,
+		config: cfg,
+		seq:    w.seq,
+	}
+
+	st := w.pending[key]
+	if st == nil {
+		st = &keyState{}
+		w.pending[key] = st
+	}
+
+	if evtype == broker.Delete {
+		st.pendingDelete = ev
+	} else {
+		st.latestUpsert = ev
+	}
+
+	w.queue.Add(key)
+}
+
+func (w *QueuingWriter) notifySlotFreedLocked() {
+	close(w.slotFreed)
+	w.slotFreed = make(chan struct{})
+}
+
+func (w *QueuingWriter) runWorker() {
+	for w.processNextItem() {
+	}
+}
+
+func (w *QueuingWriter) processNextItem() bool {
+	key, shutdown := w.queue.Get()
+	if shutdown {
+		return false
+	}
+	defer w.queue.Done(key)
+
+	for {
+		ev, isDelete := w.popNextEvent(key)
+		if ev == nil {
+			return true
+		}
+
+		if err := w.real.Write(ev.obj, ev.evtype, ev.config); err != nil {
+			w.logWarnf(
+				"meshsync: queued write failed for %s/%s (%s, %s), will retry: %v",
+				key.namespace, key.name, key.kind, ev.evtype, err,
+			)
+			w.restoreFailedEvent(key, ev, isDelete)
+			return true
+		}
+
+		w.queue.Forget(key)
+		if !w.hasPending(key) {
+			return true
+		}
+	}
+}
+
+// popNextEvent removes and returns the chronologically earliest pending event
+// for key. When both a Delete and an Add/Update are queued for the same key,
+// comparing their sequence numbers preserves the true order (Add then Delete,
+// or Delete then recreate Add).
+func (w *QueuingWriter) popNextEvent(key queuedKey) (*queuedEvent, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	st := w.pending[key]
+	if st == nil {
+		return nil, false
+	}
+
+	var ev *queuedEvent
+	var isDelete bool
+
+	if st.pendingDelete != nil && (st.latestUpsert == nil || st.pendingDelete.seq < st.latestUpsert.seq) {
+		ev = st.pendingDelete
+		st.pendingDelete = nil
+		isDelete = true
+	} else if st.latestUpsert != nil {
+		ev = st.latestUpsert
+		st.latestUpsert = nil
+	}
+
+	if st.pendingDelete == nil && st.latestUpsert == nil {
+		delete(w.pending, key)
+		w.notifySlotFreedLocked()
+	}
+
+	return ev, isDelete
+}
+
+// restoreFailedEvent puts a failed event back into its slot only when no newer
+// event has already replaced that slot while real.Write was in flight, then
+// schedules a rate-limited retry.
+func (w *QueuingWriter) restoreFailedEvent(key queuedKey, ev *queuedEvent, isDelete bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	if w.closed {
+		return
+	}
+
+	st := w.pending[key]
+	if st == nil {
+		st = &keyState{}
+		w.pending[key] = st
+	}
+
+	if isDelete {
+		if st.pendingDelete == nil {
+			st.pendingDelete = ev
+		}
+	} else if st.latestUpsert == nil {
+		st.latestUpsert = ev
+	}
+
+	w.queue.AddRateLimited(key)
+}
+
+func (w *QueuingWriter) hasPending(key queuedKey) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.pending[key] != nil
+}
+
+// Shutdown stops accepting new writes and shuts down the underlying workqueue.
+// When drain is true it waits for in-flight workers up to cfg.DrainTimeout; if
+// a downstream write remains wedged past the timeout, Shutdown forces an
+// immediate queue stop and returns so teardown never hangs indefinitely.
+func (w *QueuingWriter) Shutdown(drain bool) {
+	if w == nil {
+		return
+	}
+
+	w.shutdownOnce.Do(func() {
+		w.mu.Lock()
+		w.closed = true
+		w.notifySlotFreedLocked()
+		w.mu.Unlock()
+
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			if drain {
+				w.queue.ShutDownWithDrain()
+			}
+			// client-go's delayingType only closes its internal waitingLoop
+			// stopCh and heartbeat ticker in ShutDown(), not ShutDownWithDrain(),
+			// so always invoke ShutDown() to avoid leaking a goroutine per run.
+			w.queue.ShutDown()
+			w.workersWg.Wait()
+		}()
+
+		timer := time.NewTimer(w.cfg.DrainTimeout)
+		defer timer.Stop()
+
+		select {
+		case <-done:
+		case <-timer.C:
+			w.logWarnf("meshsync: output work queue shutdown timed out after %s; forcing stop", w.cfg.DrainTimeout)
+			w.queue.ShutDown()
+		}
+	})
+}
+
+func (w *QueuingWriter) logWarnf(format string, args ...any) {
+	if isNil(w.log) {
+		return
+	}
+	w.log.Warnf(format, args...)
+}
