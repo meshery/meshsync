@@ -353,16 +353,29 @@ func brokerHost(brokerURL string) (string, error) {
 	return host, nil
 }
 
+// brokerPingURL builds the URL of the broker monitoring endpoint. pingEndpoint
+// holds the port and path, such as ":8222/connz". An IPv6 host gets the
+// brackets a URL needs around it.
+func brokerPingURL(brokerURL, pingEndpoint string) (string, error) {
+	host, err := brokerHost(brokerURL)
+	if err != nil {
+		return "", err
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return "http://" + host + pingEndpoint, nil
+}
+
 // connectivityTest makes sure the broker monitoring endpoint is reachable
 // before the NATS client is started. It retries once per second and gives up
 // once the timeout elapses, returning an error so that the caller exits
 // visibly instead of spinning forever.
 func connectivityTest(log logger.Handler, pingEndpoint string, brokerURL string, timeout time.Duration) error {
-	host, err := brokerHost(brokerURL)
+	pingURL, err := brokerPingURL(brokerURL, pingEndpoint)
 	if err != nil {
 		return err
 	}
-	pingURL := "http://" + host + pingEndpoint
 	deadline := time.Now().Add(timeout)
 	for {
 		errPing := pingBroker(pingURL)
