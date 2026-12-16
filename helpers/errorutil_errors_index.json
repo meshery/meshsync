@@ -539,6 +539,42 @@
       "suggestedRemediation": [
         "Ensure informers stop emitting before or concurrently with queue shutdown"
       ]
+    },
+    {
+      "code": "meshsync-1034",
+      "moniker": "ErrNilInformerFactoryCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1034",
+      "severity": "alert",
+      "shortDescription": "Informer factory is nil",
+      "longDescription": "Dynamic shared informer factory is nil when executing pipeline step",
+      "probableCause": [
+        "Pipeline step was invoked with a nil informer factory"
+      ],
+      "suggestedRemediation": [
+        "Ensure a non-nil DynamicSharedInformerFactory is provided before running the discovery pipeline"
+      ]
+    },
+    {
+      "code": "meshsync-1035",
+      "moniker": "ErrInvalidRequestDataCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1035",
+      "severity": "alert",
+      "shortDescription": "Invalid pipeline request data",
+      "longDescription": "Expected map[string]cache.Store in pipeline request data",
+      "probableCause": [
+        "Previous pipeline stage produced an unexpected data type"
+      ],
+      "suggestedRemediation": [
+        "Ensure upstream pipeline steps pass a map[string]cache.Store in Request.Data"
+      ]
     }
   ],
   "schemaVersion": 2

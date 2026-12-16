@@ -57,22 +57,29 @@ func (ri *RegisterInformer) Exec(request *pipeline.Request) *pipeline.Result {
 
 	if ri.informer == nil {
 		return &pipeline.Result{
-			Error: internalconfig.ErrInitConfig(ErrNilInformerFactory()),
+			Error: ErrNilInformerFactory(),
 			Data:  nil,
+		}
+	}
+
+	// add the instance of store to the Result
+	data := make(map[string]cache.Store)
+	if request != nil && request.Data != nil {
+		existing, ok := request.Data.(map[string]cache.Store)
+		if !ok {
+			return &pipeline.Result{
+				Error: ErrInvalidRequestData(request.Data),
+				Data:  nil,
+			}
+		}
+		if existing != nil {
+			data = existing
 		}
 	}
 
 	iclient := ri.informer.ForResource(*gvr)
 
 	ri.registerHandlers(iclient.Informer())
-
-	// add the instance of store to the Result
-	data := make(map[string]cache.Store)
-	if request != nil {
-		if existing, ok := request.Data.(map[string]cache.Store); ok && existing != nil {
-			data = existing
-		}
-	}
 	data[ri.config.Name] = iclient.Informer().GetStore()
 	return &pipeline.Result{
 		Error: nil,
@@ -121,7 +128,7 @@ func newStartInformersStep(stopChan chan struct{}, log logger.Handler, informer 
 func (si *StartInformers) Exec(request *pipeline.Request) *pipeline.Result {
 	if si.informer == nil {
 		return &pipeline.Result{
-			Error: internalconfig.ErrInitConfig(ErrNilInformerFactory()),
+			Error: ErrNilInformerFactory(),
 			Data:  nil,
 		}
 	}

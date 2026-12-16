@@ -1,6 +1,8 @@
 package pipeline
 
 import (
+	"fmt"
+
 	"github.com/meshery/meshkit/errors"
 )
 
@@ -10,7 +12,8 @@ const (
 	ErrDynamicClientCode      = "1003"
 	ErrCacheSyncCode          = "1014"
 	ErrWriteOutputCode        = "1015"
-	ErrNilInformerFactoryCode = "1032"
+	ErrNilInformerFactoryCode = "1034"
+	ErrInvalidRequestDataCode = "1035"
 )
 
 func ErrDynamicClient(name string, err error) error {
@@ -41,5 +44,16 @@ func ErrNilInformerFactory() error {
 		[]string{"Dynamic shared informer factory is nil when executing pipeline step"},
 		[]string{"Pipeline step was invoked with a nil informer factory"},
 		[]string{"Ensure a non-nil DynamicSharedInformerFactory is provided before running the discovery pipeline"},
+	)
+}
+
+func ErrInvalidRequestData(data any) error {
+	return errors.New(
+		ErrInvalidRequestDataCode,
+		errors.Alert,
+		[]string{"Invalid pipeline request data"},
+		[]string{fmt.Sprintf("Expected map[string]cache.Store in pipeline request data, got %T", data)},
+		[]string{"Previous pipeline stage produced an unexpected data type"},
+		[]string{"Ensure upstream pipeline steps pass a map[string]cache.Store in Request.Data"},
 	)
 }

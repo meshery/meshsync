@@ -173,44 +173,61 @@ func TestRegisterInformerExec_NilGuards(t *testing.T) {
 		Events: []string{"ADDED"},
 	}
 
-	t.Run("nil informer returns ErrInitConfig", func(t *testing.T) {
+	t.Run("nil informer returns ErrNilInformerFactory", func(t *testing.T) {
 		step := newRegisterInformerStep(nil, nil, cfg, nil, "", internalconfig.OutputFiltrationContainer{})
 		res := step.Exec(&pipeline.Request{})
 		if res == nil || res.Error == nil {
 			t.Fatalf("expected non-nil result error for nil informer, got %#v", res)
 		}
-		if got := meshkiterrors.GetCode(res.Error); got != internalconfig.ErrInitConfigCode {
-			t.Fatalf("error code = %q, want %q", got, internalconfig.ErrInitConfigCode)
+		if got := meshkiterrors.GetCode(res.Error); got != ErrNilInformerFactoryCode {
+			t.Fatalf("error code = %q, want %q", got, ErrNilInformerFactoryCode)
 		}
 	})
 
-	t.Run("nil request and unexpected request data do not panic", func(t *testing.T) {
+	t.Run("unexpected request data type returns ErrInvalidRequestData", func(t *testing.T) {
 		factory, _ := newSeededFactory(t)
 		step := newRegisterInformerStep(nil, factory, cfg, nil, "cluster-1", internalconfig.OutputFiltrationContainer{})
-
-		for _, tc := range []struct {
-			name string
-			req  *pipeline.Request
-		}{
-			{"nil request", nil},
-			{"unexpected data type", &pipeline.Request{Data: "not-a-store-map"}},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				res := step.Exec(tc.req)
-				if res == nil || res.Error != nil {
-					t.Fatalf("Exec returned unexpected result: %#v", res)
-				}
-				stores, ok := res.Data.(map[string]cache.Store)
-				if !ok || stores[cfg.Name] == nil {
-					t.Fatalf("expected store map with %q, got %#v", cfg.Name, res.Data)
-				}
-			})
+		res := step.Exec(&pipeline.Request{Data: "not-a-store-map"})
+		if res == nil || res.Error == nil {
+			t.Fatalf("expected error for unexpected request data, got %#v", res)
+		}
+		if got := meshkiterrors.GetCode(res.Error); got != ErrInvalidRequestDataCode {
+			t.Fatalf("error code = %q, want %q", got, ErrInvalidRequestDataCode)
 		}
 	})
 }
 
+func TestRegisterInformerExec_NilRequest(t *testing.T) {
+	cfg := internalconfig.PipelineConfig{
+		Name:   "widgets.v1.meshsync.test",
+		Events: []string{"ADDED"},
+	}
+
+	factory, _ := newSeededFactory(t)
+	step := newRegisterInformerStep(nil, factory, cfg, nil, "cluster-1", internalconfig.OutputFiltrationContainer{})
+
+	for _, tc := range []struct {
+		name string
+		req  *pipeline.Request
+	}{
+		{"nil request", nil},
+		{"nil request data", &pipeline.Request{Data: nil}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := step.Exec(tc.req)
+			if res == nil || res.Error != nil {
+				t.Fatalf("Exec returned unexpected result: %#v", res)
+			}
+			stores, ok := res.Data.(map[string]cache.Store)
+			if !ok || stores[cfg.Name] == nil {
+				t.Fatalf("expected store map with %q, got %#v", cfg.Name, res.Data)
+			}
+		})
+	}
+}
+
 func TestStartInformersExec_NilGuards(t *testing.T) {
-	t.Run("nil informer returns ErrInitConfig", func(t *testing.T) {
+	t.Run("nil informer returns ErrNilInformerFactory", func(t *testing.T) {
 		stopChan := make(chan struct{})
 		close(stopChan)
 		step := newStartInformersStep(stopChan, nil, nil)
@@ -218,8 +235,8 @@ func TestStartInformersExec_NilGuards(t *testing.T) {
 		if res == nil || res.Error == nil {
 			t.Fatalf("expected non-nil result error for nil informer, got %#v", res)
 		}
-		if got := meshkiterrors.GetCode(res.Error); got != internalconfig.ErrInitConfigCode {
-			t.Fatalf("error code = %q, want %q", got, internalconfig.ErrInitConfigCode)
+		if got := meshkiterrors.GetCode(res.Error); got != ErrNilInformerFactoryCode {
+			t.Fatalf("error code = %q, want %q", got, ErrNilInformerFactoryCode)
 		}
 	})
 
