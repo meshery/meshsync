@@ -822,18 +822,7 @@ func TestGetActiveChannelsFiltersOutNonExecSessions(t *testing.T) {
 			}
 
 			gotPtrs := h.getActiveChannels()
-			if gotPtrs == nil {
-				t.Fatal("getActiveChannels() = nil, want non-nil slice")
-			}
-			if len(tc.want) == 0 {
-				raw, err := json.Marshal(gotPtrs)
-				if err != nil {
-					t.Fatalf("json.Marshal(getActiveChannels()): %v", err)
-				}
-				if string(raw) != "[]" {
-					t.Fatalf("json.Marshal(getActiveChannels()) = %s, want []", raw)
-				}
-			}
+			assertActiveChannelsJSON(t, gotPtrs, len(tc.want) == 0)
 
 			got := make([]string, 0, len(gotPtrs))
 			for _, p := range gotPtrs {
@@ -855,113 +844,134 @@ func TestGetActiveChannelsFiltersOutNonExecSessions(t *testing.T) {
 	}
 }
 
+// assertActiveChannelsJSON fails if got is nil, and, when wantEmpty is set, if it
+// does not marshal to "[]" (a nil slice would marshal to "null").
+func assertActiveChannelsJSON(t *testing.T, got []*string, wantEmpty bool) {
+	t.Helper()
+	if got == nil {
+		t.Fatal("getActiveChannels() = nil, want non-nil slice")
+	}
+	if !wantEmpty {
+		return
+	}
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("json.Marshal(getActiveChannels()): %v", err)
+	}
+	if string(raw) != "[]" {
+		t.Fatalf("json.Marshal(getActiveChannels()) = %s, want []", raw)
+	}
+}
+
 func TestActiveExecChannelPublicationsExcludeLogSessions(t *testing.T) {
-	t.Run("processExecRequest publishes only exec sessions", func(t *testing.T) {
-		const wantOutput = "exec-active-output"
-		release := make(chan struct{})
-		serverDone := make(chan struct{})
-		h := newExecTestHarness(t, newExecSPDYHandler(t, wantOutput, release, serverDone))
-		var releaseOnce sync.Once
-		releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
-		t.Cleanup(releaseServer)
+	t.Run("processExecRequest publishes only exec sessions", testProcessExecRequestPublishesOnlyExecSessions)
+	t.Run("streamChannelPool publishes only exec sessions", testStreamChannelPoolPublishesOnlyExecSessions)
+}
 
-		activeCh := make(chan *broker.Message, 8)
-		if err := h.Broker.SubscribeWithChannel(activeExecSessionsSubject, "", activeCh); err != nil {
-			t.Fatalf("SubscribeWithChannel: %v", err)
+// waitForActiveExecChannels waits for the next active_sessions.exec message and
+// fails unless it lists exactly wantID. who names the publisher in failures.
+func waitForActiveExecChannels(t *testing.T, activeCh <-chan *broker.Message, wantID, who string) {
+	t.Helper()
+	select {
+	case msg := <-activeCh:
+		got := activeChannelStrings(t, msg)
+		if !slices.Equal(got, []string{wantID}) {
+			t.Fatalf("%s published active channels = %v, want [%s]", who, got, wantID)
 		}
-		t.Cleanup(func() { _ = h.Broker.Unsubscribe(activeExecSessionsSubject) })
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for %s to publish active_sessions.exec", who)
+	}
+}
 
-		logID := logSessionID(model.LogRequest{ID: "log-active", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer})
-		h.addSession(logID)
+func testProcessExecRequestPublishesOnlyExecSessions(t *testing.T) {
+	const wantOutput = "exec-active-output"
+	release := make(chan struct{})
+	serverDone := make(chan struct{})
+	h := newExecTestHarness(t, newExecSPDYHandler(t, wantOutput, release, serverDone))
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseServer)
 
-		req := model.ExecRequest{ID: "exec-active", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
-		execID := execSessionID(req)
+	activeCh := make(chan *broker.Message, 8)
+	if err := h.Broker.SubscribeWithChannel(activeExecSessionsSubject, "", activeCh); err != nil {
+		t.Fatalf("SubscribeWithChannel: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Broker.Unsubscribe(activeExecSessionsSubject) })
 
-		outCh := make(chan *broker.Message, 8)
-		if err := h.Broker.SubscribeWithChannel(execID, "", outCh); err != nil {
-			t.Fatalf("SubscribeWithChannel(exec output): %v", err)
-		}
-		t.Cleanup(func() { _ = h.Broker.Unsubscribe(execID) })
+	logID := logSessionID(model.LogRequest{ID: "log-active", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer})
+	h.addSession(logID)
 
-		if err := h.processExecRequest(model.ExecRequests{"1": req}, config.ListenerConfig{}); err != nil {
-			t.Fatalf("processExecRequest: %v", err)
-		}
+	req := model.ExecRequest{ID: "exec-active", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
+	execID := execSessionID(req)
 
-		select {
-		case msg := <-activeCh:
-			got := activeChannelStrings(t, msg)
-			if !slices.Equal(got, []string{execID}) {
-				t.Fatalf("published active channels = %v, want [%s]", got, execID)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for active_sessions.exec publication")
-		}
+	outCh := make(chan *broker.Message, 8)
+	if err := h.Broker.SubscribeWithChannel(execID, "", outCh); err != nil {
+		t.Fatalf("SubscribeWithChannel(exec output): %v", err)
+	}
+	t.Cleanup(func() { _ = h.Broker.Unsubscribe(execID) })
 
-		if out := receiveExecOutput(t, outCh); out != wantOutput {
-			t.Fatalf("exec output = %q, want %q", out, wantOutput)
-		}
+	if err := h.processExecRequest(model.ExecRequests{"1": req}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("processExecRequest: %v", err)
+	}
 
-		stop := req
-		stop.Stop = true
-		if err := h.processExecRequest(model.ExecRequests{testStopRequestKey: stop}, config.ListenerConfig{}); err != nil {
-			t.Fatalf("stop session: %v", err)
-		}
-		waitForSessionAbsent(t, h, execID)
+	waitForActiveExecChannels(t, activeCh, execID, "processExecRequest")
 
-		releaseServer()
-		select {
-		case <-serverDone:
-		case <-time.After(3 * time.Second):
-			t.Fatal("exec server handler did not return")
-		}
-		h.sessionsWg.Wait()
-	})
+	if out := receiveExecOutput(t, outCh); out != wantOutput {
+		t.Fatalf("exec output = %q, want %q", out, wantOutput)
+	}
 
-	t.Run("streamChannelPool publishes only exec sessions", func(t *testing.T) {
-		stopCh := make(chan struct{})
-		br := channel.NewChannelBrokerHandler()
-		t.Cleanup(br.CloseConnection)
+	stop := req
+	stop.Stop = true
+	if err := h.processExecRequest(model.ExecRequests{testStopRequestKey: stop}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("stop session: %v", err)
+	}
+	waitForSessionAbsent(t, h, execID)
 
-		activeCh := make(chan *broker.Message, 8)
-		if err := br.SubscribeWithChannel(activeExecSessionsSubject, "", activeCh); err != nil {
-			t.Fatalf("SubscribeWithChannel: %v", err)
-		}
-		t.Cleanup(func() { _ = br.Unsubscribe(activeExecSessionsSubject) })
+	releaseServer()
+	select {
+	case <-serverDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("exec server handler did not return")
+	}
+	h.sessionsWg.Wait()
+}
 
-		h := &Handler{
-			Log:    newTestLogger(t),
-			Broker: br,
-			channelPool: map[string]channels.GenericChannel{
-				channels.Stop: channels.StopChannel(stopCh),
-			},
-			poolTickerInterval: 5 * time.Millisecond,
-		}
-		execID := execSessionID(model.ExecRequest{ID: "exec-pool", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer})
-		logID := logSessionID(model.LogRequest{ID: "log-pool", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer})
-		h.addSession(execID)
-		h.addSession(logID)
+func testStreamChannelPoolPublishesOnlyExecSessions(t *testing.T) {
+	stopCh := make(chan struct{})
+	br := channel.NewChannelBrokerHandler()
+	t.Cleanup(br.CloseConnection)
 
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			h.streamChannelPool()
-		}()
+	activeCh := make(chan *broker.Message, 8)
+	if err := br.SubscribeWithChannel(activeExecSessionsSubject, "", activeCh); err != nil {
+		t.Fatalf("SubscribeWithChannel: %v", err)
+	}
+	t.Cleanup(func() { _ = br.Unsubscribe(activeExecSessionsSubject) })
 
-		select {
-		case msg := <-activeCh:
-			got := activeChannelStrings(t, msg)
-			if !slices.Equal(got, []string{execID}) {
-				t.Fatalf("streamChannelPool published = %v, want [%s]", got, execID)
-			}
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for streamChannelPool publication")
-		}
+	h := &Handler{
+		Log:    newTestLogger(t),
+		Broker: br,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: channels.StopChannel(stopCh),
+		},
+		poolTickerInterval: 5 * time.Millisecond,
+	}
+	execID := execSessionID(model.ExecRequest{ID: "exec-pool", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer})
+	logID := logSessionID(model.LogRequest{ID: "log-pool", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer})
+	h.addSession(execID)
+	h.addSession(logID)
 
-		close(stopCh)
-		select {
-		case <-done:
-		case <-time.After(3 * time.Second):
-			t.Fatal("timed out waiting for streamChannelPool to stop")
-		}
-	})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.streamChannelPool()
+	}()
+
+	waitForActiveExecChannels(t, activeCh, execID, "streamChannelPool")
+
+	close(stopCh)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for streamChannelPool to stop")
+	}
 }
