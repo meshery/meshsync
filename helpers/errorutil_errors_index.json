@@ -568,7 +568,6 @@
       "numericCode": "1035",
       "severity": "alert",
       "shortDescription": "Invalid pipeline request data",
-      "longDescription": "Expected map[string]cache.Store in pipeline request data",
       "probableCause": [
         "Previous pipeline stage produced an unexpected data type"
       ],
