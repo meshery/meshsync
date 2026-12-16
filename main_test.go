@@ -127,6 +127,28 @@ func TestRunWithoutVersionStartsMeshSync(t *testing.T) {
 	}
 }
 
+func TestSplitList(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  []string
+	}{
+		{name: "empty value means no filter", value: "", want: nil},
+		{name: "only commas and spaces means no filter", value: " , ,", want: nil},
+		{name: "items are trimmed and empty ones dropped", value: "default, kube-system,,", want: []string{"default", "kube-system"}},
+		// The sets built from this list absorb duplicates.
+		{name: "duplicates are kept", value: "default,default", want: []string{"default", "default"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := splitList(tt.value); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("splitList(%q) = %#v, want %#v", tt.value, got, tt.want)
+			}
+		})
+	}
+}
+
 func TestRunFlagErrorsAndHelp(t *testing.T) {
 	tests := []struct {
 		args       []string
