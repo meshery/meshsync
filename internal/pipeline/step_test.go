@@ -5,7 +5,9 @@ import (
 	"testing"
 	"time"
 
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/logger"
+	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/myntra/pipeline"
 	"github.com/sirupsen/logrus"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -163,4 +165,75 @@ func TestStartInformersExec_ClosedStopChan(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Exec blocked on a closed stopChan; WaitForCacheSync must unblock on stop")
 	}
+}
+
+func TestRegisterInformerExec_NilGuards(t *testing.T) {
+	cfg := internalconfig.PipelineConfig{
+		Name:   "widgets.v1.meshsync.test",
+		Events: []string{"ADDED"},
+	}
+
+	t.Run("nil informer returns ErrInitConfig", func(t *testing.T) {
+		step := newRegisterInformerStep(nil, nil, cfg, nil, "", internalconfig.OutputFiltrationContainer{})
+		res := step.Exec(&pipeline.Request{})
+		if res == nil || res.Error == nil {
+			t.Fatalf("expected non-nil result error for nil informer, got %#v", res)
+		}
+		if got := meshkiterrors.GetCode(res.Error); got != internalconfig.ErrInitConfigCode {
+			t.Fatalf("error code = %q, want %q", got, internalconfig.ErrInitConfigCode)
+		}
+	})
+
+	t.Run("nil request and unexpected request data do not panic", func(t *testing.T) {
+		factory, _ := newSeededFactory(t)
+		step := newRegisterInformerStep(nil, factory, cfg, nil, "cluster-1", internalconfig.OutputFiltrationContainer{})
+
+		for _, tc := range []struct {
+			name string
+			req  *pipeline.Request
+		}{
+			{"nil request", nil},
+			{"unexpected data type", &pipeline.Request{Data: "not-a-store-map"}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				res := step.Exec(tc.req)
+				if res == nil || res.Error != nil {
+					t.Fatalf("Exec returned unexpected result: %#v", res)
+				}
+				stores, ok := res.Data.(map[string]cache.Store)
+				if !ok || stores[cfg.Name] == nil {
+					t.Fatalf("expected store map with %q, got %#v", cfg.Name, res.Data)
+				}
+			})
+		}
+	})
+}
+
+func TestStartInformersExec_NilGuards(t *testing.T) {
+	t.Run("nil informer returns ErrInitConfig", func(t *testing.T) {
+		stopChan := make(chan struct{})
+		close(stopChan)
+		step := newStartInformersStep(stopChan, nil, nil)
+		res := step.Exec(&pipeline.Request{})
+		if res == nil || res.Error == nil {
+			t.Fatalf("expected non-nil result error for nil informer, got %#v", res)
+		}
+		if got := meshkiterrors.GetCode(res.Error); got != internalconfig.ErrInitConfigCode {
+			t.Fatalf("error code = %q, want %q", got, internalconfig.ErrInitConfigCode)
+		}
+	})
+
+	t.Run("nil request does not panic", func(t *testing.T) {
+		factory, _ := newSeededFactory(t, newWidget("w1"))
+		stopChan := make(chan struct{})
+		close(stopChan)
+		step := newStartInformersStep(stopChan, nil, factory)
+		res := step.Exec(nil)
+		if res == nil || res.Error != nil {
+			t.Fatalf("Exec(nil) returned unexpected result: %#v", res)
+		}
+		if res.Data != nil {
+			t.Fatalf("Exec(nil) data = %#v, want nil", res.Data)
+		}
+	})
 }
