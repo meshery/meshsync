@@ -52,7 +52,7 @@ jobs:
         uses: actions/checkout@main
       -
         name: Set Commit SHA
-        run: echo "GIT_COMMITSHA=${GITHUB_SHA::8}" >> $GITHUB_ENV
+        run: echo "GIT_COMMITSHA=${GITHUB_SHA::8}" >> "$GITHUB_ENV"
       - 
         name: Identify Release Values
         if: "${{ github.event.inputs.release-ver}} != 'v' }}"
