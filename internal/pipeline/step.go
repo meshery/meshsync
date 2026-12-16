@@ -57,7 +57,7 @@ func (ri *RegisterInformer) Exec(request *pipeline.Request) *pipeline.Result {
 
 	if ri.informer == nil {
 		return &pipeline.Result{
-			Error: internalconfig.ErrInitConfig(fmt.Errorf("informer factory is nil")),
+			Error: internalconfig.ErrInitConfig(ErrNilInformerFactory()),
 			Data:  nil,
 		}
 	}
@@ -121,7 +121,7 @@ func newStartInformersStep(stopChan chan struct{}, log logger.Handler, informer 
 func (si *StartInformers) Exec(request *pipeline.Request) *pipeline.Result {
 	if si.informer == nil {
 		return &pipeline.Result{
-			Error: internalconfig.ErrInitConfig(fmt.Errorf("informer factory is nil")),
+			Error: internalconfig.ErrInitConfig(ErrNilInformerFactory()),
 			Data:  nil,
 		}
 	}

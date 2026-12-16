@@ -5,11 +5,12 @@ import (
 )
 
 const (
-	ErrListCode          = "1001"
-	ErrPublishCode       = "1002"
-	ErrDynamicClientCode = "1003"
-	ErrCacheSyncCode     = "1014"
-	ErrWriteOutputCode   = "1015"
+	ErrListCode               = "1001"
+	ErrPublishCode            = "1002"
+	ErrDynamicClientCode      = "1003"
+	ErrCacheSyncCode          = "1014"
+	ErrWriteOutputCode        = "1015"
+	ErrNilInformerFactoryCode = "1032"
 )
 
 func ErrDynamicClient(name string, err error) error {
@@ -30,4 +31,15 @@ func ErrCacheSync(name string, err error) error {
 
 func ErrWriteOutput(name string, err error) error {
 	return errors.New(ErrWriteOutputCode, errors.Alert, []string{"Error while writing output for: " + name, err.Error()}, []string{}, []string{}, []string{})
+}
+
+func ErrNilInformerFactory() error {
+	return errors.New(
+		ErrNilInformerFactoryCode,
+		errors.Alert,
+		[]string{"Informer factory is nil"},
+		[]string{"Dynamic shared informer factory is nil when executing pipeline step"},
+		[]string{"Pipeline step was invoked with a nil informer factory"},
+		[]string{"Ensure a non-nil DynamicSharedInformerFactory is provided before running the discovery pipeline"},
+	)
 }
