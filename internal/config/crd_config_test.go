@@ -244,6 +244,13 @@ func assertPipelineMatches(t *testing.T, pipelines PipelineConfigs, name string,
 func TestWhiteListIncludesCustomCRDs(t *testing.T) {
 	const trimmedCRD = "certificates.v1.cert-manager.io"
 
+	var invalidEntries []string
+	prevReporter := invalidWhitelistReporter
+	invalidWhitelistReporter = func(raw string) {
+		invalidEntries = append(invalidEntries, raw)
+	}
+	t.Cleanup(func() { invalidWhitelistReporter = prevReporter })
+
 	cfg, err := PopulateConfigsFromMap(map[string]string{
 		testWhitelistKey: `[{"Resource":"pods.v1.","Events":["ADDED"]},{"Resource":"widgets.v1.example.com","Events":["ADDED"]},{"Resource":"widgets.v1.example.com","Events":["DELETED"]},{"Resource":" certificates.v1.cert-manager.io ","Events":["MODIFIED"]},{"Resource":"not-a-gvr"},{"Resource":"bad..group"},{"Resource":""}]`,
 	})
@@ -262,6 +269,10 @@ func TestWhiteListIncludesCustomCRDs(t *testing.T) {
 	}
 	assertPipelineMatches(t, globals, testCustomCRD, []string{string(broker.Add)})
 	assertPipelineMatches(t, globals, trimmedCRD, []string{string(broker.Update)})
+
+	if !reflect.DeepEqual(invalidEntries, []string{"not-a-gvr", "bad..group", ""}) {
+		t.Fatalf("reported invalid whitelist entries = %v, want [not-a-gvr bad..group ]", invalidEntries)
+	}
 }
 
 // TestLocalMeshsyncConfigIncludesOperatorCRDs verifies GetMeshsyncCRDConfigsLocal
@@ -309,5 +320,46 @@ func TestWhiteListEmptyEventsFallBackToDefaultEvents(t *testing.T) {
 	var nilCfg *MeshsyncConfig
 	if got := nilCfg.PipelineEventsFor(testCustomCRD); !reflect.DeepEqual(got, DefaultEvents) {
 		t.Fatalf("nilCfg.PipelineEventsFor = %v, want %v", got, DefaultEvents)
+	}
+}
+
+// TestWhiteListEventsDoNotAliasBackingSlices ensures modifying or appending to
+// Events on resolved pipeline configs cannot mutate DefaultEvents or the source
+// MeshsyncConfig whitelist slice.
+func TestWhiteListEventsDoNotAliasBackingSlices(t *testing.T) {
+	const mutated = "MUTATED"
+	const extra = "EXTRA"
+	defaultSnapshot := slices.Clone(DefaultEvents)
+
+	explicit := make([]string, 1, 4)
+	explicit[0] = string(broker.Add)
+	cfg := &MeshsyncConfig{
+		WhiteList: []ResourceConfig{
+			{Resource: testCustomCRD},
+			{Resource: testPodsPipeline, Events: explicit},
+		},
+	}
+	populatePipelinesFromWhiteList(cfg)
+
+	fallbackEvents := cfg.PipelineEventsFor(testCustomCRD)
+	fallbackEvents[0] = mutated
+	fallbackEvents = append(fallbackEvents, extra)
+	cfg.Pipelines[GlobalResourceKey][0].Events[0] = mutated
+
+	var nilCfg *MeshsyncConfig
+	nilCfgEvents := nilCfg.PipelineEventsFor("missing.v1.example.com")
+	nilCfgEvents[0] = mutated
+
+	if fallbackEvents[len(DefaultEvents)] != extra || !reflect.DeepEqual(DefaultEvents, defaultSnapshot) {
+		t.Fatalf("DefaultEvents mutated to %v (fallback=%v), want %v", DefaultEvents, fallbackEvents, defaultSnapshot)
+	}
+
+	podEvents := cfg.PipelineEventsFor(testPodsPipeline)
+	podEvents[0] = mutated
+	podEvents = append(podEvents, extra)
+	cfg.Pipelines[LocalResourceKey][0].Events[0] = mutated
+
+	if got := explicit[:2]; podEvents[1] != extra || got[0] != string(broker.Add) || got[1] != "" {
+		t.Fatalf("source whitelist Events backing array mutated: got=%v podEvents=%v", got, podEvents)
 	}
 }
