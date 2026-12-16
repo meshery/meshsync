@@ -720,7 +720,7 @@ func (h *Handler) applyCRDToPipelinesLocked(
 		if pipelines.Contains(name) || slices.Contains(h.BlackList, name) {
 			return pipelines, false
 		}
-		return pipelines.Add(crdPipelineConfig(name)), true
+		return pipelines.Add(crdPipelineConfigFor(h.watchList, name)), true
 	case watch.Deleted:
 		delete(h.knownCRDs, name)
 		if !pipelines.Contains(name) {

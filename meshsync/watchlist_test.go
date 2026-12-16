@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/meshery/meshkit/broker"
 	configprovider "github.com/meshery/meshkit/config/provider"
 	meshkiterrors "github.com/meshery/meshkit/errors"
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
@@ -434,4 +435,53 @@ func TestStartDiscoveryClearsStoresWhenNothingIsWatched(t *testing.T) {
 	if len(h.stores) != 0 {
 		t.Errorf("stores = %v, want none after a discovery run with no informers", h.stores)
 	}
+}
+
+func assertGlobalPipelineEvents(t *testing.T, got config.PipelineConfigs, want map[string][]string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("global pipelines = %+v, want %d entries", got, len(want))
+	}
+	for _, p := range got {
+		wantEvents, ok := want[p.Name]
+		if !ok {
+			t.Fatalf("unexpected pipeline %q in %+v", p.Name, got)
+		}
+		if !slices.Equal(p.Events, wantEvents) {
+			t.Errorf("pipeline %s Events = %v, want %v", p.Name, p.Events, wantEvents)
+		}
+	}
+}
+
+// TestUpdatePipelineConfigPreservesWhitelistEvents checks that when a
+// whitelisted CRD is deleted and recreated at runtime, WatchCRDs restores its
+// explicit whitelist Events rather than falling back to DefaultEvents, while
+// omitted-Events and unlisted CRDs still use DefaultEvents.
+func TestUpdatePipelineConfigPreservesWhitelistEvents(t *testing.T) {
+	issuerGVR := &schema.GroupVersionResource{Group: testCRDGroup, Version: testCRDVersion, Resource: "issuers"}
+	widgetGVR := &schema.GroupVersionResource{Group: "example.com", Version: "v1", Resource: "widgets"}
+
+	h := newWatchListTestHandler(t, parseCR(t, meshsyncCRObject(
+		fmt.Sprintf(`[{"Resource":" %s ","Events":["MODIFIED"]},{"Resource":%q}]`, testCRDPipeline, testIssuerPipeline),
+		"",
+		"",
+	)))
+
+	for _, gvr := range []*schema.GroupVersionResource{testCRDGVR(), issuerGVR} {
+		if changed, err := h.updatePipelineConfig(watch.Deleted, gvr); err != nil || !changed {
+			t.Fatalf("Deleted %s: changed=%v err=%v, want true, nil", gvr.Resource, changed, err)
+		}
+	}
+
+	for _, gvr := range []*schema.GroupVersionResource{testCRDGVR(), issuerGVR, widgetGVR} {
+		if _, err := h.updatePipelineConfig(watch.Added, gvr); err != nil {
+			t.Fatalf("Added %s: %v", gvr.Resource, err)
+		}
+	}
+
+	assertGlobalPipelineEvents(t, globalPipelines(t, h), map[string][]string{
+		testCRDPipeline:          {string(broker.Update)},
+		testIssuerPipeline:       config.DefaultEvents,
+		"widgets.v1.example.com": config.DefaultEvents,
+	})
 }

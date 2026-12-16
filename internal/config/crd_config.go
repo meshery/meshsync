@@ -139,15 +139,31 @@ func sameDiscoveryConfig(a, b *DiscoveryConfig) bool {
 // tierConfigErrorReporter logs malformed tier-config errors loudly while
 // keeping PopulateConfigsFromMap non-fatal so legacy whitelist/blacklist
 // discovery continues unaffected.
-var tierConfigErrorReporter = defaultReportTierConfigError
+var (
+	tierConfigErrorReporter  = defaultReportTierConfigError
+	invalidWhitelistReporter = defaultReportInvalidWhitelistEntry
+)
+
+func newConfigLogger() (logger.Handler, error) {
+	return logger.New("meshsync-config", logger.Options{Format: logger.SyslogLogFormat})
+}
 
 func defaultReportTierConfigError(err error) {
-	if log, logErr := logger.New("meshsync-config", logger.Options{Format: logger.SyslogLogFormat}); logErr == nil {
+	log, logErr := newConfigLogger()
+	if logErr == nil {
 		log.Error(err)
 		return
-	} else {
-		stdlog.Printf("ERROR: meshsync-config logger unavailable (%v); tier-config error: %v", logErr, err)
 	}
+	stdlog.Printf("ERROR: meshsync-config logger unavailable (%v); tier-config error: %v", logErr, err)
+}
+
+func defaultReportInvalidWhitelistEntry(raw string) {
+	log, logErr := newConfigLogger()
+	if logErr == nil {
+		log.Warnf("ignoring malformed whitelist resource %q (expected resource.version.group)", raw)
+		return
+	}
+	stdlog.Printf("WARN: meshsync-config logger unavailable (%v); ignoring malformed whitelist resource %q", logErr, raw)
 }
 
 // populateTierConfig parses the optional tier-config JSON key from the CR's
@@ -332,7 +348,81 @@ func validateLists(cfg *MeshsyncConfig) error {
 func populatePipelinesFromWhiteList(cfg *MeshsyncConfig) {
 	globalPipelines := filterWhitelistedPipelines(Pipelines[GlobalResourceKey], cfg.WhiteList)
 	localPipelines := filterWhitelistedPipelines(Pipelines[LocalResourceKey], cfg.WhiteList)
+	globalPipelines = appendCustomWhitelistedPipelines(globalPipelines, localPipelines, cfg.WhiteList)
 
+	assignFilteredPipelines(cfg, globalPipelines, localPipelines)
+}
+
+// appendCustomWhitelistedPipelines registers valid whitelist entries absent from
+// default Global/Local templates under GlobalResourceKey so custom CRDs (and
+// LocalMeshsyncConfig CRDs) are neither dropped nor overwritten with default
+// events by WatchCRDs.
+func appendCustomWhitelistedPipelines(
+	globalPipelines, localPipelines PipelineConfigs,
+	whiteList []ResourceConfig,
+) PipelineConfigs {
+	seen := make(map[string]struct{}, len(whiteList))
+	for _, entry := range whiteList {
+		name := strings.TrimSpace(entry.Resource)
+		if name == "" || !isValidResourceArg(name) {
+			invalidWhitelistReporter(entry.Resource)
+			continue
+		}
+		if globalPipelines.Contains(name) || localPipelines.Contains(name) {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		globalPipelines = globalPipelines.Add(PipelineConfig{
+			Name:      name,
+			PublishTo: DefaultPublishingSubject,
+			Events:    resolvePipelineEvents(entry.Events),
+		})
+	}
+	return globalPipelines
+}
+
+func isValidResourceArg(name string) bool {
+	gvr, _ := schema.ParseResourceArg(name)
+	return gvr != nil && gvr.Resource != "" && gvr.Version != ""
+}
+
+// PipelineEventsFor returns a copy of the Events configured for name in c's
+// whitelist, falling back to a copy of DefaultEvents when c is nil, name has no
+// whitelist entry, or the matching entry leaves Events empty.
+func (c *MeshsyncConfig) PipelineEventsFor(name string) []string {
+	if c != nil {
+		if entry, ok := findWhitelistEntry(c.WhiteList, name); ok {
+			return resolvePipelineEvents(entry.Events)
+		}
+	}
+	return resolvePipelineEvents(nil)
+}
+
+func findWhitelistEntry(whiteList []ResourceConfig, name string) (ResourceConfig, bool) {
+	idx := slices.IndexFunc(whiteList, func(c ResourceConfig) bool {
+		return strings.TrimSpace(c.Resource) == name
+	})
+	if idx == -1 {
+		return ResourceConfig{}, false
+	}
+	return whiteList[idx], true
+}
+
+// resolvePipelineEvents preserves explicit non-empty event filters and falls back
+// to DefaultEvents when Events is omitted or empty so publishItem does not
+// silently drop all broker deliveries. Returned slices are always cloned so
+// caller mutations cannot corrupt DefaultEvents or shared whitelist configs.
+func resolvePipelineEvents(events []string) []string {
+	if len(events) == 0 {
+		return slices.Clone(DefaultEvents)
+	}
+	return slices.Clone(events)
+}
+
+func assignFilteredPipelines(cfg *MeshsyncConfig, globalPipelines, localPipelines PipelineConfigs) {
 	if len(globalPipelines) > 0 || len(localPipelines) > 0 {
 		cfg.Pipelines = make(map[string]PipelineConfigs)
 	}
@@ -348,9 +438,8 @@ func populatePipelinesFromWhiteList(cfg *MeshsyncConfig) {
 func filterWhitelistedPipelines(pipelines PipelineConfigs, whiteList []ResourceConfig) PipelineConfigs {
 	result := make(PipelineConfigs, 0)
 	for _, v := range pipelines {
-		if idx := slices.IndexFunc(whiteList, func(c ResourceConfig) bool { return c.Resource == v.Name }); idx != -1 {
-			config := whiteList[idx]
-			v.Events = config.Events
+		if config, ok := findWhitelistEntry(whiteList, v.Name); ok {
+			v.Events = resolvePipelineEvents(config.Events)
 			result = append(result, v)
 		}
 	}
@@ -362,15 +451,7 @@ func populatePipelinesFromBlackList(cfg *MeshsyncConfig) {
 	globalPipelines := filterBlacklistedPipelines(Pipelines[GlobalResourceKey], cfg.BlackList)
 	localPipelines := filterBlacklistedPipelines(Pipelines[LocalResourceKey], cfg.BlackList)
 
-	if len(globalPipelines) > 0 || len(localPipelines) > 0 {
-		cfg.Pipelines = make(map[string]PipelineConfigs)
-	}
-	if len(globalPipelines) > 0 {
-		cfg.Pipelines[GlobalResourceKey] = globalPipelines
-	}
-	if len(localPipelines) > 0 {
-		cfg.Pipelines[LocalResourceKey] = localPipelines
-	}
+	assignFilteredPipelines(cfg, globalPipelines, localPipelines)
 }
 
 // Filter pipelines based on blacklist
