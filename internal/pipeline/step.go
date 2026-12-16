@@ -55,15 +55,31 @@ func (ri *RegisterInformer) Exec(request *pipeline.Request) *pipeline.Result {
 		}
 	}
 
-	iclient := ri.informer.ForResource(*gvr)
-
-	ri.registerHandlers(iclient.Informer())
+	if ri.informer == nil {
+		return &pipeline.Result{
+			Error: ErrNilInformerFactory(),
+			Data:  nil,
+		}
+	}
 
 	// add the instance of store to the Result
 	data := make(map[string]cache.Store)
-	if request.Data != nil {
-		data = request.Data.(map[string]cache.Store)
+	if request != nil && request.Data != nil {
+		existing, ok := request.Data.(map[string]cache.Store)
+		if !ok {
+			return &pipeline.Result{
+				Error: ErrInvalidRequestData(request.Data),
+				Data:  nil,
+			}
+		}
+		if existing != nil {
+			data = existing
+		}
 	}
+
+	iclient := ri.informer.ForResource(*gvr)
+
+	ri.registerHandlers(iclient.Informer())
 	data[ri.config.Name] = iclient.Informer().GetStore()
 	return &pipeline.Result{
 		Error: nil,
@@ -110,6 +126,13 @@ func newStartInformersStep(stopChan chan struct{}, log logger.Handler, informer 
 // snapshot. WaitForCacheSync unblocks once every started informer has synced,
 // early if stopChan is closed (shutdown or resync), or once the timeout is over.
 func (si *StartInformers) Exec(request *pipeline.Request) *pipeline.Result {
+	if si.informer == nil {
+		return &pipeline.Result{
+			Error: ErrNilInformerFactory(),
+			Data:  nil,
+		}
+	}
+
 	si.informer.Start(si.stopChan)
 
 	ctx, cancel := context.WithTimeout(wait.ContextForChannel(si.stopChan), si.timeout)
@@ -136,9 +159,14 @@ func (si *StartInformers) Exec(request *pipeline.Request) *pipeline.Result {
 		si.log.Debugf("informer caches not primed before discovery stopped: %v", unsynced)
 	}
 
+	var data any
+	if request != nil {
+		data = request.Data
+	}
+
 	return &pipeline.Result{
 		Error: nil,
-		Data:  request.Data,
+		Data:  data,
 	}
 }
 
