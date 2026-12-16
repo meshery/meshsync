@@ -91,6 +91,7 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
   - `inmemory_deduplicator_streaming.go` (`InMemoryDeduplicatorStreamingWriter`): the active UID-keyed deduplicator on the `file` output path (constructed by `pkg/lib/meshsync.Run` in `file` mode, not used on the broker path). It writes each UID once upon first sight and drops subsequent writes for that UID so the snapshot file holds one manifest per resource.
   - `inmemory_deduplicator.go` (`InMemoryDeduplicatorWriter`): an available, currently unused UID-keyed deduplicator with no production caller in `Run` (referenced only by its unit tests); it buffers the latest entry per UID in memory and writes on `Flush`.
   - `processor.go` (`Processor`): shared `output.Writer` delegate wired into `meshsync.New`.
+  - `queue.go` / `metrics.go` (`QueuingWriter`, implementing `Writer` and `ShutdownableWriter`): `client-go` `TypedRateLimitingInterface` workqueue wrapper with per-key `Add`/`Update` coalescing, `QueueSize`-bounded `Add`/`Update` admission, never-drop `Delete` retention (unbounded during sustained outages rather than dropping deletes), rate-limited retries, and timeout-bounded `Shutdown(drain)` (unwired in PR 1 of [FD2](../design/fd2-rate-limited-work-queue.md)).
 
 ## Model (`pkg/model`)
 
