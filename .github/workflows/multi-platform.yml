@@ -50,6 +50,9 @@ jobs:
       - 
         name: Checkout repo
         uses: actions/checkout@main
+      -
+        name: Set Commit SHA
+        run: echo "GIT_COMMITSHA=${GITHUB_SHA::8}" >> $GITHUB_ENV
       - 
         name: Identify Release Values
         if: "${{ github.event.inputs.release-ver}} != 'v' }}"
@@ -107,9 +110,11 @@ jobs:
           build-args: |
             GIT_STRIPPED_VERSION=${{env.GIT_STRIPPED_VERSION}}
             GIT_VERSION=${{env.GIT_VERSION}}
+            GIT_COMMITSHA=${{env.GIT_COMMITSHA}}
             RELEASE_CHANNEL=${{env.RELEASE_CHANNEL}}
           tags: ${{ steps.meta.outputs.tags }}     
           platforms: linux/amd64,linux/arm64
+        
 
       # - 
       #   name: Docker Hub Description
