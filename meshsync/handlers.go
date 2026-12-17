@@ -202,6 +202,9 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 	if err := h.updateInformer(); err != nil {
 		h.logError(ErrNewInformer(err))
 	}
+	// Drain the previous discovery run's output queue now that its informers
+	// have been shut down, before starting a fresh discovery run and queue.
+	h.drainCurrentQueue()
 
 	h.lifecycleMu.Lock()
 	if h.stopped {
@@ -239,15 +242,18 @@ func (h *Handler) UpdateInformer() error {
 
 func (h *Handler) ShutdownInformer() {
 	h.lifecycleMu.Lock()
-	defer h.lifecycleMu.Unlock()
-	if h.informer != nil {
+	inf := h.informer
+	// Informer is nulled before shutdown so that the deferred ShutdownInformer call
+	// in pkg/lib/meshsync/meshsync.go remains an idempotent safe no-op.
+	h.informer = nil
+	h.lifecycleMu.Unlock()
+
+	if inf != nil {
 		h.logDebugf("Shutting down informer...")
-		h.informer.Shutdown()
-		// Informer is nulled after shutdown so that the deferred ShutdownInformer call
-		// in pkg/lib/meshsync/meshsync.go remains an idempotent safe no-op.
-		h.informer = nil
+		inf.Shutdown()
 		h.logDebugf("Shutting down informer done.")
 	}
+	h.drainCurrentQueue()
 }
 
 // requestChannelBuffer bounds how many broker requests can queue on reqChan so
