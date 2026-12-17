@@ -86,10 +86,20 @@ func TestContentDeduplicatorWriter_AlwaysEmitsDeleteAndEvicts(t *testing.T) {
 	assert.Equal(t, broker.Add, mock2.events[2])
 
 	// After re-add following DELETE, the UID should be present again in the map.
-	writer2.mu.Lock()
-	_, present := writer2.hashByUID["uid-1"]
-	writer2.mu.Unlock()
-	assert.True(t, present, "re-add after delete should have re-populated the UID")
+	assert.True(t, hasCachedEntry(writer2, "uid-1", ""), "re-add after delete should have re-populated the UID")
+}
+
+func hasCachedEntry(w *ContentDeduplicatorWriter, uid, publishTo string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	_, present := w.entries[contentDedupKey{uid: uid, publishTo: publishTo}]
+	return present
+}
+
+func cachedEntryCount(w *ContentDeduplicatorWriter) int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return len(w.entries)
 }
 
 func TestContentDeduplicatorWriter_MapBoundedByDelete(t *testing.T) {
@@ -100,19 +110,12 @@ func TestContentDeduplicatorWriter_MapBoundedByDelete(t *testing.T) {
 	res := resourceWithUID("uid-1", "100")
 	assert.NoError(t, writer.Write(res, broker.Add, cfg))
 
-	writer.mu.Lock()
-	_, present := writer.hashByUID["uid-1"]
-	writer.mu.Unlock()
-	assert.True(t, present)
+	assert.True(t, hasCachedEntry(writer, "uid-1", ""))
 
 	assert.NoError(t, writer.Write(res, broker.Delete, cfg))
 
-	writer.mu.Lock()
-	_, present = writer.hashByUID["uid-1"]
-	size := len(writer.hashByUID)
-	writer.mu.Unlock()
-	assert.False(t, present, "DELETE must evict the UID from the map")
-	assert.Equal(t, 0, size)
+	assert.False(t, hasCachedEntry(writer, "uid-1", ""), "DELETE must evict the UID from the map")
+	assert.Equal(t, 0, cachedEntryCount(writer))
 }
 
 func TestContentDeduplicatorWriter_NeverDedupsEmptyUID(t *testing.T) {
@@ -135,10 +138,7 @@ func TestContentDeduplicatorWriter_NeverDedupsEmptyUID(t *testing.T) {
 	assert.Len(t, mock.written, 4)
 
 	// Empty-UID resources must never populate the dedup map.
-	writer.mu.Lock()
-	size := len(writer.hashByUID)
-	writer.mu.Unlock()
-	assert.Equal(t, 0, size)
+	assert.Equal(t, 0, cachedEntryCount(writer))
 }
 
 func TestContentDeduplicatorWriter_DistinctUIDsIndependent(t *testing.T) {
@@ -232,10 +232,7 @@ func TestContentDeduplicatorWriter_FailedWriteNotRecorded(t *testing.T) {
 
 	// First publish fails downstream: the error propagates and the hash is not recorded.
 	assert.Error(t, writer.Write(res, broker.Add, cfg))
-	writer.mu.Lock()
-	_, present := writer.hashByUID["uid-1"]
-	writer.mu.Unlock()
-	assert.False(t, present, "a failed publish must not record the hash")
+	assert.False(t, hasCachedEntry(writer, "uid-1", ""), "a failed publish must not record the hash")
 
 	// Retry with the identical payload must reach the downstream writer (not be suppressed).
 	assert.NoError(t, writer.Write(res, broker.Update, cfg))
@@ -244,4 +241,151 @@ func TestContentDeduplicatorWriter_FailedWriteNotRecorded(t *testing.T) {
 	// After the successful publish the hash is recorded, so an identical write is skipped.
 	assert.NoError(t, writer.Write(res, broker.Update, cfg))
 	assert.Equal(t, 2, inner.calls, "byte-identical write after a successful publish should be suppressed")
+}
+
+type blockingSameUIDWriter struct {
+	addStarted chan struct{}
+	releaseAdd chan struct{}
+
+	mu     sync.Mutex
+	events []broker.EventType
+	rvs    []string
+}
+
+func (b *blockingSameUIDWriter) Write(obj model.KubernetesResource, evtype broker.EventType, _ config.PipelineConfig) error {
+	if evtype == broker.Add && b.addStarted != nil {
+		close(b.addStarted)
+		b.addStarted = nil
+		<-b.releaseAdd
+	}
+	b.mu.Lock()
+	b.events = append(b.events, evtype)
+	if obj.KubernetesResourceMeta != nil {
+		b.rvs = append(b.rvs, obj.KubernetesResourceMeta.ResourceVersion)
+	}
+	b.mu.Unlock()
+	return nil
+}
+
+// TestContentDeduplicatorWriter_DeleteDuringInFlightAddNotResurrected verifies
+// that a DELETE arriving while an ADD for the same UID is in flight is serialized
+// rather than allowing the completing ADD to resurrect the deleted UID hash.
+func TestContentDeduplicatorWriter_DeleteDuringInFlightAddNotResurrected(t *testing.T) {
+	const revInitial = "v1"
+	inner := &blockingSameUIDWriter{
+		addStarted: make(chan struct{}),
+		releaseAdd: make(chan struct{}),
+	}
+	writer := NewContentDeduplicatorWriter(inner)
+	cfg := config.PipelineConfig{}
+	res := resourceWithUID("uid-race", revInitial)
+
+	addErr := make(chan error, 1)
+	go func() {
+		addErr <- writer.Write(res, broker.Add, cfg)
+	}()
+
+	<-inner.addStarted
+
+	delDone := make(chan error, 1)
+	go func() {
+		delDone <- writer.Write(res, broker.Delete, cfg)
+	}()
+
+	close(inner.releaseAdd)
+	assert.NoError(t, <-addErr)
+	assert.NoError(t, <-delDone)
+
+	assert.False(t, hasCachedEntry(writer, "uid-race", ""), "completed ADD must not resurrect deleted UID cache entry")
+
+	assert.NoError(t, writer.Write(res, broker.Add, cfg))
+	assert.Equal(t, []broker.EventType{broker.Add, broker.Delete, broker.Add}, inner.events)
+}
+
+// TestContentDeduplicatorWriter_ConcurrentSameUIDSerializesUpdates ensures two
+// concurrent updates for the same UID do not record an older version's hash
+// after a newer version has already written downstream.
+func TestContentDeduplicatorWriter_ConcurrentSameUIDSerializesUpdates(t *testing.T) {
+	const (
+		revFirst  = "rv1"
+		revSecond = "rv2"
+	)
+	inner := &blockingSameUIDWriter{
+		addStarted: make(chan struct{}),
+		releaseAdd: make(chan struct{}),
+	}
+	writer := NewContentDeduplicatorWriter(inner)
+	cfg := config.PipelineConfig{}
+	v1 := resourceWithUID("uid-ver", revFirst)
+	v2 := resourceWithUID("uid-ver", revSecond)
+
+	firstDone := make(chan error, 1)
+	go func() {
+		firstDone <- writer.Write(v1, broker.Add, cfg)
+	}()
+	<-inner.addStarted
+
+	secondDone := make(chan error, 1)
+	go func() {
+		secondDone <- writer.Write(v2, broker.Update, cfg)
+	}()
+
+	close(inner.releaseAdd)
+	assert.NoError(t, <-firstDone)
+	assert.NoError(t, <-secondDone)
+
+	// Cached hash must match v2 (last executed), so repeating v2 skips while
+	// reverting to v1 must publish.
+	assert.NoError(t, writer.Write(v2, broker.Update, cfg))
+	assert.NoError(t, writer.Write(v1, broker.Update, cfg))
+	assert.Equal(t, []string{revFirst, revSecond, revFirst}, inner.rvs)
+}
+
+func TestContentDeduplicatorWriter_DistinctPublishSubjectsIndependent(t *testing.T) {
+	mock := &mockWriter{}
+	writer := NewContentDeduplicatorWriter(mock)
+	res := resourceWithUID("uid-1", "100")
+
+	const subjectA = "meshery.subject.a"
+	const subjectB = "meshery.subject.b"
+
+	assert.NoError(t, writer.Write(res, broker.Add, config.PipelineConfig{PublishTo: subjectA}))
+	assert.NoError(t, writer.Write(res, broker.Add, config.PipelineConfig{PublishTo: subjectB}))
+	assert.NoError(t, writer.Write(res, broker.Update, config.PipelineConfig{PublishTo: subjectA}))
+
+	assert.Len(t, mock.written, 2, "identical UID on distinct PublishTo subjects must not suppress each other")
+}
+
+func TestContentDeduplicatorWriter_LRUBoundAndReset(t *testing.T) {
+	const lruRev = "lru-1"
+	mock := &mockWriter{}
+	writer := newContentDeduplicatorWriterWithLimit(mock, 2)
+	cfg := config.PipelineConfig{}
+
+	a := resourceWithUID("uid-lru-a", lruRev)
+	b := resourceWithUID("uid-lru-b", lruRev)
+	c := resourceWithUID("uid-lru-c", lruRev)
+
+	assert.NoError(t, writer.Write(a, broker.Add, cfg))
+	assert.NoError(t, writer.Write(b, broker.Add, cfg))
+	// Refresh uid-lru-a so uid-lru-b becomes the LRU entry.
+	assert.NoError(t, writer.Write(a, broker.Update, cfg))
+	assert.NoError(t, writer.Write(c, broker.Add, cfg))
+
+	assert.Equal(t, 2, cachedEntryCount(writer))
+	assert.False(t, hasCachedEntry(writer, "uid-lru-b", ""), "least recently used entry should be evicted")
+
+	writer.Reset()
+	assert.Equal(t, 0, cachedEntryCount(writer))
+	assert.NoError(t, writer.Write(a, broker.Add, cfg))
+	assert.Len(t, mock.written, 4, "Reset must allow previously cached UIDs to publish fresh")
+}
+
+func TestContentDeduplicatorWriter_NilSafety(t *testing.T) {
+	var nilWriter *ContentDeduplicatorWriter
+	nilWriter.Reset()
+	assert.Error(t, nilWriter.Write(resourceWithUID("uid-1", "100"), broker.Add, config.PipelineConfig{}))
+
+	zeroWriter := &ContentDeduplicatorWriter{}
+	assert.Error(t, zeroWriter.Write(resourceWithUID("uid-1", "100"), broker.Add, config.PipelineConfig{}))
 }
