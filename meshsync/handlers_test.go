@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -289,24 +290,16 @@ func crdEvent(eventType watch.EventType, group, plural, version string) watch.Ev
 }
 
 // resyncSignaled runs handleCRDEvent and reports whether it requested an informer
-// resync (a blocking send on the ReSync channel).
+// resync on the buffered ReSync channel without blocking.
 func resyncSignaled(t *testing.T, h *Handler, event watch.Event) bool {
 	t.Helper()
-	done := make(chan struct{})
-	go func() {
-		h.handleCRDEvent(event)
-		close(done)
-	}()
+	h.handleCRDEvent(event)
 
 	resyncCh := h.channelPool[channels.ReSync].(channels.ReSyncChannel)
 	select {
 	case <-resyncCh:
-		<-done // let the (now unblocked) ReSyncInformer send return
 		return true
-	case <-done:
-		return false
-	case <-time.After(2 * time.Second):
-		t.Fatal("handleCRDEvent did not complete in time")
+	default:
 		return false
 	}
 }
@@ -1059,4 +1052,65 @@ func TestRunLifecycleAndChannelsNilLogDoNotPanic(t *testing.T) {
 	}
 
 	assertRunResyncAndStop(t, h, stopCh, resyncCh, restarted)
+}
+
+func TestWatchIteration_StopsWhenStopChannelCloses(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	runCase := func(t *testing.T, name string, iterFn func(*Handler) error) {
+		t.Helper()
+		t.Run(name, func(t *testing.T) {
+			stopCh := channels.NewStopChannel()
+			fakeWatcher := watch.NewFake()
+			watchStarted := make(chan struct{}, 1)
+
+			dyClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+			dyClient.PrependWatchReactor("*", func(_ k8stesting.Action) (bool, watch.Interface, error) {
+				select {
+				case watchStarted <- struct{}{}:
+				default:
+				}
+				return true, fakeWatcher, nil
+			})
+
+			h := &Handler{
+				Log: testLogger(t),
+				kubeClient: &mesherykube.Client{
+					DynamicKubeClient: dyClient,
+				},
+				channelPool: map[string]channels.GenericChannel{
+					channels.Stop: stopCh,
+				},
+			}
+
+			done := make(chan error, 1)
+			go func() {
+				done <- iterFn(h)
+			}()
+
+			select {
+			case <-watchStarted:
+			case <-time.After(2 * time.Second):
+				t.Fatal("watch did not start in time")
+			}
+
+			stopCh.Stop()
+
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("watch iteration returned error = %v, want nil", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("watch iteration did not exit after stop signal")
+			}
+
+			if !fakeWatcher.IsStopped() {
+				t.Fatal("expected watcher to be stopped when iteration exits")
+			}
+		})
+	}
+
+	runCase(t, "watchCRDsIteration", func(h *Handler) error { return h.watchCRDsIteration() })
+	runCase(t, "watchMeshsyncCRIteration", func(h *Handler) error { return h.watchMeshsyncCRIteration() })
 }

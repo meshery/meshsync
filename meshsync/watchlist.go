@@ -15,7 +15,6 @@
 package meshsync
 
 import (
-	"context"
 	"maps"
 	"slices"
 
@@ -45,7 +44,7 @@ func (h *Handler) WatchMeshsyncCR() {
 }
 
 func (h *Handler) watchMeshsyncCRIteration() error {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := h.stopContext()
 	defer cancel()
 
 	if h.kubeClient == nil || h.kubeClient.DynamicKubeClient == nil {
