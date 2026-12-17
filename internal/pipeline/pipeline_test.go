@@ -10,7 +10,11 @@ import (
 	meshkiterrors "github.com/meshery/meshkit/errors"
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic/dynamicinformer"
@@ -223,4 +227,135 @@ func TestPipelineRun_EmptyAndCancel(t *testing.T) {
 	if err := (&StartInformers{}).Cancel(); err != nil {
 		t.Fatalf("StartInformers.Cancel() = %v, want nil", err)
 	}
+}
+
+// TestInformerResyncVsFreshDiscoveryRecovery proves the FD2 Open Question 5
+// recovery contract directly against client-go's DynamicSharedInformerFactory:
+//
+//  1. A periodic client-go informer resync on the same factory fires UpdateFunc
+//     with an unchanged resourceVersion (not AddFunc), which handlers.go
+//     suppresses — so periodic informer resync does NOT recover an Add/Update
+//     dropped under queue overflow (and production GetDynamicInformer passes
+//     resyncPeriod=0 anyway).
+//  2. A fresh DynamicSharedInformerFactory + pipeline.New (what
+//     Handler.restartDiscovery builds on an explicit ReSync) lists from empty
+//     caches and DOES re-fire AddFunc for every existing object, recovering
+//     previously dropped items.
+func TestInformerResyncVsFreshDiscoveryRecovery(t *testing.T) {
+	log := newTestLogger(t)
+	gadgetGVR := schema.GroupVersionResource{Group: "resync.test", Version: "v1", Resource: "gadgets"}
+	g1 := &unstructured.Unstructured{}
+	g1.SetGroupVersionKind(schema.GroupVersionKind{Group: "resync.test", Version: "v1", Kind: "Gadget"})
+	g1.SetNamespace("default")
+	g1.SetName("g1")
+	g1.SetResourceVersion("100")
+
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{gadgetGVR: "GadgetList"},
+		g1,
+	)
+
+	plConfigs := map[string]internalconfig.PipelineConfigs{
+		internalconfig.LocalResourceKey: {
+			{
+				Name:      "gadgets.v1.resync.test",
+				PublishTo: "meshery.meshsync.core",
+				Events:    []string{string(broker.Add), string(broker.Update), string(broker.Delete)},
+			},
+		},
+	}
+
+	// Subtest 1: Periodic informer resync (non-zero resync period) on the same factory
+	// fires UpdateFunc with unchanged resourceVersion, which is suppressed and never re-fires AddFunc.
+	t.Run("periodic informer resync does not re-fire AddFunc", func(t *testing.T) {
+		var mu sync.Mutex
+		var events []broker.EventType
+		emit := func(_ model.DiscoveredResource, evtype broker.EventType, _ internalconfig.PipelineConfig) error {
+			mu.Lock()
+			events = append(events, evtype)
+			mu.Unlock()
+			return nil
+		}
+
+		factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 20*time.Millisecond, metav1.NamespaceAll, nil)
+		stopCh := make(chan struct{})
+		defer func() {
+			close(stopCh)
+			factory.Shutdown()
+		}()
+
+		pl := New(log, factory, emit, plConfigs, stopCh, "test-cluster", internalconfig.OutputFiltrationContainer{})
+		res := pl.Run()
+		require.NotNil(t, res)
+		require.NoError(t, res.Error)
+
+		require.Eventually(t, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(events) == 1
+		}, time.Second, 5*time.Millisecond)
+
+		// Wait across multiple 20ms periodic resync ticks; UpdateFunc must suppress every equal-RV resync.
+		time.Sleep(100 * time.Millisecond)
+
+		mu.Lock()
+		got := append([]broker.EventType(nil), events...)
+		mu.Unlock()
+		assert.Equal(t, []broker.EventType{broker.Add}, got)
+	})
+
+	// Subtest 2: A fresh DynamicSharedInformerFactory + pipeline.New (explicit ReSync)
+	// starts with empty caches and re-fires AddFunc for every existing object, recovering a prior drop.
+	t.Run("fresh discovery factory re-fires AddFunc and recovers dropped object", func(t *testing.T) {
+		var mu sync.Mutex
+		dropFirstRun := true
+		var recovered []string
+
+		emit := func(res model.DiscoveredResource, evtype broker.EventType, _ internalconfig.PipelineConfig) error {
+			mu.Lock()
+			defer mu.Unlock()
+			if dropFirstRun {
+				// Simulate an Add dropped at queue overflow during run 1.
+				return nil
+			}
+			if evtype == broker.Add && res.Kubernetes != nil && res.Kubernetes.KubernetesResourceMeta != nil {
+				recovered = append(recovered, res.Kubernetes.KubernetesResourceMeta.Name)
+			}
+			return nil
+		}
+
+		// Run 1: initial Add is dropped.
+		factory1 := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, metav1.NamespaceAll, nil)
+		stopCh1 := make(chan struct{})
+		pl1 := New(log, factory1, emit, plConfigs, stopCh1, "test-cluster", internalconfig.OutputFiltrationContainer{})
+		res1 := pl1.Run()
+		require.NotNil(t, res1)
+		require.NoError(t, res1.Error)
+		close(stopCh1)
+		factory1.Shutdown()
+
+		mu.Lock()
+		assert.Empty(t, recovered)
+		dropFirstRun = false
+		mu.Unlock()
+
+		// Run 2 (explicit ReSync): fresh factory with empty caches re-fires AddFunc for w1.
+		factory2 := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, metav1.NamespaceAll, nil)
+		stopCh2 := make(chan struct{})
+		defer func() {
+			close(stopCh2)
+			factory2.Shutdown()
+		}()
+		pl2 := New(log, factory2, emit, plConfigs, stopCh2, "test-cluster", internalconfig.OutputFiltrationContainer{})
+		res2 := pl2.Run()
+		require.NotNil(t, res2)
+		require.NoError(t, res2.Error)
+
+		require.Eventually(t, func() bool {
+			mu.Lock()
+			defer mu.Unlock()
+			return len(recovered) == 1 && recovered[0] == "g1"
+		}, time.Second, 5*time.Millisecond)
+	})
 }
