@@ -70,7 +70,7 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 	crdConfigs, errGetMeshsyncCRDConfigs := getMeshsyncCRDConfigs(useCRDFlag, kubeClient)
 	if errGetMeshsyncCRDConfigs != nil {
 		// no configs found from meshsync CRD log warning
-		log.Warnf("meshsync: %v", errGetMeshsyncCRDConfigs)
+		logWarnf(log, "meshsync: %v", errGetMeshsyncCRDConfigs)
 	}
 	// Config init and seed
 	cfg, err := config.New(options.MeshkitConfigProvider)
@@ -156,7 +156,7 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 		// default is to republish everything. Operators who want to trade a small
 		// amount of memory for reduced broker/DB churn enable it explicitly.
 		if brokerContentDedupEnabled() {
-			log.Info("meshsync: broker content deduplication enabled")
+			logInfo(log, "meshsync: broker content deduplication enabled")
 			brokerWriter = output.NewContentDeduplicatorWriter(brokerWriter)
 		}
 		outputProcessor.SetOutput(brokerWriter)
@@ -274,11 +274,11 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 			stopCh,
 			discovery.WriterEmitFunc(outputProcessor),
 		); errWatch != nil {
-			log.Error(errWatch)
+			logError(log, errWatch)
 		}
 	}()
 
-	log.Info("meshsync: run started")
+	logInfo(log, "meshsync: run started")
 	// Handle graceful shutdown
 	osCh := chPool[channels.OS].(channels.OSChannel)
 	signal.Notify(osCh, syscall.SIGTERM, os.Interrupt)
@@ -290,7 +290,7 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 	close(stopCh)
 	discoverer.Shutdown()
 	<-watchDone
-	log.Info("meshsync: shutting down")
+	logInfo(log, "meshsync: shutting down")
 
 	return nil
 }
@@ -313,10 +313,10 @@ func waitForShutdown(
 
 	select {
 	case <-timeoutCh:
-		log.Debugf("meshsync: stopping after %s", stopAfter)
+		logDebugf(log, "meshsync: stopping after %s", stopAfter)
 	case <-osCh:
 	case <-ctx.Done():
-		log.Debug("meshsync: cancellation signal received from client code")
+		logDebug(log, "meshsync: cancellation signal received from client code")
 	}
 }
 
@@ -382,7 +382,7 @@ func connectivityTest(log logger.Handler, pingEndpoint string, brokerURL string,
 		if errPing == nil {
 			return nil
 		}
-		log.Warnf("meshsync: broker connectivity test failed for %s: %v, retrying...", pingURL, errPing)
+		logWarnf(log, "meshsync: broker connectivity test failed for %s: %v, retrying...", pingURL, errPing)
 		if time.Now().After(deadline) {
 			return fmt.Errorf("broker connectivity test did not succeed within %s: %s: %w", timeout, pingURL, errPing)
 		}
@@ -455,12 +455,14 @@ func determineUseCRDFlag(
 	crd, errGetMeshsyncCRD := config.GetMeshsyncCRD(kubeClient.DynamicKubeClient)
 	useCRDFlag := crd != nil && errGetMeshsyncCRD == nil
 	if useCRDFlag {
-		log.Debugf(
+		logDebugf(
+			log,
 			"meshsync: running in %s output mode and meshsync CRD is present in the cluster",
 			options.OutputMode,
 		)
 	} else {
-		log.Debugf(
+		logDebugf(
+			log,
 			"meshsync: running in %s mode and NO meshsync CRD is present in the cluster",
 			options.OutputMode,
 		)

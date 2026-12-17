@@ -9,6 +9,42 @@ import (
 	"github.com/meshery/meshkit/logger"
 )
 
+func logInfo(log logger.Handler, args ...any) {
+	if log != nil {
+		log.Info(args...)
+	}
+}
+
+func logInfof(log logger.Handler, format string, args ...any) {
+	if log != nil {
+		log.Infof(format, args...)
+	}
+}
+
+func logWarnf(log logger.Handler, format string, args ...any) {
+	if log != nil {
+		log.Warnf(format, args...)
+	}
+}
+
+func logDebug(log logger.Handler, args ...any) {
+	if log != nil {
+		log.Debug(args...)
+	}
+}
+
+func logDebugf(log logger.Handler, format string, args ...any) {
+	if log != nil {
+		log.Debugf(format, args...)
+	}
+}
+
+func logError(log logger.Handler, err error) {
+	if log != nil {
+		log.Error(err)
+	}
+}
+
 // healthServer exposes minimal liveness and readiness endpoints:
 //
 //   - GET /healthz always returns 200 and only signals that the process
@@ -76,15 +112,15 @@ func (h *healthServer) start(log logger.Handler, addr string) func() {
 		Handler:           h.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	log.Infof("meshsync: health endpoints /healthz and /readyz listening on %s", addr)
+	logInfof(log, "meshsync: health endpoints /healthz and /readyz listening on %s", addr)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Warnf("meshsync: health endpoints server on %s stopped: %v", addr, err)
+			logWarnf(log, "meshsync: health endpoints server on %s stopped: %v", addr, err)
 		}
 	}()
 	return func() {
 		if err := srv.Close(); err != nil {
-			log.Warnf("meshsync: health endpoints server close failed: %v", err)
+			logWarnf(log, "meshsync: health endpoints server close failed: %v", err)
 		}
 	}
 }
