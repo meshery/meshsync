@@ -2,12 +2,42 @@ package meshsync
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"sync/atomic"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/meshery/meshkit/logger"
+	"github.com/sirupsen/logrus"
+	gormlogger "gorm.io/gorm/logger"
 )
+
+type noopLogger struct{}
+
+func (noopLogger) Info(...interface{})                  {}
+func (noopLogger) Infof(string, ...interface{})         {}
+func (noopLogger) Debug(...interface{})                 {}
+func (noopLogger) Debugf(string, ...interface{})        {}
+func (noopLogger) Warn(error)                           {}
+func (noopLogger) Warnf(string, ...interface{})         {}
+func (noopLogger) Error(error)                          {}
+func (noopLogger) Errorf(string, ...interface{})        {}
+func (noopLogger) Fatal(error)                          {}
+func (noopLogger) Fatalf(string, ...interface{})        {}
+func (noopLogger) SetLevel(logrus.Level)                {}
+func (noopLogger) GetLevel() logrus.Level               { return logrus.PanicLevel }
+func (noopLogger) UpdateLogOutput(io.Writer)            {}
+func (noopLogger) UpdateErrorLogOutput(io.Writer)       {}
+func (noopLogger) ControllerLogger() logr.Logger        { return logr.Discard() }
+func (noopLogger) DatabaseLogger() gormlogger.Interface { return gormlogger.Discard }
+
+func normalizeLogger(log logger.Handler) logger.Handler {
+	if log != nil {
+		return log
+	}
+	return noopLogger{}
+}
 
 func logInfo(log logger.Handler, args ...any) {
 	if log != nil {

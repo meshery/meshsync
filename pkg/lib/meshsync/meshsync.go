@@ -236,7 +236,7 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 		return k8sdiscovery.New(k8sdiscovery.Options{
 			Config:     cfg,
 			KubeClient: kubeClient,
-			Log:        log,
+			Log:        normalizeLogger(log),
 			Broker:     br,
 			// The Kubernetes Discoverer's Handler needs a writer at construction;
 			// Watch replaces its emit with the one passed below.
