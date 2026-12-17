@@ -50,7 +50,7 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 
 ## Discovery Pipeline (`internal/pipeline`)
 
-- Built on `github.com/myntra/pipeline`. `pipeline.New(...)` constructs **fresh stages on every call** - it runs once at startup and again on every resync, so stages/steps must never be cached in package-level state (a shared stage would retain a shut-down informer factory and a closed stop channel from a prior run).
+- `pipeline.New(...)` constructs **fresh stages on every call** with per-instance execution state (no shared package-level pipeline registry or stages) — it runs once at startup and again on every resync, so stages/steps never retain a shut-down informer factory or a closed stop channel from a prior run.
 - Three stages, run in order: **global-resource discovery**, **local-resource discovery** (both register one informer step per configured resource kind, skipping any kind excluded by `outputFiltration.ResourceSet`), then **StartInformers** (starts every registered informer against the given stop channel, then waits for their caches to sync, two minutes at most).
 - `internal/pipeline/step.go` defines the per-resource-kind informer registration step; `internal/pipeline/handlers.go` defines the Add/Update/Delete event callbacks. `UpdateFunc` compares `oldObj.GetResourceVersion()` and `obj.GetResourceVersion()` to suppress no-op informer resyncs, and `publishItem` checks `config.Events` (`ADDED`, `MODIFIED`, `DELETED`) and namespace filtration before converting an informer object into a `model.KubernetesResource`, wrapping it in a `model.DiscoveredResource`, and handing it to the injected `discovery.EmitFunc`.
 
