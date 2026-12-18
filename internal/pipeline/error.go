@@ -14,6 +14,7 @@ const (
 	ErrWriteOutputCode        = "1015"
 	ErrNilInformerFactoryCode = "1034"
 	ErrInvalidRequestDataCode = "1035"
+	ErrEmptyPipelineCode      = "replace_me"
 )
 
 func ErrDynamicClient(name string, err error) error {
@@ -55,5 +56,16 @@ func ErrInvalidRequestData(data any) error {
 		[]string{fmt.Sprintf("Expected map[string]cache.Store in pipeline request data, got %T", data)},
 		[]string{"Previous pipeline stage produced an unexpected data type"},
 		[]string{"Ensure upstream pipeline steps pass a map[string]cache.Store in Request.Data"},
+	)
+}
+
+func ErrEmptyPipeline(reason string) error {
+	return errors.New(
+		ErrEmptyPipelineCode,
+		errors.Alert,
+		[]string{"Empty pipeline configuration"},
+		[]string{reason},
+		[]string{"Pipeline execution was invoked with zero stages or a stage containing zero steps"},
+		[]string{"Populate at least one stage and step before calling Pipeline.Run"},
 	)
 }
