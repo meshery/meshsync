@@ -28,6 +28,7 @@ import (
 
 type tier3Pipeline struct {
 	stopCh   chan struct{}
+	doneCh   chan struct{}
 	stopOnce sync.Once
 	entries  config.PipelineConfigs
 }
@@ -108,6 +109,9 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 	if h.tier3Managers == nil {
 		h.tier3Managers = make(map[string]*tier3Pipeline)
 	}
+	if h.tier3Active == nil {
+		h.tier3Active = make(map[*tier3Pipeline]struct{})
+	}
 
 	for name, mgr := range h.tier3Managers {
 		if _, keep := desired[name]; !keep {
@@ -134,13 +138,22 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 			h.logDebugf("Skipping Tier-3 pipeline for %q: no scoped pipeline configs for key %q", name, d.Tier3ResourceKey)
 			continue
 		}
-		mgr := &tier3Pipeline{stopCh: make(chan struct{}), entries: nextEntries}
+		mgr := &tier3Pipeline{
+			stopCh:  make(chan struct{}),
+			doneCh:  make(chan struct{}),
+			entries: nextEntries,
+		}
 		h.tier3Managers[name] = mgr
-		h.tier3Wg.Add(1)
-		go func(infraName string, cfgs map[string]config.PipelineConfigs, ch chan struct{}) {
-			defer h.tier3Wg.Done()
-			h.runTier3Pipeline(infraName, cfgs, ch)
-		}(name, scoped, mgr.stopCh)
+		h.tier3Active[mgr] = struct{}{}
+		go func(infraName string, cfgs map[string]config.PipelineConfigs, m *tier3Pipeline) {
+			defer func() {
+				close(m.doneCh)
+				h.tier3Mu.Lock()
+				delete(h.tier3Active, m)
+				h.tier3Mu.Unlock()
+			}()
+			h.runTier3Pipeline(infraName, cfgs, m.stopCh)
+		}(name, scoped, mgr)
 	}
 	h.tier3Mu.Unlock()
 }
@@ -254,7 +267,7 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 
 // ShutdownTier3Pipelines stops every running Tier-3 pipeline, clears the active
 // manager registry, and waits for all Tier-3 goroutines to exit. It is safe to
-// call multiple times.
+// call multiple times or concurrently with reconciliation.
 func (h *Handler) ShutdownTier3Pipelines() {
 	h.tier3Mu.Lock()
 	for name, mgr := range h.tier3Managers {
@@ -262,7 +275,14 @@ func (h *Handler) ShutdownTier3Pipelines() {
 		mgr.stop()
 		delete(h.tier3Managers, name)
 	}
+	active := make([]*tier3Pipeline, 0, len(h.tier3Active))
+	for mgr := range h.tier3Active {
+		mgr.stop()
+		active = append(active, mgr)
+	}
 	h.tier3Mu.Unlock()
 
-	h.tier3Wg.Wait()
+	for _, mgr := range active {
+		<-mgr.doneCh
+	}
 }

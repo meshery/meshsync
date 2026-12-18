@@ -74,7 +74,7 @@ type Handler struct {
 	// Tier-3 conditional pipeline tracking (guarded by tier3Mu)
 	tier3Mu       sync.Mutex
 	tier3Managers map[string]*tier3Pipeline
-	tier3Wg       sync.WaitGroup
+	tier3Active   map[*tier3Pipeline]struct{}
 	// Optional test/extension hooks; nil uses defaults in tier3.go.
 	tier3Signatures []infra.InfraSignature
 	tier3Starter    func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})

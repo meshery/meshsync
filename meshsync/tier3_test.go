@@ -648,3 +648,44 @@ func TestTier3_ResyncShutsDownTier3BeforeInformerUpdate(t *testing.T) {
 	assert.True(t, updaterSawStopped, "expected Tier-3 stopCh to close before UpdateInformer")
 	assert.True(t, updaterSawEmptyManagers, "expected tier3Managers to be cleared before UpdateInformer")
 }
+
+func TestTier3_ConcurrentReconcileAndShutdownNoRace(t *testing.T) {
+	h, _ := newTier3TestHandler(t)
+	h.tier3Starter = func(_ string, _ map[string]config.PipelineConfigs, stopCh chan struct{}) {
+		<-stopCh
+	}
+
+	stores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+		),
+	}
+	cfg := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
+
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 25 {
+				h.runInfraDetectionAndTier3(cfg, stores)
+			}
+		}()
+	}
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 25 {
+				h.ShutdownTier3Pipelines()
+			}
+		}()
+	}
+	wg.Wait()
+	h.ShutdownTier3Pipelines()
+
+	h.tier3Mu.Lock()
+	assert.Empty(t, h.tier3Managers)
+	assert.Empty(t, h.tier3Active)
+	h.tier3Mu.Unlock()
+}
