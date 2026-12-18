@@ -554,7 +554,7 @@ func jitter(d time.Duration) time.Duration {
 }
 
 func (h *Handler) watchCRDsIteration() error {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := h.stopContext()
 	defer cancel()
 
 	crdWatcher, err := h.createCRDWatcher(ctx)

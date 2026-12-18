@@ -15,6 +15,8 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
+const meshsyncMetaEntity = "meshsync-meta"
+
 type requestChannelCaptureBroker struct {
 	broker.Handler
 	subscribed chan chan *broker.Message
@@ -159,7 +161,7 @@ func TestHandleRequestNilLogAndNilBrokerDoNotPanic(t *testing.T) {
 	}, nil)
 	h.handleRequest(&broker.Message{
 		Request: &broker.RequestObject{
-			Entity: "meshsync-meta",
+			Entity: meshsyncMetaEntity,
 		},
 	}, nil)
 	h.handleRequest(&broker.Message{
@@ -177,4 +179,132 @@ func TestHandleRequestNilLogAndNilBrokerDoNotPanic(t *testing.T) {
 			Entity: broker.ExecRequestEntity,
 		},
 	}, nil)
+}
+
+func TestHandleResyncRequest_NonBlocking(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	t.Run("coalesces when Run has not drained ReSync and stop is nil", func(t *testing.T) {
+		resyncCh := channels.NewReSyncChannel()
+		h := &Handler{
+			Log: newTestLogger(t),
+			channelPool: map[string]channels.GenericChannel{
+				channels.ReSync: resyncCh,
+			},
+		}
+
+		// Two consecutive resync requests with no active Run() consumer must
+		// coalesce into a single buffered token without blocking.
+		h.handleResyncRequest()
+		h.handleResyncRequest()
+
+		if len(resyncCh) != 1 {
+			t.Fatalf("len(resyncCh) = %d, want 1", len(resyncCh))
+		}
+	})
+
+	t.Run("drops resync when stop channel is closed", func(t *testing.T) {
+		stopCh := channels.NewStopChannel()
+		stopCh.Stop()
+		resyncCh := channels.NewReSyncChannel()
+
+		h := &Handler{
+			Log: newTestLogger(t),
+			channelPool: map[string]channels.GenericChannel{
+				channels.Stop:   stopCh,
+				channels.ReSync: resyncCh,
+			},
+		}
+
+		h.handleResyncRequest()
+		if len(resyncCh) != 0 {
+			t.Fatalf("len(resyncCh) = %d, want 0 after stop", len(resyncCh))
+		}
+	})
+}
+
+func TestListenToRequests_DoesNotStallOnSaturatedReSync(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	cfg, err := configprovider.NewInMem(configprovider.Options{})
+	if err != nil {
+		t.Fatalf("NewInMem() error = %v", err)
+	}
+	if err := cfg.SetObject(config.ListenersKey, config.Listeners); err != nil {
+		t.Fatalf("SetObject(ListenersKey) error = %v", err)
+	}
+
+	subscribed := make(chan chan *broker.Message, 1)
+	published := make(chan string, 1)
+	b := &listenSpyBroker{
+		requestChannelCaptureBroker: requestChannelCaptureBroker{
+			Handler:    channel.NewChannelBrokerHandler(),
+			subscribed: subscribed,
+		},
+		published: published,
+	}
+
+	stopCh := channels.NewStopChannel()
+	resyncCh := channels.NewReSyncChannel()
+	// Pre-fill ReSync as if Run() is mid-restartDiscovery.
+	resyncCh.ReSyncInformerWithStop(stopCh)
+
+	h := &Handler{
+		Config: cfg,
+		Log:    newTestLogger(t),
+		Broker: b,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop:   stopCh,
+			channels.ReSync: resyncCh,
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		h.ListenToRequests()
+		close(done)
+	}()
+
+	var reqCh chan *broker.Message
+	select {
+	case reqCh = <-subscribed:
+	case <-time.After(2 * time.Second):
+		stopCh.Stop()
+		<-done
+		t.Fatal("ListenToRequests did not subscribe")
+	}
+
+	reqCh <- &broker.Message{Request: &broker.RequestObject{Entity: broker.ReSyncDiscoveryEntity}}
+	reqCh <- &broker.Message{Request: &broker.RequestObject{Entity: meshsyncMetaEntity}}
+
+	select {
+	case subj := <-published:
+		if subj != meshsyncMetaEntity {
+			t.Fatalf("published subject = %q, want %q", subj, meshsyncMetaEntity)
+		}
+	case <-time.After(2 * time.Second):
+		stopCh.Stop()
+		<-done
+		t.Fatal("ListenToRequests stalled before handling subsequent request")
+	}
+
+	stopCh.Stop()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ListenToRequests did not exit after stop signal")
+	}
+}
+
+type listenSpyBroker struct {
+	requestChannelCaptureBroker
+	published chan string
+}
+
+func (b *listenSpyBroker) Publish(subject string, _ *broker.Message) error {
+	select {
+	case b.published <- subject:
+	default:
+	}
+	return nil
 }

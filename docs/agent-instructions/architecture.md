@@ -62,7 +62,8 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 - An absent `spec`, an absent or `null` `spec.watch-list`, or a `watch-list` whose `whitelist` and `blacklist` data are both blank falls back to `GetMeshsyncCRDConfigsLocal()`. A reload applies the same fallback, because `WatchMeshsyncCR` parses with `config.ParseMeshsyncCR`. A non-map `spec`, malformed JSON, both lists set, and an explicit empty `[]` list return an `ErrInitConfig`-coded error.
 - An optional `tier-config` JSON key in `spec.watch-list.data` is parsed into `MeshsyncConfig.Discovery` (`*DiscoveryConfig`). When `tier-config` is absent or blank, `Discovery` stays `nil` (legacy whitelist/blacklist behavior). When present, an omitted `mode` defaults to `tiered`; supported modes are `whitelist-blacklist` (always disables Tier-3 even if `enabledInfra` is set) and `tiered`. Unknown fields, trailing JSON data, blank entries, and duplicate entries (after whitespace trimming) in `enabledInfra`/`disabledInfra` are rejected; infra names are trimmed during parsing. A malformed `tier-config` logs `ErrInvalidTierConfig` (`1029`) loudly (falling back to Go's standard `log` package if MeshKit logger creation fails) and is intentionally non-fatal: `Discovery` stays `nil` so legacy whitelist/blacklist discovery continues unaffected. Default `config.Pipelines` entries are tagged `Tier1` when unspecified. These changes cover config parsing and types only; runtime Tier-3 infrastructure detection and conditional pipeline lifecycle wiring are deferred to follow-up PRs tracked under `#717`.
 - `config.Pipelines` is the default pipeline template every watch-list is filtered from; it is never overwritten at runtime, so a later, wider whitelist still finds every kind.
-- The CRD watch and the MeshSync CR watch both read-modify-write `ResourcesKey`, `Handler.BlackList` and `Handler.knownCRDs`, so each does so under `Handler.configMu`. The `ReSync` send happens after the lock is released: it blocks until `Run` receives it.
+- The CRD watch and the MeshSync CR watch both read-modify-write `ResourcesKey`, `Handler.BlackList` and `Handler.knownCRDs`, so each does so under `Handler.configMu`. The `ReSync` send happens after the lock is released: `ReSyncChannel` has capacity `1` (`NewReSyncChannel`) and `ReSyncInformerWithStop` coalesces duplicate triggers non-blockingly while honoring `StopChannel`, so producers (`WatchCRDs`, `WatchMeshsyncCR`, `ListenToRequests`) never stall or drop triggers during `restartDiscovery`.
+- Both `watchCRDsIteration` and `watchMeshsyncCRIteration` derive their watch context from `Handler.stopContext()`, ensuring active Kubernetes watch requests abort immediately when `StopChannel` closes.
 - `OutputFiltrationContainer` / `OutputResourceSet` (referenced from `meshsync.Handler`) carry the `-outputNamespaces` / `-outputResources` CLI restrictions through to the pipeline and output writer.
 
 ## Infrastructure Detection (`internal/infra`)
@@ -100,7 +101,7 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 
 ## Channels (`internal/channels`)
 
-- `channel.go` / `generic.go` / `system.go` / `broker.go` define small typed channels (e.g. `StructChannel`) used for coordination (stop signals, broker request/response) between the handler and the pipeline - not a general pub/sub system.
+- `channel.go` / `generic.go` / `system.go` / `broker.go` define small typed channels (`StopChannel`, 1-buffered coalescing `ReSyncChannel`, broker request/error channels) used for coordination between the handler and the pipeline - not a general pub/sub system. Every `Stop()` implementation is idempotent and non-blocking via `select` (never blocking-receive).
 
 ## Interactive Sessions (exec / log stream)
 

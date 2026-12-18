@@ -97,9 +97,6 @@ func newWatchListTestHandler(t *testing.T, startup *config.MeshsyncConfig) *Hand
 	if err := cfg.SetObject(config.ResourcesKey, seed); err != nil {
 		t.Fatalf("failed to seed resources: %v", err)
 	}
-	// A non-nil Stop channel makes the resync send block until the test
-	// receives it; with none, ReSyncInformerWithStop drops the signal when the
-	// receiver is not ready yet.
 	stopCh := channels.NewStopChannel()
 	t.Cleanup(func() { close(stopCh) })
 	h := &Handler{
@@ -154,23 +151,13 @@ func assertWatched(t *testing.T, h *Handler, when string, watched, unwatched []s
 // an informer resync, plus the error it returned.
 func crResyncSignaled(t *testing.T, h *Handler, event watch.Event) (bool, error) {
 	t.Helper()
-	var err error
-	done := make(chan struct{})
-	go func() {
-		err = h.handleMeshsyncCREvent(event)
-		close(done)
-	}()
-
+	err := h.handleMeshsyncCREvent(event)
 	resyncCh := h.channelPool[channels.ReSync].(channels.ReSyncChannel)
 	select {
 	case <-resyncCh:
-		<-done
 		return true, err
-	case <-done:
+	default:
 		return false, err
-	case <-time.After(2 * time.Second):
-		t.Fatal("handleMeshsyncCREvent did not complete in time")
-		return false, nil
 	}
 }
 
