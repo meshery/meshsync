@@ -4,6 +4,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -56,5 +57,73 @@ func TestConnectivityTestReachesAnIPv6Broker(t *testing.T) {
 	port := strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
 	if err := connectivityTest(newLibTestLogger(t), ":"+port+"/connz", "nats://[::1]:4222", 2*time.Second); err != nil {
 		t.Fatalf("connectivityTest with an IPv6 broker: %v", err)
+	}
+}
+
+func TestBrokerPingURLsMultiServerSeedList(t *testing.T) {
+	got, err := brokerPingURLs("nats://nats-0:4222, nats-1:4222 , tls://user:pass@nats-2:4222", ":8222/connz")
+	if err != nil {
+		t.Fatalf("brokerPingURLs unexpected error: %v", err)
+	}
+	want := []string{
+		"http://nats-0:8222/connz",
+		"http://nats-1:8222/connz",
+		"http://nats-2:8222/connz",
+	}
+	if !slices.Equal(got, want) {
+		t.Fatalf("brokerPingURLs = %v, want %v", got, want)
+	}
+
+	for _, bad := range []string{"", "nats://a:4222,", "nats://a:4222,nats://"} {
+		if urls, err := brokerPingURLs(bad, ":8222/connz"); err == nil {
+			t.Fatalf("brokerPingURLs(%q) = %v, nil; want error", bad, urls)
+		}
+	}
+}
+
+func TestConnectivityTestMultiServerSeedList(t *testing.T) {
+	unhealthySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer unhealthySrv.Close()
+
+	healthySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"num_connections":1}`))
+	}))
+	defer healthySrv.Close()
+
+	client := &http.Client{Timeout: 2 * time.Second}
+	defer client.CloseIdleConnections()
+
+	// First endpoint returns 503, second returns 200: probeAnyBrokerPingURL must succeed.
+	if failedURL, err := probeAnyBrokerPingURL(client, []string{unhealthySrv.URL, healthySrv.URL}); err != nil {
+		t.Fatalf("probeAnyBrokerPingURL failed at %s: %v", failedURL, err)
+	}
+
+	healthyHostPort := healthySrv.Listener.Addr().String()
+	_, healthyPort, err := net.SplitHostPort(healthyHostPort)
+	if err != nil {
+		t.Fatalf("SplitHostPort(%q): %v", healthyHostPort, err)
+	}
+
+	// 127.0.0.2 is not bound by healthySrv (which binds 127.0.0.1), so the first
+	// seed fails while the second succeeds.
+	seedList := "nats://127.0.0.2:4222, nats://" + healthyHostPort
+	if err := connectivityTest(newLibTestLogger(t), ":"+healthyPort+"/connz", seedList, 2*time.Second); err != nil {
+		t.Fatalf("connectivityTest with one healthy seed in multi-server list failed: %v", err)
+	}
+
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen closed probe port: %v", err)
+	}
+	_, closedPort, err := net.SplitHostPort(closedLn.Addr().String())
+	_ = closedLn.Close()
+	if err != nil {
+		t.Fatalf("SplitHostPort: %v", err)
+	}
+	if err := connectivityTest(newLibTestLogger(t), ":"+closedPort+"/connz", seedList, 0); err == nil {
+		t.Fatal("expected connectivityTest to fail when all seed endpoints are unreachable")
 	}
 }

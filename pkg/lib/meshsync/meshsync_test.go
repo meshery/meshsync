@@ -2,13 +2,18 @@ package meshsync
 
 import (
 	"context"
+	"errors"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/meshery/meshkit/broker/channel"
 	"github.com/meshery/meshkit/logger"
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/discovery"
+	"github.com/meshery/meshsync/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -114,7 +119,7 @@ func TestWaitForShutdownDoesNotLeakTimerOnEarlyCancel(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		waitForShutdown(ctx, osCh, time.Hour, log)
+		waitForShutdown(ctx, osCh, nil, time.Hour, log)
 	}()
 
 	cancel()
@@ -134,7 +139,7 @@ func TestWaitForShutdownStopsAfterDuration(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		waitForShutdown(context.Background(), osCh, 15*time.Millisecond, log)
+		waitForShutdown(context.Background(), osCh, nil, 15*time.Millisecond, log)
 	}()
 
 	select {
@@ -162,4 +167,88 @@ func TestDetermineUseCRDFlagAndFallbackOnNotFound(t *testing.T) {
 	localCfg, err := config.GetMeshsyncCRDConfigsLocal()
 	require.NoError(t, err)
 	assert.Equal(t, localCfg, crdCfg)
+}
+
+type stubDiscoverer struct {
+	watchFn      func(ctx context.Context, stopCh <-chan struct{}, emit discovery.EmitFunc) error
+	shutdownOnce sync.Once
+	shutdownCh   chan struct{}
+}
+
+func (d *stubDiscoverer) Platform() string                        { return model.PlatformKubernetes }
+func (d *stubDiscoverer) ScopeID(context.Context) (string, error) { return "test-scope", nil }
+func (d *stubDiscoverer) Discover(context.Context, discovery.EmitFunc) error {
+	return nil
+}
+func (d *stubDiscoverer) Watch(ctx context.Context, stopCh <-chan struct{}, emit discovery.EmitFunc) error {
+	return d.watchFn(ctx, stopCh, emit)
+}
+func (d *stubDiscoverer) Shutdown() {
+	if d.shutdownCh != nil {
+		d.shutdownOnce.Do(func() { close(d.shutdownCh) })
+	}
+}
+
+func runWithStubDiscoverer(t *testing.T, disc discovery.Discoverer) error {
+	t.Helper()
+	ignoreCurrent := goleak.IgnoreCurrent()
+	t.Cleanup(func() {
+		goleak.VerifyNone(t, ignoreCurrent)
+	})
+
+	log := newLibTestLogger(t)
+	br := channel.NewChannelBrokerHandler()
+	t.Cleanup(br.CloseConnection)
+
+	done := make(chan error, 1)
+	go func() {
+		done <- runWithPlatformRegistry(
+			log,
+			func(r *discovery.Registry) {
+				r.Register(model.PlatformKubernetes, func() (discovery.Discoverer, error) {
+					return disc, nil
+				})
+			},
+			WithOutputMode(config.OutputModeBroker),
+			WithBrokerHandler(br),
+			WithKubeConfig(newFakeKubeAPI(t, 200)),
+		)
+	}()
+
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(3 * time.Second):
+		t.Fatal("Run hung in waitForShutdown after discoverer.Watch exited")
+		return nil
+	}
+}
+
+func TestRunExitsPromptlyAndPropagatesEarlyWatchExit(t *testing.T) {
+	t.Run("returns Watch error without hanging in waitForShutdown", func(t *testing.T) {
+		wantErr := errors.New("watch failed immediately")
+		disc := &stubDiscoverer{
+			shutdownCh: make(chan struct{}),
+			watchFn: func(_ context.Context, _ <-chan struct{}, _ discovery.EmitFunc) error {
+				return wantErr
+			},
+		}
+
+		err := runWithStubDiscoverer(t, disc)
+		require.ErrorIs(t, err, wantErr)
+		<-disc.shutdownCh
+	})
+
+	t.Run("exits cleanly when Watch returns nil early", func(t *testing.T) {
+		disc := &stubDiscoverer{
+			shutdownCh: make(chan struct{}),
+			watchFn: func(_ context.Context, _ <-chan struct{}, _ discovery.EmitFunc) error {
+				return nil
+			},
+		}
+
+		err := runWithStubDiscoverer(t, disc)
+		require.NoError(t, err)
+		<-disc.shutdownCh
+	})
 }

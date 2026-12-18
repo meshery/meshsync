@@ -3,7 +3,9 @@ package meshsync
 import (
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -131,26 +133,37 @@ func (h *healthServer) handler() http.Handler {
 	return mux
 }
 
-// start serves the health endpoints on addr in a background goroutine and
-// returns a stop function that shuts the server down (releasing the port and
-// goroutine — Run is a library entry point, so callers may outlive it).
-// A failure to serve (e.g. the port is already taken) is logged and otherwise
-// ignored: health reporting must never take the process down.
+// start binds addr synchronously, serves the health endpoints in a background
+// goroutine, and returns an idempotent stop function that closes the listener
+// and waits for the serving goroutine to exit. A bind or serve failure is
+// logged and otherwise ignored: health reporting must never take the process
+// down.
 func (h *healthServer) start(log logger.Handler, addr string) func() {
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		logWarnf(log, "meshsync: health endpoints server on %s failed to listen: %v", addr, err)
+		return func() {}
+	}
 	srv := &http.Server{
-		Addr:              addr,
+		Addr:              ln.Addr().String(),
 		Handler:           h.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	logInfof(log, "meshsync: health endpoints /healthz and /readyz listening on %s", addr)
+	logInfof(log, "meshsync: health endpoints /healthz and /readyz listening on %s", ln.Addr().String())
+	done := make(chan struct{})
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			logWarnf(log, "meshsync: health endpoints server on %s stopped: %v", addr, err)
+		defer close(done)
+		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+			logWarnf(log, "meshsync: health endpoints server on %s stopped: %v", ln.Addr().String(), serveErr)
 		}
 	}()
+	var stopOnce sync.Once
 	return func() {
-		if err := srv.Close(); err != nil {
-			logWarnf(log, "meshsync: health endpoints server close failed: %v", err)
-		}
+		stopOnce.Do(func() {
+			if closeErr := srv.Close(); closeErr != nil {
+				logWarnf(log, "meshsync: health endpoints server close failed: %v", closeErr)
+			}
+			<-done
+		})
 	}
 }
