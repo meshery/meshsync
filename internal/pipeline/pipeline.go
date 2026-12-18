@@ -28,9 +28,8 @@ func New(
 	ldstage := newRegisterStage(internalconfig.LocalResourceKey, log, informer, plConfigs[internalconfig.LocalResourceKey], emit, clusterID, outputFiltration)
 
 	strtInfmrs := &Stage{
-		Name:       "StartInformers",
-		Concurrent: false,
-		Steps:      []Step{},
+		Name:  "StartInformers",
+		Steps: []Step{},
 	}
 	strtInfmrs.AddStep(newStartInformersStep(stopChan, log, informer))
 
@@ -56,9 +55,8 @@ func newRegisterStage(
 	outputFiltration internalconfig.OutputFiltrationContainer,
 ) *Stage {
 	stage := &Stage{
-		Name:       stageName,
-		Concurrent: false,
-		Steps:      []Step{},
+		Name:  stageName,
+		Steps: []Step{},
 	}
 	for _, cfg := range configs {
 		if shouldFilterOutByName(cfg.Name, outputFiltration.ResourceSet) {

@@ -202,7 +202,9 @@ func TestPipelineRun_EmptyAndCancel(t *testing.T) {
 	}{
 		{"nil pipeline", nil},
 		{"no stages", &Pipeline{}},
+		{"only nil stages", &Pipeline{Stages: []*Stage{nil, nil}}},
 		{"stage with no steps", &Pipeline{Stages: []*Stage{{Name: "empty"}}}},
+		{"stage with only nil steps", &Pipeline{Stages: []*Stage{{Name: "nil-steps", Steps: []Step{nil, nil}}}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res := tc.pl.Run()

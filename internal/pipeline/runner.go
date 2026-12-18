@@ -19,9 +19,8 @@ type Step interface {
 
 // Stage groups ordered discovery steps executed sequentially within a Pipeline run.
 type Stage struct {
-	Name       string
-	Steps      []Step
-	Concurrent bool
+	Name  string
+	Steps []Step
 }
 
 // AddStep appends one or more steps to st.
@@ -38,10 +37,12 @@ func (st *Stage) run(request *Request) *Result {
 	}
 
 	res := &Result{}
+	ran := false
 	for _, step := range st.Steps {
 		if step == nil {
 			continue
 		}
+		ran = true
 		res = step.Exec(request)
 		if res == nil {
 			res = &Result{}
@@ -50,6 +51,9 @@ func (st *Stage) run(request *Request) *Result {
 			return res
 		}
 		request.Data = res.Data
+	}
+	if !ran {
+		return &Result{Error: ErrEmptyPipeline("stage has no non-nil steps")}
 	}
 	return res
 }
@@ -76,10 +80,12 @@ func (p *Pipeline) Run() *Result {
 
 	request := &Request{}
 	result := &Result{}
+	ran := false
 	for _, stage := range p.Stages {
 		if stage == nil {
 			continue
 		}
+		ran = true
 		result = stage.run(request)
 		if result == nil {
 			result = &Result{}
@@ -88,6 +94,9 @@ func (p *Pipeline) Run() *Result {
 			return result
 		}
 		request.Data = result.Data
+	}
+	if !ran {
+		return &Result{Error: ErrEmptyPipeline("pipeline has no non-nil stages")}
 	}
 	return result
 }
