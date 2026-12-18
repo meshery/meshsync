@@ -592,6 +592,23 @@
       "suggestedRemediation": [
         "Construct YAMLWriter via NewYAMLWriter and avoid calling Write or Close after Close"
       ]
+    },
+    {
+      "code": "meshsync-1037",
+      "moniker": "ErrEmptyPipelineCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1037",
+      "severity": "alert",
+      "shortDescription": "Empty pipeline configuration",
+      "probableCause": [
+        "Pipeline execution was invoked with zero stages or a stage containing zero steps"
+      ],
+      "suggestedRemediation": [
+        "Populate at least one stage and step before calling Pipeline.Run"
+      ]
     }
   ],
   "schemaVersion": 2
