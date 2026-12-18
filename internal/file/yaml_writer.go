@@ -1,15 +1,26 @@
 package file
 
 import (
-	"errors"
 	"io"
 	"os"
+	"reflect"
 	"sync"
 
 	"sigs.k8s.io/yaml"
 )
 
-var errNilYAMLWriter = errors.New("yaml writer is nil")
+func isNilWriteCloser(wc io.WriteCloser) bool {
+	if wc == nil {
+		return true
+	}
+	rv := reflect.ValueOf(wc)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
 
 type YAMLWriter struct {
 	filename    string
@@ -32,7 +43,7 @@ var delimiter = []byte{'-', '-', '-', '\n'}
 
 func (w *YAMLWriter) Write(data any) (int, error) {
 	if w == nil {
-		return 0, errNilYAMLWriter
+		return 0, ErrNilYAMLWriter()
 	}
 
 	bytes, err := yaml.Marshal(data)
@@ -47,20 +58,22 @@ func (w *YAMLWriter) Write(data any) (int, error) {
 	// yaml.Marshal outside the lock.
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.writeCloser == nil {
-		return 0, errNilYAMLWriter
+	if isNilWriteCloser(w.writeCloser) {
+		return 0, ErrNilYAMLWriter()
 	}
 	return w.writeCloser.Write(bytes)
 }
 
 func (w *YAMLWriter) Close() error {
 	if w == nil {
-		return errNilYAMLWriter
+		return ErrNilYAMLWriter()
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.writeCloser == nil {
-		return errNilYAMLWriter
+	if isNilWriteCloser(w.writeCloser) {
+		return ErrNilYAMLWriter()
 	}
-	return w.writeCloser.Close()
+	wc := w.writeCloser
+	w.writeCloser = nil
+	return wc.Close()
 }
