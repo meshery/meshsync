@@ -90,7 +90,7 @@ func isNilStore(store cache.Store) bool {
 	}
 	v := reflect.ValueOf(store)
 	switch v.Kind() {
-	case reflect.Ptr, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+	case reflect.Pointer, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
 		return v.IsNil()
 	default:
 		return false

@@ -275,16 +275,7 @@ func TestDetect_SkipsTypedNilObjectsAndStores(t *testing.T) {
 		return "typed-nil", nil
 	})
 	require.NoError(t, nsStore.Add(typedNilUnstructured))
-	ns := &unstructured.Unstructured{
-		Object: map[string]any{
-			"apiVersion": "v1",
-			"kind":       "Namespace",
-			"metadata": map[string]any{
-				"name":   testNamespaceKey,
-				"labels": map[string]any{testIstioLabelK: testIstioLabelV},
-			},
-		},
-	}
+	ns := newUnstructured("v1", "Namespace", "", testNamespaceKey, map[string]string{testIstioLabelK: testIstioLabelV})
 	require.NoError(t, nsStore.Add(ns))
 
 	stores := map[string]cache.Store{
