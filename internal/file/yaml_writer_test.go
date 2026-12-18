@@ -149,3 +149,23 @@ func TestYAMLWriter_CloseWaitsForInFlightWrite(t *testing.T) {
 	assert.True(t, dest.closed.Load())
 	assert.False(t, dest.closeOverlap.Load(), "YAMLWriter.Close must not overlap an in-flight Write")
 }
+
+func TestYAMLWriter_NilGuards(t *testing.T) {
+	t.Run("nil receiver", func(t *testing.T) {
+		var w *YAMLWriter
+		n, err := w.Write(map[string]string{testYAMLKindKey: "ConfigMap"})
+		assert.Equal(t, 0, n)
+		require.ErrorIs(t, err, errNilYAMLWriter)
+
+		require.ErrorIs(t, w.Close(), errNilYAMLWriter)
+	})
+
+	t.Run("nil writeCloser", func(t *testing.T) {
+		w := &YAMLWriter{}
+		n, err := w.Write(map[string]string{testYAMLKindKey: "ConfigMap"})
+		assert.Equal(t, 0, n)
+		require.ErrorIs(t, err, errNilYAMLWriter)
+
+		require.ErrorIs(t, w.Close(), errNilYAMLWriter)
+	})
+}
