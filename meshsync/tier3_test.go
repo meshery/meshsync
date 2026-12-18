@@ -454,7 +454,7 @@ func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {
 	}()
 
 	close(stopCh)
-	// myntra/pipeline waits up to 5s during internal stage drain before returning.
+	// Stage execution stops immediately once WaitForCacheSync unblocks on stopCh.
 	timer := time.NewTimer(10 * time.Second)
 	defer timer.Stop()
 	select {

@@ -1,6 +1,7 @@
 package output
 
 import (
+	"container/list"
 	"crypto/sha256"
 	"encoding/json"
 	"sync"
@@ -9,6 +10,19 @@ import (
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
 )
+
+const defaultMaxContentDedupEntries = 10000
+
+type contentDedupKey struct {
+	uid       string
+	publishTo string
+}
+
+type contentHashEntry struct {
+	key  contentDedupKey
+	hash [sha256.Size]byte
+	elem *list.Element
+}
 
 // ContentDeduplicatorWriter is a streaming output wrapper that suppresses
 // byte-identical republishes of the SAME resource on the broker path.
@@ -45,21 +59,135 @@ import (
 // behaviour - republish everything - is unchanged.
 type ContentDeduplicatorWriter struct {
 	realWriter Writer
+	maxEntries int
 
 	mu sync.Mutex
-	// hashByUID stores the sha256 of the last payload published per resource UID.
-	// Entries are added/updated on ADD/UPDATE and removed on DELETE, so the map
-	// stays bounded to the number of live resources with a UID.
-	hashByUID map[string][sha256.Size]byte
+	// entries stores the sha256 of the last payload published per (UID, PublishTo)
+	// key. Entries are added/updated on ADD/UPDATE, removed on DELETE, and LRU-bounded
+	// by maxEntries so filtered DELETEs cannot grow the map without bound.
+	entries  map[contentDedupKey]*contentHashEntry
+	lru      *list.List
+	inFlight map[contentDedupKey]chan struct{}
+	epoch    uint64
 }
 
 // NewContentDeduplicatorWriter wraps realWriter with content-hash
-// deduplication keyed by resource UID.
+// deduplication keyed by (resource UID, PublishTo subject).
 func NewContentDeduplicatorWriter(realWriter Writer) *ContentDeduplicatorWriter {
+	return newContentDeduplicatorWriterWithLimit(realWriter, defaultMaxContentDedupEntries)
+}
+
+func newContentDeduplicatorWriterWithLimit(realWriter Writer, maxEntries int) *ContentDeduplicatorWriter {
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxContentDedupEntries
+	}
 	return &ContentDeduplicatorWriter{
 		realWriter: realWriter,
-		hashByUID:  make(map[string][sha256.Size]byte),
+		maxEntries: maxEntries,
+		entries:    make(map[contentDedupKey]*contentHashEntry),
+		lru:        list.New(),
+		inFlight:   make(map[contentDedupKey]chan struct{}),
 	}
+}
+
+// Reset clears cached hashes so subsequent writes republish fresh.
+func (w *ContentDeduplicatorWriter) Reset() {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	w.epoch++
+	w.entries = make(map[contentDedupKey]*contentHashEntry)
+	w.lru = list.New()
+	w.mu.Unlock()
+}
+
+func (w *ContentDeduplicatorWriter) ensureInitLocked() {
+	if w.entries == nil {
+		w.entries = make(map[contentDedupKey]*contentHashEntry)
+	}
+	if w.lru == nil {
+		w.lru = list.New()
+	}
+	if w.inFlight == nil {
+		w.inFlight = make(map[contentDedupKey]chan struct{})
+	}
+	if w.maxEntries <= 0 {
+		w.maxEntries = defaultMaxContentDedupEntries
+	}
+}
+
+func (w *ContentDeduplicatorWriter) acquireKey(key contentDedupKey) (chan struct{}, uint64) {
+	for {
+		w.mu.Lock()
+		w.ensureInitLocked()
+		if waitCh, busy := w.inFlight[key]; busy {
+			w.mu.Unlock()
+			<-waitCh
+			continue
+		}
+		doneCh := make(chan struct{})
+		w.inFlight[key] = doneCh
+		epoch := w.epoch
+		w.mu.Unlock()
+		return doneCh, epoch
+	}
+}
+
+func (w *ContentDeduplicatorWriter) releaseKey(key contentDedupKey, doneCh chan struct{}) {
+	w.mu.Lock()
+	delete(w.inFlight, key)
+	close(doneCh)
+	w.mu.Unlock()
+}
+
+func (w *ContentDeduplicatorWriter) deleteLocked(key contentDedupKey) {
+	if existing, ok := w.entries[key]; ok {
+		if existing.elem != nil && w.lru != nil {
+			w.lru.Remove(existing.elem)
+		}
+		delete(w.entries, key)
+	}
+}
+
+func (w *ContentDeduplicatorWriter) recordLocked(key contentDedupKey, hash [sha256.Size]byte) {
+	w.ensureInitLocked()
+	if existing, ok := w.entries[key]; ok {
+		existing.hash = hash
+		w.lru.MoveToFront(existing.elem)
+		return
+	}
+	elem := w.lru.PushFront(key)
+	w.entries[key] = &contentHashEntry{
+		key:  key,
+		hash: hash,
+		elem: elem,
+	}
+	for w.lru.Len() > w.maxEntries {
+		oldest := w.lru.Back()
+		if oldest == nil {
+			break
+		}
+		oldestKey, ok := oldest.Value.(contentDedupKey)
+		w.lru.Remove(oldest)
+		if ok {
+			delete(w.entries, oldestKey)
+		}
+	}
+}
+
+func (w *ContentDeduplicatorWriter) matchesCachedHash(key contentDedupKey, hash [sha256.Size]byte) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.ensureInitLocked()
+	existing, ok := w.entries[key]
+	if !ok || existing.hash != hash {
+		return false
+	}
+	if existing.elem != nil {
+		w.lru.MoveToFront(existing.elem)
+	}
+	return true
 }
 
 func (w *ContentDeduplicatorWriter) Write(
@@ -67,6 +195,10 @@ func (w *ContentDeduplicatorWriter) Write(
 	evtype broker.EventType,
 	cfg config.PipelineConfig,
 ) error {
+	if w == nil || isNil(w.realWriter) {
+		return ErrNilOutputWriter()
+	}
+
 	uid := ""
 	if obj.KubernetesResourceMeta != nil {
 		uid = obj.KubernetesResourceMeta.UID
@@ -77,49 +209,64 @@ func (w *ContentDeduplicatorWriter) Write(
 		return w.realWriter.Write(obj, evtype, cfg)
 	}
 
-	// DELETE always publishes and evicts the UID. Evicting keeps the map bounded
-	// and ensures a subsequently re-created object republishes fresh rather than
-	// colliding with a stale hash.
+	key := contentDedupKey{uid: uid, publishTo: cfg.PublishTo}
+
+	// Serialize concurrent operations per (UID, PublishTo) key so a DELETE
+	// cannot race with an in-flight ADD/UPDATE and later writes cannot overwrite
+	// newer payload hashes out of order.
 	if evtype == broker.Delete {
-		w.mu.Lock()
-		delete(w.hashByUID, uid)
-		w.mu.Unlock()
-		return w.realWriter.Write(obj, evtype, cfg)
+		return w.writeAndEvict(key, obj, evtype, cfg)
 	}
 
-	// ADD/UPDATE: publish only when the payload content changed for this UID.
-	// Hash outside the lock: the JSON serialization is CPU-bound and must not
-	// serialize concurrent writers. The mutex guards only the map, and the
-	// downstream write happens after the lock is released.
+	// Hash outside any lock so JSON marshaling stays parallel across callers.
 	hash, err := hashResource(obj)
 	if err != nil {
-		// Hashing failed for reasons outside our control (a value that does not
-		// round-trip through JSON). Fail open - forward the event - rather than
-		// silently dropping it, and drop any stale hash so we do not wedge this
-		// UID into a permanently-suppressed state.
-		w.mu.Lock()
-		delete(w.hashByUID, uid)
-		w.mu.Unlock()
-		return w.realWriter.Write(obj, evtype, cfg)
+		return w.writeAndEvict(key, obj, evtype, cfg)
 	}
+	return w.writeHashed(key, hash, obj, evtype, cfg)
+}
+
+func (w *ContentDeduplicatorWriter) writeAndEvict(
+	key contentDedupKey,
+	obj model.KubernetesResource,
+	evtype broker.EventType,
+	cfg config.PipelineConfig,
+) error {
+	doneCh, _ := w.acquireKey(key)
+	defer w.releaseKey(key, doneCh)
 
 	w.mu.Lock()
-	prev, ok := w.hashByUID[uid]
+	w.ensureInitLocked()
+	w.deleteLocked(key)
 	w.mu.Unlock()
-	if ok && prev == hash {
-		// Byte-identical to the last successfully published payload: skip.
+
+	return w.realWriter.Write(obj, evtype, cfg)
+}
+
+func (w *ContentDeduplicatorWriter) writeHashed(
+	key contentDedupKey,
+	hash [sha256.Size]byte,
+	obj model.KubernetesResource,
+	evtype broker.EventType,
+	cfg config.PipelineConfig,
+) error {
+	doneCh, startEpoch := w.acquireKey(key)
+	defer w.releaseKey(key, doneCh)
+
+	if w.matchesCachedHash(key, hash) {
 		return nil
 	}
 
-	// Publish first, then record the hash only on success. Recording before the
-	// write would let a failed publish suppress a later retry of the same payload
-	// (the payload would be marked "published" though it never was).
+	// Publish first, then record the hash only on success so a failed write can
+	// be retried cleanly.
 	if err := w.realWriter.Write(obj, evtype, cfg); err != nil {
 		return err
 	}
 
 	w.mu.Lock()
-	w.hashByUID[uid] = hash
+	if w.epoch == startEpoch {
+		w.recordLocked(key, hash)
+	}
 	w.mu.Unlock()
 	return nil
 }
