@@ -10,10 +10,11 @@ MeshSync has three tiers: unit tests, integration tests against a real kind clus
 - Single test: `go test ./internal/pipeline/... -run TestName -count=1`
 - `make coverage-report` - `go test -v ./... -coverprofile cover.out` then renders `cover.html`.
 - `make mod-tidy` - `go mod tidy`; run after any dependency change.
+- CLI entry point (`main_test.go`, `main_exec_test.go`): unit tests call `run` with a stub startup function; executable tests re-run the test binary as `meshsync` (via `TestMain`) to check real exit codes, stdout and stderr. `TestBuiltBinaryVersionLdflags` builds the binary with the Dockerfile's `-ldflags` and is skipped under `-short`, so run `go test -run TestBuiltBinaryVersionLdflags -count=1 .` when changing build-time variables.
 
 ## Integration Tests
 
-- `make integration-tests` runs the full cycle: `integration-tests-check-dependencies` (docker, kind, kubectl present) -> `integration-tests-setup` (`integration-tests/infrastructure/setup.sh setup` - NATS via docker-compose plus a kind cluster) -> `integration-tests-run` (builds the binary, then `RUN_INTEGRATION_TESTS=true MESHSYNC_BINARY_PATH=<abs path> SAVE_MESHSYNC_OUTPUT=true go test -v -count=1 -run Integration ./integration-tests`) -> `integration-tests-cleanup` (tears down docker-compose and the kind cluster).
+- `make integration-tests` runs the full cycle: `integration-tests-setup` (checks for Docker, kind, and kubectl, then starts NATS with Docker Compose and creates the kind cluster) -> `integration-tests-run` (builds the binary, waits up to 45 seconds for a starting NATS container to become healthy, then `RUN_INTEGRATION_TESTS=true MESHSYNC_BINARY_PATH=<abs path> SAVE_MESHSYNC_OUTPUT=true go test -v -count=1 -run Integration ./integration-tests`) -> `integration-tests-cleanup` (tears down docker-compose and the kind cluster).
 - Test files live directly under `integration-tests/` (not a nested Go package per scenario): binary-mode broker and file-output scenarios, library-mode custom-broker scenarios, and manifest-unmarshaling cases. Add a new case to the existing scenario file for its mode rather than creating a new top-level test file.
 - Run `integration-tests-setup` and `integration-tests-cleanup` in pairs - a leaked kind cluster or docker-compose stack from a prior failed run will make the next `integration-tests-run` misbehave; when in doubt, run `integration-tests-cleanup` before `integration-tests-setup`.
 

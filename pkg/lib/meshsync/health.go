@@ -2,12 +2,78 @@ package meshsync
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"sync/atomic"
 	"time"
 
+	"github.com/go-logr/logr"
 	"github.com/meshery/meshkit/logger"
+	"github.com/sirupsen/logrus"
+	gormlogger "gorm.io/gorm/logger"
 )
+
+type noopLogger struct{}
+
+func (noopLogger) Info(...interface{})                  {}
+func (noopLogger) Infof(string, ...interface{})         {}
+func (noopLogger) Debug(...interface{})                 {}
+func (noopLogger) Debugf(string, ...interface{})        {}
+func (noopLogger) Warn(error)                           {}
+func (noopLogger) Warnf(string, ...interface{})         {}
+func (noopLogger) Error(error)                          {}
+func (noopLogger) Errorf(string, ...interface{})        {}
+func (noopLogger) Fatal(error)                          {}
+func (noopLogger) Fatalf(string, ...interface{})        {}
+func (noopLogger) SetLevel(logrus.Level)                {}
+func (noopLogger) GetLevel() logrus.Level               { return logrus.PanicLevel }
+func (noopLogger) UpdateLogOutput(io.Writer)            {}
+func (noopLogger) UpdateErrorLogOutput(io.Writer)       {}
+func (noopLogger) ControllerLogger() logr.Logger        { return logr.Discard() }
+func (noopLogger) DatabaseLogger() gormlogger.Interface { return gormlogger.Discard }
+
+func normalizeLogger(log logger.Handler) logger.Handler {
+	if log != nil {
+		return log
+	}
+	return noopLogger{}
+}
+
+func logInfo(log logger.Handler, args ...any) {
+	if log != nil {
+		log.Info(args...)
+	}
+}
+
+func logInfof(log logger.Handler, format string, args ...any) {
+	if log != nil {
+		log.Infof(format, args...)
+	}
+}
+
+func logWarnf(log logger.Handler, format string, args ...any) {
+	if log != nil {
+		log.Warnf(format, args...)
+	}
+}
+
+func logDebug(log logger.Handler, args ...any) {
+	if log != nil {
+		log.Debug(args...)
+	}
+}
+
+func logDebugf(log logger.Handler, format string, args ...any) {
+	if log != nil {
+		log.Debugf(format, args...)
+	}
+}
+
+func logError(log logger.Handler, err error) {
+	if log != nil {
+		log.Error(err)
+	}
+}
 
 // healthServer exposes minimal liveness and readiness endpoints:
 //
@@ -76,15 +142,15 @@ func (h *healthServer) start(log logger.Handler, addr string) func() {
 		Handler:           h.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	log.Infof("meshsync: health endpoints /healthz and /readyz listening on %s", addr)
+	logInfof(log, "meshsync: health endpoints /healthz and /readyz listening on %s", addr)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			log.Warnf("meshsync: health endpoints server on %s stopped: %v", addr, err)
+			logWarnf(log, "meshsync: health endpoints server on %s stopped: %v", addr, err)
 		}
 	}()
 	return func() {
 		if err := srv.Close(); err != nil {
-			log.Warnf("meshsync: health endpoints server close failed: %v", err)
+			logWarnf(log, "meshsync: health endpoints server close failed: %v", err)
 		}
 	}
 }

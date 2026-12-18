@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/tools/cache"
 )
 
 func (h *Handler) getSystemChannels() (channels.StopChannel, channels.ReSyncChannel) {
@@ -26,7 +27,7 @@ func (h *Handler) getSystemChannels() (channels.StopChannel, channels.ReSyncChan
 		var asserted bool
 		stopCh, asserted = rawStop.(channels.StopChannel)
 		if !asserted {
-			h.Log.Warnf("channelPool[%q] has unexpected type %T, expected channels.StopChannel", channels.Stop, rawStop)
+			h.logWarnf("channelPool[%q] has unexpected type %T, expected channels.StopChannel", channels.Stop, rawStop)
 		}
 	}
 	var resyncCh channels.ReSyncChannel
@@ -34,7 +35,7 @@ func (h *Handler) getSystemChannels() (channels.StopChannel, channels.ReSyncChan
 		var asserted bool
 		resyncCh, asserted = rawResync.(channels.ReSyncChannel)
 		if !asserted {
-			h.Log.Warnf("channelPool[%q] has unexpected type %T, expected channels.ReSyncChannel", channels.ReSync, rawResync)
+			h.logWarnf("channelPool[%q] has unexpected type %T, expected channels.ReSyncChannel", channels.ReSync, rawResync)
 		}
 	}
 	return stopCh, resyncCh
@@ -49,9 +50,9 @@ func (h *Handler) startAndTrackDiscoveryLocked() {
 	h.discoveryWg.Add(1)
 	go func(ch chan struct{}) {
 		defer h.discoveryWg.Done()
-		h.Log.Debugf("h.startDiscovery starting with channel %p", ch)
+		h.logDebugf("h.startDiscovery starting with channel %p", ch)
 		h.runDiscovery(ch)
-		h.Log.Debugf("h.startDiscovery completed for channel %p", ch)
+		h.logDebugf("h.startDiscovery completed for channel %p", ch)
 	}(pipelineCh)
 }
 
@@ -72,7 +73,7 @@ func (h *Handler) stopCurrentDiscoveryLocked() {
 		case <-h.currentPipelineCh:
 			// already closed
 		default:
-			h.Log.Debugf("Closing previous pipelineCh (%p) to stop existing discovery.", h.currentPipelineCh)
+			h.logDebugf("Closing previous pipelineCh (%p) to stop existing discovery.", h.currentPipelineCh)
 			close(h.currentPipelineCh)
 		}
 	}
@@ -103,17 +104,25 @@ func (h *Handler) Run() {
 	h.lifecycleMu.Unlock()
 
 	defer func() {
-		h.Log.Debug("Run: defer function executing.")
+		h.logDebugf("Run: defer function executing.")
 		h.lifecycleMu.Lock()
 		h.stopped = true
 		h.stopCurrentDiscoveryLocked()
 		h.lifecycleMu.Unlock()
 
-		h.Log.Debug("Run: Waiting for final discovery goroutine to complete...")
+		h.logDebugf("Run: Waiting for final discovery goroutine to complete...")
 		h.discoveryWg.Wait()
-		h.Log.Debug("Run: Final discovery goroutine completed.")
+		h.logDebugf("Run: Final discovery goroutine completed.")
+
+		h.logDebugf("Run: Shutting down Tier-3 pipelines...")
+		h.ShutdownTier3Pipelines()
+		h.logDebugf("Run: Tier-3 pipelines shut down.")
 
 		h.ShutdownInformer()
+
+		h.logDebugf("Run: Waiting for active session goroutines to complete...")
+		h.sessionsWg.Wait()
+		h.logDebugf("Run: Active session goroutines completed.")
 	}()
 
 	var debounceTimer *time.Timer
@@ -128,11 +137,11 @@ loop:
 	for {
 		select {
 		case <-stopCh:
-			h.Log.Debug("Run: Received stop signal. Breaking loop.")
+			h.logDebugf("Run: Received stop signal. Breaking loop.")
 			break loop
 
 		case <-resyncCh:
-			h.Log.Debug("Run: Received ReSync signal.")
+			h.logDebugf("Run: Received ReSync signal.")
 			if debounceTimer != nil {
 				debounceTimer.Stop()
 			}
@@ -150,7 +159,7 @@ loop:
 			}
 		}
 	}
-	h.Log.Debug("Stopping Run function.")
+	h.logDebugf("Stopping Run function.")
 }
 
 // restartDiscovery drains the previous discovery pipeline and starts a fresh
@@ -167,16 +176,23 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 	h.lifecycleMu.Unlock()
 
 	// Wait for existing discovery goroutine to finish
-	h.Log.Debug("Waiting for existing discovery goroutine to complete...")
+	h.logDebugf("Waiting for existing discovery goroutine to complete...")
 	h.discoveryWg.Wait()
-	h.Log.Debug("Existing discovery goroutine completed.")
+	h.logDebugf("Existing discovery goroutine completed.")
+
+	// Stop active Tier-3 pipelines before UpdateInformer shuts down the shared
+	// informer factory, otherwise Tier-3-only informers can block shutdown and
+	// leave stale managers registered across factory replacement.
+	h.logDebugf("Shutting down Tier-3 pipelines before informer update...")
+	h.ShutdownTier3Pipelines()
+	h.logDebugf("Tier-3 pipelines shut down.")
 
 	// Stop may have arrived while the previous pipeline was draining; honor it
 	// before starting anything new.
 	if stopCh != nil {
 		select {
 		case <-stopCh:
-			h.Log.Debug("Run: Received stop signal while waiting for discovery. Breaking loop.")
+			h.logDebugf("Run: Received stop signal while waiting for discovery. Breaking loop.")
 			return true
 		default:
 		}
@@ -184,7 +200,7 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 
 	// Update informer before starting new discovery
 	if err := h.updateInformer(); err != nil {
-		h.Log.Error(ErrNewInformer(err))
+		h.logError(ErrNewInformer(err))
 	}
 
 	h.lifecycleMu.Lock()
@@ -192,7 +208,7 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 		h.lifecycleMu.Unlock()
 		return true
 	}
-	h.Log.Debug("Starting new discovery process...")
+	h.logDebugf("Starting new discovery process...")
 	h.startAndTrackDiscoveryLocked()
 	h.lifecycleMu.Unlock()
 	return false
@@ -213,10 +229,10 @@ func (h *Handler) UpdateInformer() error {
 	h.lifecycleMu.Lock()
 	defer h.lifecycleMu.Unlock()
 	if h.informer != nil {
-		h.Log.Debug("Shutting down existing informer before update.")
+		h.logDebugf("Shutting down existing informer before update.")
 		h.informer.Shutdown()
 	}
-	h.Log.Debug("Creating new dynamic shared informer factory.")
+	h.logDebugf("Creating new dynamic shared informer factory.")
 	h.informer = GetDynamicInformer(h.Config, dynamicClient, listOptionsFunc)
 	return nil
 }
@@ -225,12 +241,12 @@ func (h *Handler) ShutdownInformer() {
 	h.lifecycleMu.Lock()
 	defer h.lifecycleMu.Unlock()
 	if h.informer != nil {
-		h.Log.Debug("Shutting down informer...")
+		h.logDebugf("Shutting down informer...")
 		h.informer.Shutdown()
 		// Informer is nulled after shutdown so that the deferred ShutdownInformer call
 		// in pkg/lib/meshsync/meshsync.go remains an idempotent safe no-op.
 		h.informer = nil
-		h.Log.Debug("Shutting down informer done.")
+		h.logDebugf("Shutting down informer done.")
 	}
 }
 
@@ -243,11 +259,11 @@ const requestChannelBuffer = 256
 func (h *Handler) ListenToRequests() {
 	listenerConfigs, err := h.loadListenerConfigs()
 	if err != nil {
-		h.Log.Error(err)
+		h.logError(err)
 	}
 	reqChan, subject, err := h.initRequestListener(listenerConfigs)
 	if err != nil {
-		h.Log.Error(ErrSubscribeRequest(err))
+		h.logError(ErrSubscribeRequest(err))
 	} else {
 		defer h.unsubscribeRequestListener(subject)
 	}
@@ -259,16 +275,23 @@ loop:
 			break loop
 		case request, ok := <-reqChan:
 			if !ok {
-				h.Log.Info("Request channel closed; stopping ListenToRequests")
+				h.logInfo("Request channel closed; stopping ListenToRequests")
 				break loop
 			}
 			h.handleRequest(request, listenerConfigs)
 		}
 	}
-	h.Log.Debug("Stopping ListenToRequests")
+	h.logDebugf("Stopping ListenToRequests")
 }
 
+// loadListenerConfigs reads the broker listener configuration. ListenersKey is
+// written once during startup in pkg/lib/meshsync.Run before ListenToRequests
+// starts and is not mutated by updatePipelineConfig or applyWatchList, so it
+// does not need configMu.
 func (h *Handler) loadListenerConfigs() (map[string]config.ListenerConfig, error) {
+	if h.Config == nil {
+		return nil, ErrGetObject(ErrNilConfig())
+	}
 	listenerConfigs := make(map[string]config.ListenerConfig, 10)
 	if err := h.Config.GetObject(config.ListenersKey, &listenerConfigs); err != nil {
 		return nil, ErrGetObject(err)
@@ -282,10 +305,10 @@ func (h *Handler) initRequestListener(
 	reqChan := make(chan *broker.Message, requestChannelBuffer)
 	cfg := listenerConfigs[config.RequestStream]
 	if h.Broker == nil {
-		return reqChan, "", fmt.Errorf("broker handler is nil")
+		return reqChan, "", ErrNilBroker()
 	}
 
-	h.Log.Debugf("Listening for requests in: %s", cfg.SubscribeTo)
+	h.logDebugf("Listening for requests in: %s", cfg.SubscribeTo)
 	return reqChan, cfg.SubscribeTo, h.Broker.SubscribeWithChannel(
 		cfg.SubscribeTo,
 		cfg.ConnectionName,
@@ -303,7 +326,7 @@ func (h *Handler) unsubscribeRequestListener(subject string) {
 		return
 	}
 	if err := h.Broker.Unsubscribe(subject); err != nil {
-		h.Log.Error(ErrSubscribeRequest(err))
+		h.logError(ErrSubscribeRequest(err))
 	}
 }
 
@@ -312,7 +335,7 @@ func (h *Handler) handleRequest(
 	listenerConfigs map[string]config.ListenerConfig,
 ) {
 	if request == nil || request.Request == nil {
-		h.Log.Error(ErrInvalidRequest)
+		h.logError(ErrInvalidRequest)
 		return
 	}
 
@@ -341,47 +364,52 @@ func (h *Handler) handleLogRequest(
 	request *broker.Message,
 	listenerConfigs map[string]config.ListenerConfig,
 ) {
-	h.Log.Debug("Starting log session")
+	h.logDebugf("Starting log session")
 	if err := h.processLogRequest(
 		request.Request.Payload,
 		listenerConfigs[config.LogStream],
 	); err != nil {
-		h.Log.Error(err)
+		h.logError(err)
 		return
 	}
 }
 
 // TODO: Add this to the broker pkg
 func (h *Handler) handleInformerStoreRequest(request *broker.Message) {
+	if h.Broker == nil {
+		h.logError(ErrNilBroker())
+		return
+	}
+
 	// TODO: Update broker pkg in Meshkit to include Reply types
 	var payload struct{ Reply string }
 
 	data, err := json.Marshal(request.Request.Payload)
 	if err != nil {
-		h.Log.Error(err)
+		h.logError(err)
 		return
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
-		h.Log.Error(err)
+		h.logError(err)
 		return
 	}
 
 	objects := splitIntoMultipleSlices(h.listStoreObjects(), 5) //  performance of NATS is bound to degrade if huge messages are sent
-	h.Log.Debugf("Publishing the data from informer stores to the subject: %s", payload.Reply)
+	h.logDebugf("Publishing the data from informer stores to the subject: %s", payload.Reply)
 
 	for _, batch := range objects {
 		if err := h.Broker.Publish(payload.Reply, &broker.Message{Object: batch}); err != nil {
-			h.Log.Error(err)
+			h.logError(err)
 		}
 	}
 }
 
 func (h *Handler) handleResyncRequest() {
-	h.Log.Debug("Resyncing")
+	h.logDebugf("Resyncing")
 	_, resyncCh := h.getSystemChannels()
 	if resyncCh != nil {
 		if !resyncCh.ReSyncInformerWithStop(h.stopSignal()) {
-			h.Log.Debug("Dropping resync request: stop signal received")
+			h.logDebugf("Dropping resync request: stop signal received")
 		}
 	}
 }
@@ -390,38 +418,48 @@ func (h *Handler) handleExecRequest(
 	request *broker.Message,
 	listenerConfigs map[string]config.ListenerConfig,
 ) {
-	h.Log.Debug("Starting interactive session")
+	h.logDebugf("Starting interactive session")
 	if err := h.processExecRequest(
 		request.Request.Payload,
 		listenerConfigs[config.ExecShell],
 	); err != nil {
-		h.Log.Error(err)
+		h.logError(err)
 		return
 	}
 }
 
 func (h *Handler) handleActiveExecRequest() {
-	h.Log.Debug("Connecting to channel pool")
+	h.logDebugf("Connecting to channel pool")
 	if err := h.processActiveExecRequest(); err != nil {
-		h.Log.Error(err)
+		h.logError(err)
 		return
 	}
 }
 
 func (h *Handler) publishMeshSyncMeta() {
-	h.Log.Debug("Publishing MeshSync metadata to the subject")
+	h.logDebugf("Publishing MeshSync metadata to the subject")
+	if h.Broker == nil {
+		h.logError(ErrNilBroker())
+		return
+	}
 	err := h.Broker.Publish("meshsync-meta", &broker.Message{
 		Object: config.Server["version"],
 	})
 	if err != nil {
-		h.Log.Error(err)
+		h.logError(err)
 		return
 	}
 }
 
 func (h *Handler) listStoreObjects() []model.KubernetesResource {
 	objects := make([]interface{}, 0)
+	h.storesMu.RLock()
+	stores := make([]cache.Store, 0, len(h.stores))
 	for _, v := range h.stores {
+		stores = append(stores, v)
+	}
+	h.storesMu.RUnlock()
+	for _, v := range stores {
 		objects = append(objects, v.List()...)
 	}
 	parsedObjects := make([]model.KubernetesResource, 0)
@@ -446,27 +484,32 @@ func (h *Handler) listStoreObjects() []model.KubernetesResource {
 }
 
 const (
-	// watchCRDsBaseDelay is the pause between CRD watch iterations under normal
+	// watchBaseDelay is the pause between watch iterations under normal
 	// conditions - the API server routinely closes long-lived watches and we
 	// simply re-establish them.
-	watchCRDsBaseDelay = 2 * time.Second
-	// watchCRDsMaxDelay caps the exponential backoff applied to failing or
+	watchBaseDelay = 2 * time.Second
+	// watchMaxDelay caps the exponential backoff applied to failing or
 	// immediately-collapsing watches so a persistently unreachable API server is
 	// retried at a steady, bounded rate instead of in a tight loop.
-	watchCRDsMaxDelay = 2 * time.Minute
+	watchMaxDelay = 2 * time.Minute
 )
 
 func (h *Handler) WatchCRDs() {
-	h.Log.Debug("meshsync::Handler::WatchCRDs: starting WatchCRDs")
+	h.runWatchLoop("WatchCRDs", h.watchCRDsIteration)
+}
 
-	backoff := watchCRDsBaseDelay
+// runWatchLoop runs iteration until the stop signal fires, re-establishing the
+// watch after each iteration. iteration returns nil when the stop channel is
+// closed or the API server closes a healthy watch, and an error when the watch
+// could not be established or reported an error.
+func (h *Handler) runWatchLoop(name string, iteration func() error) {
+	h.logDebugf("meshsync::Handler::%s: starting %s", name, name)
+
+	backoff := watchBaseDelay
 loop:
 	for {
-		// watchCRDsIteration returns nil when the stop channel is closed or the
-		// API server closes a healthy watch; it returns an error when the watch
-		// could not be established.
 		start := time.Now()
-		err := h.watchCRDsIteration()
+		err := iteration()
 		lasted := time.Since(start)
 
 		var delay time.Duration
@@ -475,17 +518,17 @@ loop:
 		// immediately (e.g. RBAC denial, API server churn), is backed off
 		// exponentially with jitter; a watch that stayed up and cycled normally
 		// resets the backoff so routine re-establishment is not penalised.
-		if err == nil && lasted >= watchCRDsBaseDelay {
-			backoff = watchCRDsBaseDelay
-			delay = watchCRDsBaseDelay
+		if err == nil && lasted >= watchBaseDelay {
+			backoff = watchBaseDelay
+			delay = watchBaseDelay
 		} else {
 			if err != nil {
-				h.Log.Warnf("meshsync::Handler::WatchCRDs: watch iteration failed, backing off %s: %v", backoff, err)
+				h.logWarnf("meshsync::Handler::%s: watch iteration failed, backing off %s: %v", name, backoff, err)
 			} else {
-				h.Log.Debugf("meshsync::Handler::WatchCRDs: watch collapsed after %s, backing off %s", lasted, backoff)
+				h.logDebugf("meshsync::Handler::%s: watch collapsed after %s, backing off %s", name, lasted, backoff)
 			}
 			delay = jitter(backoff)
-			backoff = min(backoff*2, watchCRDsMaxDelay)
+			backoff = min(backoff*2, watchMaxDelay)
 		}
 
 		// Wait before the next iteration, but wake immediately on a stop signal
@@ -496,7 +539,7 @@ loop:
 		case <-time.After(delay):
 		}
 	}
-	h.Log.Debug("meshsync::Handler::WatchCRDs: stopping WatchCRDs")
+	h.logDebugf("meshsync::Handler::%s: stopping %s", name, name)
 }
 
 // jitter returns a duration in [d/2, d] to spread out watch re-establishment
@@ -529,7 +572,7 @@ func (h *Handler) watchCRDsIteration() error {
 			return nil
 		case event, ok := <-crdWatcher.ResultChan():
 			if !ok {
-				h.Log.Debug("meshsync::Handler::watchCRDsIteration crdWatcher.ResultChan() was closed")
+				h.logDebugf("meshsync::Handler::watchCRDsIteration crdWatcher.ResultChan() was closed")
 				return nil
 			}
 			h.handleCRDEvent(event)
@@ -554,18 +597,18 @@ func (h *Handler) createCRDWatcher(
 
 func (h *Handler) handleCRDEvent(event watch.Event) {
 	if event.Object == nil {
-		h.Log.Debug("Handler::WatchCRDs::processEvent event.Object is nil, skipping")
+		h.logDebugf("Handler::WatchCRDs::processEvent event.Object is nil, skipping")
 		return
 	}
 
 	crd, data, err := parseCRDEvent(event)
 	if err != nil {
-		h.Log.Error(err)
+		h.logError(err)
 		return
 	}
 
 	if len(crd.Spec.Versions) == 0 {
-		h.Log.Debugf(
+		h.logDebugf(
 			"Handler::WatchCRDs::processEvent: event.Object has empty spec.Versions [%s]",
 			string(data),
 		)
@@ -578,8 +621,8 @@ func (h *Handler) handleCRDEvent(event watch.Event) {
 
 	changed, err := h.updatePipelineConfig(event.Type, gvr)
 	if err != nil {
-		h.Log.Error(err)
-		h.Log.Debug("skipping informer resync")
+		h.logError(err)
+		h.logDebugf("skipping informer resync")
 		return
 	}
 
@@ -587,15 +630,15 @@ func (h *Handler) handleCRDEvent(event watch.Event) {
 		// The set of watched resources is unchanged (e.g. a MODIFIED event), so a
 		// resync would tear down and rebuild every informer - re-listing all
 		// watched resource types cluster-wide - for no benefit. Skip it.
-		h.Log.Debugf("crd %s event for %s did not change discovery config; skipping informer resync", event.Type, gvr.String())
+		h.logDebugf("crd %s event for %s did not change discovery config; skipping informer resync", event.Type, gvr.String())
 		return
 	}
 
-	h.Log.Debug("Resyncing informer from watch crd")
+	h.logDebugf("Resyncing informer from watch crd")
 	_, resyncCh := h.getSystemChannels()
 	if resyncCh != nil {
 		if !resyncCh.ReSyncInformerWithStop(h.stopSignal()) {
-			h.Log.Debug("Dropping CRD resync: stop signal received")
+			h.logDebugf("Dropping CRD resync: stop signal received")
 		}
 	}
 }
@@ -626,6 +669,17 @@ func (h *Handler) updatePipelineConfig(
 	eventType watch.EventType,
 	gvr *schema.GroupVersionResource,
 ) (changed bool, err error) {
+	if gvr == nil {
+		return false, nil
+	}
+	if h.Config == nil {
+		return false, ErrGetObject(ErrNilConfig())
+	}
+	// The MeshSync CR watch rewrites the same config (see applyWatchList), so
+	// the whole read-modify-write runs under configMu; otherwise one writer
+	// could overwrite the other's change.
+	h.configMu.Lock()
+	defer h.configMu.Unlock()
 
 	existing := make(map[string]config.PipelineConfigs)
 	if err := h.Config.GetObject(config.ResourcesKey, &existing); err != nil {
@@ -635,32 +689,8 @@ func (h *Handler) updatePipelineConfig(
 	pipelines := existing[config.GlobalResourceKey]
 	name := fmt.Sprintf("%s.%s.%s", gvr.Resource, gvr.Version, gvr.Group)
 
-	switch eventType {
-	case watch.Added:
-		// Adding is idempotent. A freshly (re)established CRD watch re-lists every
-		// existing CRD as ADDED, so registering unconditionally would accumulate
-		// duplicate pipeline configs - which in turn register duplicate informer
-		// event handlers and double-publish every resource. Only register (and
-		// resync for) resources we are not already watching. A CRD named in the
-		// watch-list blacklist is never registered.
-		if pipelines.Contains(name) || slices.Contains(h.BlackList, name) {
-			return false, nil
-		}
-		pipelines = pipelines.Add(config.PipelineConfig{
-			Name:      name,
-			PublishTo: config.DefaultPublishingSubject,
-			// Dynamically discovered CRD pipelines watch the canonical default
-			// event set; keep them sourced from one place to avoid drift.
-			Events: config.DefaultEvents,
-		})
-	case watch.Deleted:
-		if !pipelines.Contains(name) {
-			return false, nil
-		}
-		pipelines = pipelines.Delete(config.PipelineConfig{Name: name})
-	default:
-		// MODIFIED, BOOKMARK, ERROR: the watched-resource set is unchanged, so
-		// there is nothing to persist and no reason to resync.
+	pipelines, changed = h.applyCRDToPipelinesLocked(eventType, name, pipelines)
+	if !changed {
 		return false, nil
 	}
 
@@ -669,6 +699,39 @@ func (h *Handler) updatePipelineConfig(
 		return false, err
 	}
 	return true, nil
+}
+
+func (h *Handler) applyCRDToPipelinesLocked(
+	eventType watch.EventType,
+	name string,
+	pipelines config.PipelineConfigs,
+) (config.PipelineConfigs, bool) {
+	switch eventType {
+	case watch.Added:
+		// Remember every CRD, blacklisted or not, so a watch-list reload can
+		// register CRDs the new watch-list no longer blacklists.
+		h.rememberCRDLocked(name)
+		// Adding is idempotent. A freshly (re)established CRD watch re-lists every
+		// existing CRD as ADDED, so registering unconditionally would accumulate
+		// duplicate pipeline configs - which in turn register duplicate informer
+		// event handlers and double-publish every resource. Only register (and
+		// resync for) resources we are not already watching. A CRD named in the
+		// watch-list blacklist is never registered.
+		if pipelines.Contains(name) || slices.Contains(h.BlackList, name) {
+			return pipelines, false
+		}
+		return pipelines.Add(crdPipelineConfigFor(h.watchList, name)), true
+	case watch.Deleted:
+		delete(h.knownCRDs, name)
+		if !pipelines.Contains(name) {
+			return pipelines, false
+		}
+		return pipelines.Delete(config.PipelineConfig{Name: name}), true
+	default:
+		// MODIFIED, BOOKMARK, ERROR: the watched-resource set is unchanged, so
+		// there is nothing to persist and no reason to resync.
+		return pipelines, false
+	}
 }
 
 // TODO: move this to meshkit

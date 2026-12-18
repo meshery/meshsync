@@ -1,18 +1,24 @@
 package pipeline
 
 import (
+	"errors"
 	"testing"
 	"time"
 
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/logger"
+	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/myntra/pipeline"
 	"github.com/sirupsen/logrus"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -89,6 +95,55 @@ func TestStartInformersExec_PrimesCache(t *testing.T) {
 	}
 }
 
+// TestStartInformersExec_UnlistableResource covers a resource the API server
+// refuses to list. Its cache never syncs, which must not keep Exec from handing
+// over the stores of the other resources.
+func TestStartInformersExec_UnlistableResource(t *testing.T) {
+	gadgetGVR := widgetGVR.GroupVersion().WithResource("gadgets")
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{widgetGVR: "WidgetList", gadgetGVR: "GadgetList"},
+		newWidget("w1"), newWidget("w2"),
+	)
+	forbidden := apierrors.NewForbidden(gadgetGVR.GroupResource(), "", errors.New("not allowed by the ClusterRole"))
+	client.PrependReactor("list", gadgetGVR.Resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, forbidden
+	})
+	client.PrependWatchReactor(gadgetGVR.Resource, func(k8stesting.Action) (bool, watch.Interface, error) {
+		return true, nil, forbidden
+	})
+
+	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, metav1.NamespaceAll, nil)
+	stores := map[string]cache.Store{
+		widgetGVR.Resource: factory.ForResource(widgetGVR).Informer().GetStore(),
+		gadgetGVR.Resource: factory.ForResource(gadgetGVR).Informer().GetStore(),
+	}
+	stopChan := make(chan struct{})
+	defer close(stopChan)
+
+	step := newStartInformersStep(stopChan, newTestLogger(t), factory)
+	step.timeout = 2 * time.Second
+
+	done := make(chan *pipeline.Result, 1)
+	go func() { done <- step.Exec(&pipeline.Request{Data: stores}) }()
+
+	select {
+	case res := <-done:
+		if res.Error != nil {
+			t.Fatalf("Exec returned error: %v", res.Error)
+		}
+		outData, ok := res.Data.(map[string]cache.Store)
+		if !ok {
+			t.Fatalf("Exec dropped the accumulated store map: got %#v", res.Data)
+		}
+		if got := len(outData[widgetGVR.Resource].List()); got != 2 {
+			t.Fatalf("widgets store holds %d objects, want 2", got)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("Exec is still waiting for a cache that can't sync")
+	}
+}
+
 // TestStartInformersExec_ClosedStopChan verifies the teardown path: when
 // stopChan is already closed (shutdown or resync), WaitForCacheSync must unblock
 // so Exec returns promptly instead of hanging, and it must not surface an error.
@@ -110,4 +165,92 @@ func TestStartInformersExec_ClosedStopChan(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("Exec blocked on a closed stopChan; WaitForCacheSync must unblock on stop")
 	}
+}
+
+func TestRegisterInformerExec_NilGuards(t *testing.T) {
+	cfg := internalconfig.PipelineConfig{
+		Name:   "widgets.v1.meshsync.test",
+		Events: []string{"ADDED"},
+	}
+
+	t.Run("nil informer returns ErrNilInformerFactory", func(t *testing.T) {
+		step := newRegisterInformerStep(nil, nil, cfg, nil, "", internalconfig.OutputFiltrationContainer{})
+		res := step.Exec(&pipeline.Request{})
+		if res == nil || res.Error == nil {
+			t.Fatalf("expected non-nil result error for nil informer, got %#v", res)
+		}
+		if got := meshkiterrors.GetCode(res.Error); got != ErrNilInformerFactoryCode {
+			t.Fatalf("error code = %q, want %q", got, ErrNilInformerFactoryCode)
+		}
+	})
+
+	t.Run("unexpected request data type returns ErrInvalidRequestData", func(t *testing.T) {
+		factory, _ := newSeededFactory(t)
+		step := newRegisterInformerStep(nil, factory, cfg, nil, "cluster-1", internalconfig.OutputFiltrationContainer{})
+		res := step.Exec(&pipeline.Request{Data: "not-a-store-map"})
+		if res == nil || res.Error == nil {
+			t.Fatalf("expected error for unexpected request data, got %#v", res)
+		}
+		if got := meshkiterrors.GetCode(res.Error); got != ErrInvalidRequestDataCode {
+			t.Fatalf("error code = %q, want %q", got, ErrInvalidRequestDataCode)
+		}
+	})
+}
+
+func TestRegisterInformerExec_NilRequest(t *testing.T) {
+	cfg := internalconfig.PipelineConfig{
+		Name:   "widgets.v1.meshsync.test",
+		Events: []string{"ADDED"},
+	}
+
+	factory, _ := newSeededFactory(t)
+	step := newRegisterInformerStep(nil, factory, cfg, nil, "cluster-1", internalconfig.OutputFiltrationContainer{})
+
+	for _, tc := range []struct {
+		name string
+		req  *pipeline.Request
+	}{
+		{"nil request", nil},
+		{"nil request data", &pipeline.Request{Data: nil}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res := step.Exec(tc.req)
+			if res == nil || res.Error != nil {
+				t.Fatalf("Exec returned unexpected result: %#v", res)
+			}
+			stores, ok := res.Data.(map[string]cache.Store)
+			if !ok || stores[cfg.Name] == nil {
+				t.Fatalf("expected store map with %q, got %#v", cfg.Name, res.Data)
+			}
+		})
+	}
+}
+
+func TestStartInformersExec_NilGuards(t *testing.T) {
+	t.Run("nil informer returns ErrNilInformerFactory", func(t *testing.T) {
+		stopChan := make(chan struct{})
+		close(stopChan)
+		step := newStartInformersStep(stopChan, nil, nil)
+		res := step.Exec(&pipeline.Request{})
+		if res == nil || res.Error == nil {
+			t.Fatalf("expected non-nil result error for nil informer, got %#v", res)
+		}
+		if got := meshkiterrors.GetCode(res.Error); got != ErrNilInformerFactoryCode {
+			t.Fatalf("error code = %q, want %q", got, ErrNilInformerFactoryCode)
+		}
+	})
+
+	t.Run("nil request does not panic", func(t *testing.T) {
+		factory, _ := newSeededFactory(t, newWidget("w1"))
+		stopChan := make(chan struct{})
+		close(stopChan)
+		step := newStartInformersStep(stopChan, nil, factory)
+		res := step.Exec(nil)
+		if res == nil || res.Error != nil {
+			t.Fatalf("Exec(nil) returned unexpected result: %#v", res)
+		}
+		if res.Data != nil {
+			t.Fatalf("Exec(nil) data = %#v, want nil", res.Data)
+		}
+	})
 }

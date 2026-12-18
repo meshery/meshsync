@@ -19,23 +19,33 @@ import (
 )
 
 var (
-	ErrGetObjectCode        = "1004"
-	ErrNewPipelineCode      = "1005"
-	ErrNewInformerCode      = "1006"
-	ErrKubeConfigCode       = "1007"
-	ErrInitRequestCode      = "1008"
-	ErrSubscribeRequestCode = "1009"
-	ErrLogStreamCode        = "1010"
-	ErrCopyBufferCode       = "1011"
-	ErrInvalidRequestCode   = "1012"
-	ErrExecTerminalCode     = "1013"
-	ErrNilClientCode        = "1016"
+	ErrGetObjectCode         = "1004"
+	ErrNewPipelineCode       = "1005"
+	ErrNewInformerCode       = "1006"
+	ErrKubeConfigCode        = "1007"
+	ErrInitRequestCode       = "1008"
+	ErrSubscribeRequestCode  = "1009"
+	ErrLogStreamCode         = "1010"
+	ErrCopyBufferCode        = "1011"
+	ErrInvalidRequestCode    = "1012"
+	ErrExecTerminalCode      = "1013"
+	ErrNilClientCode         = "1016"
+	ErrReloadWatchListCode   = "1021"
+	ErrWatchMeshsyncCRCode   = "1022"
+	ErrSetObjectCode         = "1023"
+	ErrNilBrokerCode         = "1024"
+	ErrNilConfigCode         = "1030"
+	ErrNilPipelineResultCode = "1031"
 
 	ErrInvalidRequest = errors.New(ErrInvalidRequestCode, errors.Alert, []string{"Request is invalid"}, []string{}, []string{"Stale request on the broker"}, []string{"Make sure the request format is correctly configured"})
 )
 
 func ErrGetObject(err error) error {
 	return errors.New(ErrGetObjectCode, errors.Alert, []string{"Error getting config object"}, []string{err.Error()}, []string{"Config does not exist"}, []string{"Check that the application config is configured correctly, or restart the server"})
+}
+
+func ErrSetObject(err error) error {
+	return errors.New(ErrSetObjectCode, errors.Alert, []string{"Error setting config object; the current discovery config stays in effect"}, []string{err.Error()}, []string{"The configuration provider rejected the write"}, []string{"Check the MeshSync logs for the configuration provider's error and restart MeshSync if it persists"})
 }
 
 func ErrNewPipeline(err error) error {
@@ -70,6 +80,26 @@ func ErrCopyBuffer(err error) error {
 	return errors.New(ErrCopyBufferCode, errors.Alert, []string{"Error while copying log buffer"}, []string{err.Error()}, []string{}, []string{})
 }
 
+func ErrReloadWatchList(err error) error {
+	return errors.New(ErrReloadWatchListCode, errors.Alert, []string{"Error reloading the MeshSync watch-list; the current watch-list stays in effect"}, []string{err.Error()}, []string{"spec.watch-list in the MeshSync custom resource is invalid, for example malformed JSON or both whitelist and blacklist set"}, []string{"Fix spec.watch-list in the meshery-meshsync custom resource; MeshSync applies it as soon as it is valid"})
+}
+
+func ErrWatchMeshsyncCR(err error) error {
+	return errors.New(ErrWatchMeshsyncCRCode, errors.Alert, []string{"Error watching the MeshSync custom resource"}, []string{err.Error()}, []string{"The watch expired or the Kubernetes API server returned an error"}, []string{"No action is usually needed: MeshSync re-establishes the watch and rereads the custom resource"})
+}
+
 func ErrNilClient() error {
 	return errors.New(ErrNilClientCode, errors.Alert, []string{"Kubernetes client is nil"}, []string{"Handler has no active kubernetes client initialized"}, []string{"Handler was invoked with an uninitialized or nil Kubernetes client"}, []string{"Supply a valid Kubernetes client to meshsync.New"})
+}
+
+func ErrNilBroker() error {
+	return errors.New(ErrNilBrokerCode, errors.Alert, []string{"Broker handler is nil"}, []string{"Handler has no active broker handler initialized"}, []string{"Handler was invoked with an uninitialized or nil Broker handler"}, []string{"Supply a valid broker.Handler to meshsync.New"})
+}
+
+func ErrNilConfig() error {
+	return errors.New(ErrNilConfigCode, errors.Alert, []string{"Config handler is nil"}, []string{"Handler has no active config handler initialized"}, []string{"Handler was invoked with an uninitialized or nil Config handler"}, []string{"Supply a valid config.Handler to meshsync.New"})
+}
+
+func ErrNilPipelineResult() error {
+	return errors.New(ErrNilPipelineResultCode, errors.Alert, []string{"Pipeline returned nil result"}, []string{"Discovery pipeline Run() returned a nil result"}, []string{"Discovery pipeline exited without producing a result"}, []string{"Check the discovery pipeline configuration and informer state"})
 }

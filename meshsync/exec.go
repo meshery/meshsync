@@ -16,7 +16,6 @@ package meshsync
 
 import (
 	"bufio"
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -47,6 +46,11 @@ const KB = 1024
 // the window before Unsubscribe stops further delivery. It is a cushion, not a
 // correctness dependency: teardown unsubscribes the subject regardless.
 const execInputChannelBuffer = 256
+
+const (
+	execSessionPrefix         = "exec."
+	activeExecSessionsSubject = "active_sessions.exec"
+)
 
 // terminalSizeQueueAdapter adapts kubectl's term.TerminalSizeQueue to client-go's remotecommand.TerminalSizeQueue
 type terminalSizeQueueAdapter struct {
@@ -91,8 +95,9 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 		return err
 	}
 
+	var brokerErr error
 	for _, req := range reqs {
-		id := fmt.Sprintf("exec.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
+		id := execSessionID(req)
 		if bool(req.Stop) {
 			// Stop request: tear down the running session if any (no-op otherwise).
 			// The session's terminate() unsubscribes its input.<id> subject; the
@@ -100,33 +105,57 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 			execCleanup(h, id)
 			continue
 		}
+		if h.Broker == nil {
+			if brokerErr == nil {
+				brokerErr = ErrNilBroker()
+			}
+			continue
+		}
 		if _, created := h.addSession(id); !created {
 			// A session for this id is already running.
 			continue
 		}
-		h.Log.Debug("Starting session")
+		if !h.trackSession(func() {
+			h.streamSession(id, req, cfg)
+		}) {
+			h.deleteSession(id)
+			continue
+		}
+		h.logDebugf("Starting session")
 
-		err := h.Broker.Publish("active_sessions.exec", &broker.Message{
+		err := h.Broker.Publish(activeExecSessionsSubject, &broker.Message{
 			ObjectType: broker.ActiveExecObject,
 			Object:     h.getActiveChannels(),
 		})
 		if err != nil {
-			h.Log.Error(ErrGetObject(err))
+			h.logError(ErrGetObject(err))
 		}
-		go h.streamSession(id, req, cfg)
 	}
 
-	return nil
+	return brokerErr
 }
 func (h *Handler) processActiveExecRequest() error {
-	go h.streamChannelPool()
+	h.streamChannelPoolOnce.Do(func() {
+		h.trackSession(h.streamChannelPool)
+	})
 
 	return nil
 }
+
+// execSessionID builds the per-request session key for an exec terminal,
+// matching logSessionID's format under execSessionPrefix so getActiveChannels
+// can distinguish exec sessions from log streams in Handler.sessions.
+func execSessionID(req model.ExecRequest) string {
+	return fmt.Sprintf("%s%s.%s.%s.%s", execSessionPrefix, req.Namespace, req.Name, req.Container, req.ID)
+}
+
 func (h *Handler) getActiveChannels() []*string {
 	ids := h.activeSessionIDs()
 	activeChannels := make([]*string, 0, len(ids))
 	for i := range ids {
+		if !strings.HasPrefix(ids[i], execSessionPrefix) {
+			continue
+		}
 		activeChannels = append(activeChannels, &ids[i])
 	}
 
@@ -134,31 +163,41 @@ func (h *Handler) getActiveChannels() []*string {
 }
 
 func (h *Handler) streamChannelPool() {
-	go func() {
-		ticker := time.NewTicker(10 * time.Second)
-		defer ticker.Stop()
+	interval := h.poolTickerInterval
+	if interval <= 0 {
+		interval = 10 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
 
-		publish := func() {
-			err := h.Broker.Publish("active_sessions.exec", &broker.Message{
-				ObjectType: broker.ActiveExecObject,
-				Object:     h.getActiveChannels(),
-			})
-			if err != nil {
-				h.Log.Error(ErrGetObject(err))
+	loggedNilBroker := false
+	publish := func() {
+		if h.Broker == nil {
+			if !loggedNilBroker {
+				h.logError(ErrNilBroker())
+				loggedNilBroker = true
 			}
+			return
 		}
+		err := h.Broker.Publish(activeExecSessionsSubject, &broker.Message{
+			ObjectType: broker.ActiveExecObject,
+			Object:     h.getActiveChannels(),
+		})
+		if err != nil {
+			h.logError(ErrGetObject(err))
+		}
+	}
 
-	loop:
-		for {
-			select {
-			case <-h.stopSignal():
-				break loop
-			case <-ticker.C:
-				publish()
-			}
+loop:
+	for {
+		select {
+		case <-h.stopSignal():
+			break loop
+		case <-ticker.C:
+			publish()
 		}
-		h.Log.Debug("Stopping streamChannelPool")
-	}()
+	}
+	h.logDebugf("Stopping streamChannelPool")
 }
 
 // streamSession wires up one exec session: its input subscription and teardown,
@@ -171,9 +210,12 @@ func (h *Handler) streamChannelPool() {
 func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.ListenerConfig) {
 	if h.kubeClient == nil || h.kubeClient.KubeClient == nil {
 		h.deleteSession(id)
-		if h.Log != nil {
-			h.Log.Error(ErrNilClient())
-		}
+		h.logError(ErrNilClient())
+		return
+	}
+	if h.Broker == nil {
+		h.deleteSession(id)
+		h.logError(ErrNilBroker())
 		return
 	}
 
@@ -214,10 +256,14 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 			h.deleteSession(id)
 		})
 	}
+	var childWg sync.WaitGroup
+	childWg.Add(2)
+	defer childWg.Wait()
+
 	defer terminate()
 
 	if err := h.Broker.SubscribeWithChannel(inputSubject, generateID(), subCh); err != nil {
-		h.Log.Error(ErrExecTerminal(err))
+		h.logError(ErrExecTerminal(err))
 	}
 
 	// Put the terminal into raw mode to prevent it echoing characters twice.
@@ -229,8 +275,13 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 	}
 	sizeQueue := newTerminalSizeQueueAdapter(t.MonitorSize(t.GetSize()))
 
+	ctx, cancel := h.stopContext()
+	defer cancel()
+
 	// TTY request GoRoutine
 	go func() {
+		defer childWg.Done()
+
 		defer terminate()
 
 		fn := func() error {
@@ -253,7 +304,7 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 				return postErr
 			}
 
-			return exec.StreamWithContext(context.TODO(), remotecommand.StreamOptions{
+			return exec.StreamWithContext(ctx, remotecommand.StreamOptions{
 				Stdin:             stdin,
 				Stdout:            stdout,
 				Stderr:            stdout,
@@ -262,49 +313,40 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 		}
 
 		if err := t.Safe(fn); err != nil {
-			h.Log.Error(ErrExecTerminal(err))
+			h.logError(ErrExecTerminal(err))
 
 			// If the TTY fails then send the error message to the client
 			if pubErr := h.Broker.Publish(id, &broker.Message{
 				ObjectType: broker.ErrorObject,
 				Object:     err.Error(),
 			}); pubErr != nil {
-				h.Log.Error(ErrExecTerminal(pubErr))
+				h.logError(ErrExecTerminal(pubErr))
 			}
 		}
 	}()
 
 	// TTY stdout streaming Goroutine
 	go func() {
-		rdr := bufio.NewReader(getStdout)
-		// Reused across iterations: string(data[:n]) copies the bytes on publish,
-		// so a single buffer is safe and avoids a 1KB allocation per read.
-		data := make([]byte, 1*KB)
-		for {
-			n, err := rdr.Read(data)
-			if n > 0 {
-				// Publish only the bytes actually read to avoid emitting the
-				// unused trailing NUL padding of the buffer.
-				if pubErr := h.Broker.Publish(id, &broker.Message{
-					ObjectType: broker.ExecOutputObject,
-					Object:     string(data[:n]),
-				}); pubErr != nil {
-					h.Log.Error(ErrExecTerminal(pubErr))
-				}
+		defer childWg.Done()
+		// forwardChunks keeps UTF-8 characters whole across 1KB reads. EOF or a
+		// closed pipe (session terminated) ends the reader, so its error is not
+		// logged. No cleanup on EOF alone as it can be a false positive
+		// mid-session.
+		_ = forwardChunks(bufio.NewReader(getStdout), 1*KB, func(out string) {
+			if pubErr := h.Broker.Publish(id, &broker.Message{
+				ObjectType: broker.ExecOutputObject,
+				Object:     out,
+			}); pubErr != nil {
+				h.logError(ErrExecTerminal(pubErr))
 			}
-			if err != nil {
-				// EOF or a closed pipe (session terminated) ends the reader. No
-				// cleanup on EOF alone as it can be a false positive mid-session.
-				return
-			}
-		}
+		})
 	}()
 
 	for {
 		// If terminate() has already removed the session, bail out.
 		sessionCh, ok := h.getSession(id)
 		if !ok {
-			h.Log.Debugf("Session closed for: %s", id)
+			h.logDebugf("Session closed for: %s", id)
 			return
 		}
 
@@ -315,7 +357,7 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 				// Unsubscribe would make this receive return (nil, false); end the
 				// session rather than spin on the closed channel or dereference a
 				// nil message.
-				h.Log.Debugf("Input channel closed for session %s", id)
+				h.logDebugf("Input channel closed for session %s", id)
 				return
 			}
 			// Guard the payload assertion too: a malformed ExecInput message with a
@@ -323,18 +365,18 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 			if msg != nil && msg.ObjectType == broker.ExecInputObject {
 				if input, isStr := msg.Object.(string); isStr {
 					if _, err := io.CopyBuffer(putStdin, strings.NewReader(input+"\n"), nil); err != nil {
-						h.Log.Error(ErrExecTerminal(err))
+						h.logError(ErrExecTerminal(err))
 					}
 				}
 			}
 		case <-sessionCh:
-			h.Log.Debugf("Closing session %s", id)
+			h.logDebugf("Closing session %s", id)
 			return
 		case <-h.stopSignal():
-			h.Log.Debugf("Stopping session %s on global stop", id)
+			h.logDebugf("Stopping session %s on global stop", id)
 			return
 		case <-done:
-			h.Log.Debugf("Session closed for: %s", id)
+			h.logDebugf("Session closed for: %s", id)
 			return
 		}
 	}
@@ -346,8 +388,12 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 // error is logged rather than returned; Unsubscribe is a no-op for a subject
 // with no active subscription and is safe to call more than once.
 func (h *Handler) unsubscribeSessionInput(subject string) {
+	if h.Broker == nil {
+		h.logError(ErrNilBroker())
+		return
+	}
 	if err := h.Broker.Unsubscribe(subject); err != nil {
-		h.Log.Error(ErrExecTerminal(err))
+		h.logError(ErrExecTerminal(err))
 	}
 }
 

@@ -23,9 +23,18 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
+)
+
+const (
+	k8sKeyAPIVersion = "apiVersion"
+	k8sKeyKind       = "kind"
+	k8sKeyName       = "name"
 )
 
 // TestSplitIntoMultipleSlices tests the splitIntoMultipleSlices function
@@ -267,13 +276,13 @@ func crdEvent(eventType watch.EventType, group, plural, version string) watch.Ev
 	return watch.Event{
 		Type: eventType,
 		Object: &unstructured.Unstructured{Object: map[string]interface{}{
-			"apiVersion": "apiextensions.k8s.io/v1",
-			"kind":       "CustomResourceDefinition",
-			"metadata":   map[string]interface{}{"name": plural + "." + group},
+			k8sKeyAPIVersion: "apiextensions.k8s.io/v1",
+			k8sKeyKind:       "CustomResourceDefinition",
+			"metadata":       map[string]interface{}{k8sKeyName: plural + "." + group},
 			"spec": map[string]interface{}{
 				"group":    group,
 				"names":    map[string]interface{}{"plural": plural},
-				"versions": []interface{}{map[string]interface{}{"name": version}},
+				"versions": []interface{}{map[string]interface{}{k8sKeyName: version}},
 			},
 		}},
 	}
@@ -702,11 +711,13 @@ func TestRun_ConcurrentReSyncRace(t *testing.T) {
 }
 
 func TestListStoreObjectsFiltersOutputNamespaces(t *testing.T) {
+	const allowedNamespace = "allowed"
+
 	store := cache.NewStore(cache.MetaNamespaceKeyFunc)
-	for _, namespace := range []string{"allowed", "excluded"} {
+	for _, namespace := range []string{allowedNamespace, "excluded"} {
 		obj := &unstructured.Unstructured{Object: map[string]interface{}{
-			"apiVersion": "v1",
-			"kind":       "ConfigMap",
+			k8sKeyAPIVersion: "v1",
+			k8sKeyKind:       "ConfigMap",
 		}}
 		obj.SetName("settings")
 		obj.SetNamespace(namespace)
@@ -716,7 +727,7 @@ func TestListStoreObjectsFiltersOutputNamespaces(t *testing.T) {
 	}
 
 	if err := store.Add(&corev1.ConfigMap{
-		ObjectMeta: metav1.ObjectMeta{Name: "typed", Namespace: "allowed"},
+		ObjectMeta: metav1.ObjectMeta{Name: "typed", Namespace: allowedNamespace},
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -724,14 +735,14 @@ func TestListStoreObjectsFiltersOutputNamespaces(t *testing.T) {
 	h := &Handler{
 		stores: map[string]cache.Store{"configmaps": store},
 		outputFiltration: config.OutputFiltrationContainer{
-			NamespaceSet: config.NewOutputNamespaceSet("allowed"),
+			NamespaceSet: config.NewOutputNamespaceSet(allowedNamespace),
 		},
 	}
 	var namespaces []string
 	for _, obj := range h.listStoreObjects() {
 		namespaces = append(namespaces, obj.KubernetesResourceMeta.Namespace)
 	}
-	if !reflect.DeepEqual(namespaces, []string{"allowed"}) {
+	if !reflect.DeepEqual(namespaces, []string{allowedNamespace}) {
 		t.Fatalf("snapshot namespaces = %v, want [allowed]", namespaces)
 	}
 }
@@ -914,17 +925,138 @@ func TestNilKubeClientGuards(t *testing.T) {
 
 			logSessionID := "logs.default.pod.c.1"
 			h.addSession(logSessionID)
-			h.streamLogs(logSessionID, model.LogRequest{Namespace: "default", Name: "pod", Container: "c", ID: "1"}, config.ListenerConfig{})
+			h.streamLogs(logSessionID, model.LogRequest{Namespace: testLogNamespace, Name: testLogPod, Container: "c", ID: "1"}, config.ListenerConfig{})
 			if _, ok := h.getSession(logSessionID); ok {
 				t.Fatalf("streamLogs did not clean up session %q", logSessionID)
 			}
 
 			execSessionID := "exec.default.pod.c.1"
 			h.addSession(execSessionID)
-			h.streamSession(execSessionID, model.ExecRequest{Namespace: "default", Name: "pod", Container: "c", ID: "1"}, config.ListenerConfig{})
+			h.streamSession(execSessionID, model.ExecRequest{Namespace: testLogNamespace, Name: testLogPod, Container: "c", ID: "1"}, config.ListenerConfig{})
 			if _, ok := h.getSession(execSessionID); ok {
 				t.Fatalf("streamSession did not clean up session %q", execSessionID)
 			}
 		})
 	}
+}
+
+func TestWatchCRDsNilLogAndNilConfigDoNotPanic(t *testing.T) {
+	stopCh := make(channels.StopChannel)
+	h := &Handler{
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: stopCh,
+		},
+	}
+
+	if changed, err := h.updatePipelineConfig(watch.Added, nil); err != nil || changed {
+		t.Fatalf("updatePipelineConfig(nil gvr) = (%v, %v), want (false, nil)", changed, err)
+	}
+
+	gvr := &schema.GroupVersionResource{Group: "example.io", Version: "v1", Resource: "widgets"}
+	if _, err := h.updatePipelineConfig(watch.Added, gvr); meshkiterrors.GetCode(err) != ErrGetObjectCode {
+		t.Fatalf("updatePipelineConfig with nil Config error code = %q, want %q (err=%v)", meshkiterrors.GetCode(err), ErrGetObjectCode, err)
+	}
+
+	h.handleCRDEvent(watch.Event{Type: watch.Added, Object: nil})
+	emptyVersionsEv := crdEvent(watch.Added, "example.io", "widgets", "v1")
+	emptyVersionsSpec := emptyVersionsEv.Object.(*unstructured.Unstructured).Object[k8sKeySpec].(map[string]interface{})
+	emptyVersionsSpec["versions"] = []interface{}{}
+	h.handleCRDEvent(emptyVersionsEv)
+	h.handleCRDEvent(crdEvent(watch.Added, "example.io", "widgets", "v1"))
+
+	calls := 0
+	done := make(chan struct{})
+	go func() {
+		h.runWatchLoop("TestWatchCRDs", func() error {
+			calls++
+			if calls == 1 {
+				return ErrNilClient()
+			}
+			close(stopCh)
+			return nil
+		})
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("runWatchLoop did not exit after stop signal")
+	}
+}
+
+func assertRunResyncAndStop(t *testing.T, h *Handler, stopCh channels.StopChannel, resyncCh channels.ReSyncChannel, restarted <-chan struct{}) {
+	t.Helper()
+
+	runDone := make(chan struct{})
+	go func() {
+		h.Run()
+		close(runDone)
+	}()
+
+	select {
+	case resyncCh <- struct{}{}:
+	case <-runDone:
+		t.Fatal("Run() exited before receiving resync")
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run() did not receive resync")
+	}
+
+	select {
+	case <-restarted:
+	case <-time.After(2 * time.Second):
+		close(stopCh)
+		<-runDone
+		t.Fatal("Run() did not trigger restartDiscovery after resync")
+	}
+
+	close(stopCh)
+	select {
+	case <-runDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Run() did not exit after stop signal")
+	}
+}
+
+func TestRunLifecycleAndChannelsNilLogDoNotPanic(t *testing.T) {
+	badPoolHandler := &Handler{
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop:   make(channels.ReSyncChannel),
+			channels.ReSync: make(channels.StopChannel),
+		},
+	}
+	if stopCh, resyncCh := badPoolHandler.getSystemChannels(); stopCh != nil || resyncCh != nil {
+		t.Fatalf("getSystemChannels() = (%v, %v), want (nil, nil)", stopCh, resyncCh)
+	}
+
+	stopCh := make(channels.StopChannel)
+	resyncCh := make(channels.ReSyncChannel)
+	restarted := make(chan struct{}, 1)
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), nil)
+
+	h := &Handler{
+		kubeClient:       &mesherykube.Client{RestConfig: rest.Config{Host: "https://localhost:6443"}},
+		informer:         GetDynamicInformer(nil, client, func(*metav1.ListOptions) {}),
+		DebounceDuration: 10 * time.Millisecond,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop:   stopCh,
+			channels.ReSync: resyncCh,
+		},
+		DiscoveryStarter: func(ch chan struct{}) {
+			<-ch
+		},
+		InformerUpdater: func() error {
+			select {
+			case restarted <- struct{}{}:
+			default:
+			}
+			return ErrNilClient()
+		},
+	}
+
+	if err := h.UpdateInformer(); err != nil {
+		t.Fatalf("UpdateInformer() error = %v", err)
+	}
+
+	assertRunResyncAndStop(t, h, stopCh, resyncCh, restarted)
 }

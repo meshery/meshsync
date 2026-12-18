@@ -12,6 +12,7 @@ import (
 	"github.com/meshery/meshsync/internal/channels"
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
+	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/internal/output"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
@@ -32,10 +33,14 @@ type Handler struct {
 	// channelPool holds the fixed system channels (Stop/OS/ReSync) and is
 	// read-only after construction. Dynamic exec/log-stream sessions live in
 	// sessions (guarded by sessionsMu), not here, so the two never race.
-	channelPool map[string]channels.GenericChannel
-	sessions    map[string]channels.StructChannel
-	sessionsMu  sync.Mutex
-	stores      map[string]cache.Store
+	channelPool           map[string]channels.GenericChannel
+	sessions              map[string]channels.StructChannel
+	sessionsMu            sync.Mutex
+	sessionsWg            sync.WaitGroup
+	streamChannelPoolOnce sync.Once
+	poolTickerInterval    time.Duration
+	stores                map[string]cache.Store
+	storesMu              sync.RWMutex
 	// emit receives every discovered resource. New sets it to the given
 	// output.Writer (via discovery.WriterEmitFunc); the Kubernetes Discoverer
 	// replaces it with its own EmitFunc before Run starts.
@@ -43,7 +48,19 @@ type Handler struct {
 	outputFiltration internalconfig.OutputFiltrationContainer
 
 	// BlackList is the watch-list blacklist; the CRD watch skips the CRDs it names.
+	// Once Run starts, it is read and written only under configMu.
 	BlackList []string
+
+	// configMu serialises every read-modify-write of the ResourcesKey pipelines,
+	// BlackList, knownCRDs and watchList, which the CRD watch and the MeshSync
+	// CR watch both change.
+	configMu sync.Mutex
+	// knownCRDs holds the pipeline name of every CRD the CRD watch has seen,
+	// including blacklisted ones.
+	knownCRDs map[string]struct{}
+	// watchList is the MeshSync CR watch-list in effect; nil when none was
+	// read at startup.
+	watchList *internalconfig.MeshsyncConfig
 
 	// Debounce and discovery lifecycle fields
 	DebounceDuration  time.Duration
@@ -53,6 +70,14 @@ type Handler struct {
 	currentPipelineCh chan struct{}
 	discoveryWg       sync.WaitGroup
 	stopped           bool
+
+	// Tier-3 conditional pipeline tracking (guarded by tier3Mu)
+	tier3Mu       sync.Mutex
+	tier3Managers map[string]*tier3Pipeline
+	tier3Wg       sync.WaitGroup
+	// Optional test/extension hooks; nil uses defaults in tier3.go.
+	tier3Signatures []infra.InfraSignature
+	tier3Starter    func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})
 
 	// extraStop is the optional stop signal set by SetStopChannel; stopCh is
 	// the resolved signal every loop selects on, built once by stopSignal.
@@ -109,6 +134,7 @@ func New(
 		clusterID:        clusterID,
 		channelPool:      pool,
 		sessions:         make(map[string]channels.StructChannel),
+		tier3Managers:    make(map[string]*tier3Pipeline),
 		outputFiltration: outputFiltration,
 	}, nil
 }

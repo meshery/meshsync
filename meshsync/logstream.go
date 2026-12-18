@@ -1,7 +1,6 @@
 package meshsync
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -39,7 +38,11 @@ func (h *Handler) processLogRequest(obj interface{}, cfg config.ListenerConfig) 
 			continue
 		}
 		if _, created := h.addSession(id); created {
-			go h.streamLogs(id, req, cfg)
+			if !h.trackSession(func() {
+				h.streamLogs(id, req, cfg)
+			}) {
+				h.deleteSession(id)
+			}
 		}
 	}
 
@@ -52,15 +55,20 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 	defer h.deleteSession(id)
 
 	if h.kubeClient == nil || h.kubeClient.KubeClient == nil {
-		if h.Log != nil {
-			h.Log.Error(ErrNilClient())
-		}
+		h.logError(ErrNilClient())
+		return
+	}
+	if h.Broker == nil {
+		h.logError(ErrNilBroker())
 		return
 	}
 
-	resp, err := h.kubeClient.KubeClient.CoreV1().Pods(req.Namespace).GetLogs(req.Name, podLogOptions(req)).Stream(context.TODO())
+	ctx, cancel := h.stopContext()
+	defer cancel()
+
+	resp, err := h.kubeClient.KubeClient.CoreV1().Pods(req.Namespace).GetLogs(req.Name, podLogOptions(req)).Stream(ctx)
 	if err != nil {
-		h.Log.Error(ErrLogStream(err))
+		h.logError(ErrLogStream(err))
 		return
 	}
 	defer resp.Close()
@@ -68,27 +76,21 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 	// done unblocks the waiter goroutine when the stream ends on its own (EOF or
 	// read error), so it is not leaked once streamLogs returns.
 	done := make(chan struct{})
-	defer close(done)
+	waiterDone := make(chan struct{})
+	defer func() {
+		close(done)
+		<-waiterDone
+	}()
 
-	go h.awaitLogStreamStop(id, resp, done)
+	go func() {
+		defer close(waiterDone)
+		h.awaitLogStreamStop(id, resp, done)
+	}()
 
-	for {
-		buf := make([]byte, 2000)
-		numBytes, err := resp.Read(buf)
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			// A non-EOF read error ends the stream; breaking avoids an infinite
-			// read/log loop on a failed stream.
-			h.Log.Error(ErrCopyBuffer(err))
-			break
-		}
-		if numBytes == 0 {
-			continue
-		}
-
-		message := string(buf[:numBytes])
+	// forwardChunks publishes the bytes of every Read, including the final ones
+	// returned together with io.EOF, before acting on its error. A non-EOF read
+	// error ends the stream.
+	if err := forwardChunks(resp, logStreamReadSize, func(message string) {
 		if pubErr := h.Broker.Publish(cfg.PublishTo, &broker.Message{
 			ObjectType: broker.LogStreamObject,
 			EventType:  broker.Add,
@@ -99,10 +101,21 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 				Secondary: req.Container,
 			},
 		}); pubErr != nil {
-			h.Log.Error(ErrCopyBuffer(pubErr))
+			h.logError(ErrCopyBuffer(pubErr))
 		}
+	}); err != nil {
+		h.logError(ErrCopyBuffer(err))
 	}
 }
+
+// logStreamReadSize is the size of each read from a pod log stream, and so the
+// largest log message published (plus at most utf8.UTFMax-1 bytes carried over
+// to keep a character whole).
+const logStreamReadSize = 2000
+
+// logSessionPrefix namespaces log-stream session keys inside Handler.sessions,
+// matching execSessionPrefix so getActiveChannels excludes log streams.
+const logSessionPrefix = "logs."
 
 // awaitLogStreamStop closes resp when the session receives an explicit stop
 // signal or the process is shutting down (channels.Stop), and returns without
@@ -113,7 +126,7 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 // exec.go's per-request keying so concurrent viewers of the same container run
 // and stop independently.
 func logSessionID(req model.LogRequest) string {
-	return fmt.Sprintf("logs.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
+	return fmt.Sprintf("%s%s.%s.%s.%s", logSessionPrefix, req.Namespace, req.Name, req.Container, req.ID)
 }
 
 // podLogOptions builds the Kubernetes log options for a log request. TailLines
@@ -144,11 +157,35 @@ func (h *Handler) awaitLogStreamStop(id string, resp io.ReadCloser, done <-chan 
 	}
 	select {
 	case <-ch:
-		h.Log.Debugf("Closing %s", id)
+		h.logDebugf("Closing %s", id)
 		resp.Close()
 	case <-h.stopSignal():
-		h.Log.Debugf("Stopping session %s on global stop", id)
+		h.logDebugf("Stopping session %s on global stop", id)
 		resp.Close()
 	case <-done:
+	}
+}
+
+func (h *Handler) logError(err error) {
+	if h.Log != nil {
+		h.Log.Error(err)
+	}
+}
+
+func (h *Handler) logDebugf(format string, args ...any) {
+	if h.Log != nil {
+		h.Log.Debugf(format, args...)
+	}
+}
+
+func (h *Handler) logWarnf(format string, args ...any) {
+	if h.Log != nil {
+		h.Log.Warnf(format, args...)
+	}
+}
+
+func (h *Handler) logInfo(args ...any) {
+	if h.Log != nil {
+		h.Log.Info(args...)
 	}
 }

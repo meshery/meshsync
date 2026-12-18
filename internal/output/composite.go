@@ -14,8 +14,14 @@ type CompositeWriter struct {
 }
 
 func NewCompositeWriter(writer ...Writer) *CompositeWriter {
+	filtered := make([]Writer, 0, len(writer))
+	for _, w := range writer {
+		if !isNil(w) {
+			filtered = append(filtered, w)
+		}
+	}
 	return &CompositeWriter{
-		writersPool: writer,
+		writersPool: filtered,
 	}
 }
 
@@ -24,9 +30,16 @@ func (w *CompositeWriter) Write(
 	evtype broker.EventType,
 	config config.PipelineConfig,
 ) error {
+	if w == nil {
+		return nil
+	}
+
 	errs := make([]error, 0, len(w.writersPool))
 
 	for _, writer := range w.writersPool {
+		if isNil(writer) {
+			continue
+		}
 		if err := writer.Write(obj, evtype, config); err != nil {
 			errs = append(errs, err)
 		}

@@ -25,23 +25,23 @@ var (
 			},
 			{
 				Name:      "configmaps.v1.",
-				PublishTo: "meshery.meshsync.core",
+				PublishTo: DefaultPublishingSubject,
 			},
 			{
 				Name:      "nodes.v1.",
-				PublishTo: "meshery.meshsync.core",
+				PublishTo: DefaultPublishingSubject,
 			},
 			{
 				Name:      "secrets.v1.",
-				PublishTo: "meshery.meshsync.core",
+				PublishTo: DefaultPublishingSubject,
 			},
 			{
 				Name:      "persistentvolumes.v1.",
-				PublishTo: "meshery.meshsync.core",
+				PublishTo: DefaultPublishingSubject,
 			},
 			{
 				Name:      "persistentvolumeclaims.v1.",
-				PublishTo: "meshery.meshsync.core",
+				PublishTo: DefaultPublishingSubject,
 			},
 		},
 		LocalResourceKey: []PipelineConfig{
@@ -140,9 +140,9 @@ var (
 				Name:      "controllerrevision.v1.apps",
 				PublishTo: DefaultPublishingSubject,
 			},
-			// Added customresourcedefinition support
+			// Added customresourcedefinitions support
 			{
-				Name:      "customresourcedefinition.v1.apiextensions.k8s.io",
+				Name:      "customresourcedefinitions.v1.apiextensions.k8s.io",
 				PublishTo: DefaultPublishingSubject,
 			},
 			// Added  event support
@@ -412,6 +412,11 @@ func init() {
 		for i := range pipelines {
 			if len(pipelines[i].Events) == 0 {
 				pipelines[i].Events = DefaultEvents
+			}
+			// Mark existing default Global/Local entries explicitly as Tier 1
+			// without changing current discovery behavior.
+			if pipelines[i].Tier == TierUnspecified {
+				pipelines[i].Tier = Tier1
 			}
 		}
 	}

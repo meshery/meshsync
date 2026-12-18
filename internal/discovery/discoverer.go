@@ -10,6 +10,7 @@ package discovery
 
 import (
 	"context"
+	"sync"
 
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshsync/internal/config"
@@ -74,6 +75,7 @@ type Factory func() (Discoverer, error)
 // fresh Discoverer on every call, so no discovery state is shared between runs.
 // Create one per Run with NewRegistry; there is no package-level registry.
 type Registry struct {
+	mu        sync.RWMutex
 	factories map[string]Factory
 }
 
@@ -84,11 +86,18 @@ func NewRegistry() *Registry {
 
 // Register adds the factory for a platform, replacing any earlier one.
 func (r *Registry) Register(platform string, factory Factory) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.factories == nil {
+		r.factories = make(map[string]Factory)
+	}
 	r.factories[platform] = factory
 }
 
 // Platforms returns the registered platform names.
 func (r *Registry) Platforms() []string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
 	platforms := make([]string, 0, len(r.factories))
 	for platform := range r.factories {
 		platforms = append(platforms, platform)
@@ -98,7 +107,9 @@ func (r *Registry) Platforms() []string {
 
 // Build constructs a new Discoverer for the given platform.
 func (r *Registry) Build(platform string) (Discoverer, error) {
+	r.mu.RLock()
 	factory, ok := r.factories[platform]
+	r.mu.RUnlock()
 	if !ok || factory == nil {
 		return nil, ErrUnknownPlatform(platform)
 	}

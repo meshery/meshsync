@@ -9,13 +9,12 @@
       },
       "numericCode": "1000",
       "severity": "alert",
-      "shortDescription": "Error while initializing MeshSync configuration.",
-      "longDescription": "Missing or outdated CRD.",
+      "shortDescription": "Error while initializing MeshSync configuration",
       "probableCause": [
-        "Missing or outdated CRD."
+        "MeshSync custom resource is missing, uses an outdated schema, or has an invalid watch-list"
       ],
       "suggestedRemediation": [
-        "Confirm that meshsyncs custom resource is present in the cluster."
+        "Confirm that the meshsyncs.meshery.io CRD and meshery-meshsync custom resource are up to date and have a valid spec.watch-list"
       ]
     },
     {
@@ -317,6 +316,263 @@
       ],
       "suggestedRemediation": [
         "Use one of the supported discovery platforms, for example kubernetes"
+      ]
+    },
+    {
+      "code": "meshsync-1021",
+      "moniker": "ErrReloadWatchListCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1021",
+      "severity": "alert",
+      "shortDescription": "Error reloading the MeshSync watch-list; the current watch-list stays in effect",
+      "probableCause": [
+        "spec.watch-list in the MeshSync custom resource is invalid, for example malformed JSON or both whitelist and blacklist set"
+      ],
+      "suggestedRemediation": [
+        "Fix spec.watch-list in the meshery-meshsync custom resource; MeshSync applies it as soon as it is valid"
+      ]
+    },
+    {
+      "code": "meshsync-1022",
+      "moniker": "ErrWatchMeshsyncCRCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1022",
+      "severity": "alert",
+      "shortDescription": "Error watching the MeshSync custom resource",
+      "probableCause": [
+        "The watch expired or the Kubernetes API server returned an error"
+      ],
+      "suggestedRemediation": [
+        "No action is usually needed: MeshSync re-establishes the watch and rereads the custom resource"
+      ]
+    },
+    {
+      "code": "meshsync-1023",
+      "moniker": "ErrSetObjectCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1023",
+      "severity": "alert",
+      "shortDescription": "Error setting config object; the current discovery config stays in effect",
+      "probableCause": [
+        "The configuration provider rejected the write"
+      ],
+      "suggestedRemediation": [
+        "Check the MeshSync logs for the configuration provider's error and restart MeshSync if it persists"
+      ]
+    },
+    {
+      "code": "meshsync-1024",
+      "moniker": "ErrNilBrokerCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1024",
+      "severity": "alert",
+      "shortDescription": "Broker handler is nil",
+      "longDescription": "Handler has no active broker handler initialized",
+      "probableCause": [
+        "Handler was invoked with an uninitialized or nil Broker handler"
+      ],
+      "suggestedRemediation": [
+        "Supply a valid broker.Handler to meshsync.New"
+      ]
+    },
+    {
+      "code": "meshsync-1025",
+      "moniker": "ErrNilMeshsyncCRCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1025",
+      "severity": "alert",
+      "shortDescription": "MeshSync custom resource is nil",
+      "longDescription": "Received a nil MeshSync custom resource when parsing watch-list configuration",
+      "probableCause": [
+        "The MeshSync custom resource could not be retrieved or decoded"
+      ],
+      "suggestedRemediation": [
+        "Confirm that the meshsyncs.meshery.io CRD and meshery-meshsync custom resource are present in the cluster"
+      ]
+    },
+    {
+      "code": "meshsync-1026",
+      "moniker": "ErrInvalidMeshsyncSpecCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1026",
+      "severity": "alert",
+      "shortDescription": "Invalid MeshSync custom resource spec",
+      "longDescription": "Unable to convert MeshSync custom resource spec to map",
+      "probableCause": [
+        "The MeshSync custom resource spec has an unexpected type or schema"
+      ],
+      "suggestedRemediation": [
+        "Confirm that the meshsyncs.meshery.io CRD and meshery-meshsync custom resource match the expected schema"
+      ]
+    },
+    {
+      "code": "meshsync-1027",
+      "moniker": "ErrEmptyWatchListCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1027",
+      "severity": "alert",
+      "shortDescription": "Empty MeshSync watch-list configuration",
+      "longDescription": "Both whitelisted and blacklisted resources are empty in the MeshSync watch-list",
+      "probableCause": [
+        "Neither whitelist nor blacklist contains any entries in the watch-list configuration"
+      ],
+      "suggestedRemediation": [
+        "Specify either a non-empty whitelist or a non-empty blacklist in spec.watch-list"
+      ]
+    },
+    {
+      "code": "meshsync-1028",
+      "moniker": "ErrConflictingWatchListCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1028",
+      "severity": "alert",
+      "shortDescription": "Conflicting MeshSync watch-list configuration",
+      "longDescription": "Both whitelisted and blacklisted resources are set simultaneously, which is not supported",
+      "probableCause": [
+        "Both whitelist and blacklist are populated in spec.watch-list"
+      ],
+      "suggestedRemediation": [
+        "Specify either whitelist or blacklist in spec.watch-list, not both"
+      ]
+    },
+    {
+      "code": "meshsync-1029",
+      "moniker": "ErrInvalidTierConfigCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1029"
+    },
+    {
+      "code": "meshsync-1030",
+      "moniker": "ErrNilConfigCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1030",
+      "severity": "alert",
+      "shortDescription": "Config handler is nil",
+      "longDescription": "Handler has no active config handler initialized",
+      "probableCause": [
+        "Handler was invoked with an uninitialized or nil Config handler"
+      ],
+      "suggestedRemediation": [
+        "Supply a valid config.Handler to meshsync.New"
+      ]
+    },
+    {
+      "code": "meshsync-1031",
+      "moniker": "ErrNilPipelineResultCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1031",
+      "severity": "alert",
+      "shortDescription": "Pipeline returned nil result",
+      "longDescription": "Discovery pipeline Run() returned a nil result",
+      "probableCause": [
+        "Discovery pipeline exited without producing a result"
+      ],
+      "suggestedRemediation": [
+        "Check the discovery pipeline configuration and informer state"
+      ]
+    },
+    {
+      "code": "meshsync-1032",
+      "moniker": "ErrNilOutputWriterCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1032",
+      "severity": "alert",
+      "shortDescription": "Output writer is nil",
+      "longDescription": "QueuingWriter was invoked without a non-nil downstream output.Writer",
+      "probableCause": [
+        "QueuingWriter was constructed or called with a nil Writer"
+      ],
+      "suggestedRemediation": [
+        "Construct QueuingWriter via NewQueuingWriter with a valid downstream output.Writer"
+      ]
+    },
+    {
+      "code": "meshsync-1033",
+      "moniker": "ErrQueueClosedCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1033",
+      "severity": "alert",
+      "shortDescription": "Output work queue is shut down",
+      "longDescription": "Write was called on a QueuingWriter after Shutdown",
+      "probableCause": [
+        "Discovery event arrived while or after the output queue was shutting down"
+      ],
+      "suggestedRemediation": [
+        "Ensure informers stop emitting before or concurrently with queue shutdown"
+      ]
+    },
+    {
+      "code": "meshsync-1034",
+      "moniker": "ErrNilInformerFactoryCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1034",
+      "severity": "alert",
+      "shortDescription": "Informer factory is nil",
+      "longDescription": "Dynamic shared informer factory is nil when executing pipeline step",
+      "probableCause": [
+        "Pipeline step was invoked with a nil informer factory"
+      ],
+      "suggestedRemediation": [
+        "Ensure a non-nil DynamicSharedInformerFactory is provided before running the discovery pipeline"
+      ]
+    },
+    {
+      "code": "meshsync-1035",
+      "moniker": "ErrInvalidRequestDataCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1035",
+      "severity": "alert",
+      "shortDescription": "Invalid pipeline request data",
+      "probableCause": [
+        "Previous pipeline stage produced an unexpected data type"
+      ],
+      "suggestedRemediation": [
+        "Ensure upstream pipeline steps pass a map[string]cache.Store in Request.Data"
       ]
     }
   ],

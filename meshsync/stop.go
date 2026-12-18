@@ -1,5 +1,7 @@
 package meshsync
 
+import "context"
+
 // SetStopChannel registers an additional stop signal for this Handler. Every
 // Handler loop (Run, WatchCRDs, ListenToRequests and the exec/log-stream
 // sessions) stops when either this channel or the channel pool's Stop channel
@@ -43,4 +45,37 @@ func (h *Handler) stopSignal() <-chan struct{} {
 		}()
 	})
 	return h.stopCh
+}
+
+// stopContext returns a context that is canceled when the handler's stop
+// signal closes or when the returned cancel function is called.
+func (h *Handler) stopContext() (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(context.Background())
+	stopCh := h.stopSignal()
+	go func() {
+		select {
+		case <-stopCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
+// trackSession runs fn in a goroutine tracked by sessionsWg unless the handler
+// has already stopped.
+func (h *Handler) trackSession(fn func()) bool {
+	h.lifecycleMu.Lock()
+	if h.stopped {
+		h.lifecycleMu.Unlock()
+		return false
+	}
+	h.sessionsWg.Add(1)
+	h.lifecycleMu.Unlock()
+
+	go func() {
+		defer h.sessionsWg.Done()
+		fn()
+	}()
+	return true
 }

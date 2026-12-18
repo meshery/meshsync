@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/url"
+	"strconv"
 	"strings"
 
 	"github.com/meshery/meshkit/broker"
@@ -28,28 +30,39 @@ func (s *K8SService) Process(data []byte, k8sresource *KubernetesResource, evtyp
 
 	urls := []string{}
 	endpoint, err := kubernetes.GetEndpoint(context.Background(), &kubernetes.ServiceOptions{}, k8sservice)
-	if err != nil {
+	// GetEndpoint can return the endpoint it has built together with an error.
+	// Any error returned with a non-nil endpoint drops the external address, not
+	// only ErrEndpointNotFound: MeshSync calls GetEndpoint with empty
+	// ServiceOptions, so an unreachable LoadBalancer address surfaces as
+	// ErrInvalidAPIServer from the empty APIServerURL fallback. The in-cluster
+	// endpoint is still kept, and it is checked by validateURL below.
+	if err != nil && endpoint == nil {
 		return err
 	}
+	externalVerified := err == nil
 
 	if endpoint != nil {
-		if endpoint.External != nil {
-			url, err := s.validateURL(endpoint.External.Address, endpoint.External.Port)
-			if err == nil {
-				urls = append(urls, url)
-			}
+		if endpoint.External != nil && externalVerified {
+			urls = s.appendValidatedURL(urls, endpoint.External.Address, endpoint.External.Port)
 		}
 		if endpoint.Internal != nil {
-			url, err := s.validateURL(endpoint.Internal.Address, endpoint.Internal.Port)
-			if err == nil {
-				urls = append(urls, url)
-			}
+			urls = s.appendValidatedURL(urls, endpoint.Internal.Address, endpoint.Internal.Port)
 		}
 	}
 
-	if k8sresource.ComponentMetadata == nil {
-		k8sresource.ComponentMetadata = make(map[string]interface{})
+	setServiceCapabilities(k8sresource, urls)
+
+	return nil
+}
+
+func (s *K8SService) appendValidatedURL(urls []string, address string, port int32) []string {
+	if validated, err := s.validateURL(address, port); err == nil {
+		return append(urls, validated)
 	}
+	return urls
+}
+
+func setServiceCapabilities(k8sresource *KubernetesResource, urls []string) {
 	k8sresource.ComponentMetadata = map[string]interface{}{
 		"capabilities": map[string]interface{}{
 			// indicates that this svc can be upgraded to "Meshery Connection".
@@ -57,8 +70,6 @@ func (s *K8SService) Process(data []byte, k8sresource *KubernetesResource, evtyp
 			"urls":       urls,
 		},
 	}
-
-	return nil
 }
 
 func (s *K8SService) validateURL(address string, port int32) (serviceurl string, err error) {
@@ -69,10 +80,12 @@ func (s *K8SService) validateURL(address string, port int32) (serviceurl string,
 
 	// For some Cluster IP type svc the address is set as None
 	// Hence to prevent adding these IPs as URLs, below check is added.
-	if strings.Contains(strings.ToLower(address), "none") {
+	if strings.EqualFold(strings.TrimSpace(address), "none") {
 		return serviceurl, kubernetes.ErrEndpointNotFound
 	}
-	serviceurl = fmt.Sprintf("%s://%s:%d", protocol, address, port)
+	// JoinHostPort brackets IPv6 literals as RFC 3986 requires; without the
+	// brackets ParseRequestURI rejects the URL and the Service gets no URL.
+	serviceurl = fmt.Sprintf("%s://%s", protocol, net.JoinHostPort(address, strconv.Itoa(int(port))))
 	_, err = url.ParseRequestURI(serviceurl)
 	return serviceurl, err
 }

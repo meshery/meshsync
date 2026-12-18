@@ -2,16 +2,20 @@ package meshsync
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/broker/channel"
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/logger"
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/channels"
@@ -161,7 +165,7 @@ func TestStreamSessionSurvivesTerminalResizeQueue(t *testing.T) {
 	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
 	t.Cleanup(releaseServer)
 
-	req := model.ExecRequest{ID: "req-resize", Namespace: "default", Name: "web-0", Container: "app"}
+	req := model.ExecRequest{ID: "req-resize", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
 	id := fmt.Sprintf("exec.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
 
 	msgCh := make(chan *broker.Message, 32)
@@ -185,7 +189,7 @@ func TestStreamSessionSurvivesTerminalResizeQueue(t *testing.T) {
 
 	stop := req
 	stop.Stop = true
-	if err := h.processExecRequest(model.ExecRequests{"stop": stop}, config.ListenerConfig{}); err != nil {
+	if err := h.processExecRequest(model.ExecRequests{testStopRequestKey: stop}, config.ListenerConfig{}); err != nil {
 		t.Fatalf("stop session: %v", err)
 	}
 	waitForSessionAbsent(t, h, id)
@@ -195,6 +199,180 @@ func TestStreamSessionSurvivesTerminalResizeQueue(t *testing.T) {
 	case <-serverDone:
 	case <-time.After(3 * time.Second):
 		t.Fatal("exec server handler did not return")
+	}
+}
+
+// Regression: exec output is read in 1KB chunks, and a character spanning a
+// read boundary was published as two invalid halves that JSON encoding turns
+// into two U+FFFD replacement characters.
+func TestStreamSessionKeepsUTF8CharactersWholeAcrossReads(t *testing.T) {
+	output := strings.Repeat("a", 1*KB-1) + "é ✓ 😀 done\r\n"
+
+	release := make(chan struct{})
+	serverDone := make(chan struct{})
+	h := newExecTestHarness(t, newExecSPDYHandler(t, output, release, serverDone))
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseServer)
+
+	req := model.ExecRequest{ID: "req-utf8", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
+	id := fmt.Sprintf("exec.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
+
+	msgCh := make(chan *broker.Message, 32)
+	if err := h.Broker.SubscribeWithChannel(id, "", msgCh); err != nil {
+		t.Fatalf("SubscribeWithChannel: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Broker.Unsubscribe(id) })
+
+	if err := h.processExecRequest(model.ExecRequests{"1": req}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+
+	if raw, wire := collectExecOutput(t, msgCh, len(output)); raw != output || wire != output {
+		t.Fatalf("exec output differs from what the container wrote")
+	}
+
+	stop := req
+	stop.Stop = true
+	if err := h.processExecRequest(model.ExecRequests{testStopRequestKey: stop}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("stop session: %v", err)
+	}
+	waitForSessionAbsent(t, h, id)
+
+	releaseServer()
+	select {
+	case <-serverDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("exec server handler did not return")
+	}
+}
+
+// collectExecOutput receives exec output messages until they carry wantBytes,
+// checking that each is valid UTF-8. It returns the output as published and as
+// a NATS consumer decodes it from JSON.
+func collectExecOutput(t *testing.T, msgCh <-chan *broker.Message, wantBytes int) (raw, wire string) {
+	t.Helper()
+	var rawText, wireText strings.Builder
+	deadline := time.After(3 * time.Second)
+	for rawText.Len() < wantBytes {
+		select {
+		case msg := <-msgCh:
+			out, ok := msg.Object.(string)
+			if msg.ObjectType != broker.ExecOutputObject || !ok {
+				t.Fatalf("unexpected message %v %#v", msg.ObjectType, msg.Object)
+			}
+			if !utf8.ValidString(out) {
+				t.Fatalf("published invalid UTF-8 ending in % x", []byte(out[max(0, len(out)-3):]))
+			}
+			rawText.WriteString(out)
+			wireText.WriteString(decodeWireText(t, msg))
+		case <-deadline:
+			t.Fatalf("timed out after %d of %d bytes", rawText.Len(), wantBytes)
+		}
+	}
+	return rawText.String(), wireText.String()
+}
+
+// Regression: an incomplete UTF-8 sequence held back at the end of the output
+// is published when the session is stopped, not discarded. The fake API server
+// keeps the stream open until released (after the stop), so the stream cannot
+// end on its own: the held byte can only come from the stop's teardown.
+func TestStreamSessionPublishesHeldBytesOnStop(t *testing.T) {
+	release := make(chan struct{})
+	serverDone := make(chan struct{})
+	h := newExecTestHarness(t, newExecSPDYHandler(t, "ok\xc3", release, serverDone))
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseServer)
+
+	req := model.ExecRequest{ID: "req-held", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
+	id := fmt.Sprintf("exec.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
+
+	msgCh := make(chan *broker.Message, 32)
+	if err := h.Broker.SubscribeWithChannel(id, "", msgCh); err != nil {
+		t.Fatalf("SubscribeWithChannel: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Broker.Unsubscribe(id) })
+
+	if err := h.processExecRequest(model.ExecRequests{"1": req}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+
+	if out := receiveExecOutput(t, msgCh); out != "ok" {
+		t.Fatalf("first output = %q, want %q", out, "ok")
+	}
+	// While the session runs, the incomplete byte must stay held back.
+	expectNoExecOutput(t, msgCh, 200*time.Millisecond)
+	if _, ok := h.getSession(id); !ok {
+		t.Fatal("session ended before the stop request")
+	}
+
+	stop := req
+	stop.Stop = true
+	if err := h.processExecRequest(model.ExecRequests{testStopRequestKey: stop}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("stop session: %v", err)
+	}
+	if out := receiveExecOutputSkippingErrors(t, msgCh); out != "\xc3" {
+		t.Fatalf("output published on stop = %q, want %q", out, "\xc3")
+	}
+	waitForSessionAbsent(t, h, id)
+
+	releaseServer()
+	select {
+	case <-serverDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("exec server handler did not return")
+	}
+}
+
+// receiveExecOutput returns the next exec output message's text.
+func receiveExecOutput(t *testing.T, msgCh <-chan *broker.Message) string {
+	t.Helper()
+	select {
+	case msg := <-msgCh:
+		out, ok := msg.Object.(string)
+		if msg.ObjectType != broker.ExecOutputObject || !ok {
+			t.Fatalf("unexpected message %v %#v", msg.ObjectType, msg.Object)
+		}
+		return out
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for exec output")
+		return ""
+	}
+}
+
+// receiveExecOutputSkippingErrors returns the next exec output message's text,
+// skipping ErrorObject messages: on stop the TTY goroutine publishes the
+// cancelled stream's error ("context canceled") on the same subject, in no fixed
+// order relative to the output flushed during teardown.
+func receiveExecOutputSkippingErrors(t *testing.T, msgCh <-chan *broker.Message) string {
+	t.Helper()
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case msg := <-msgCh:
+			if msg.ObjectType == broker.ErrorObject {
+				continue
+			}
+			out, ok := msg.Object.(string)
+			if msg.ObjectType != broker.ExecOutputObject || !ok {
+				t.Fatalf("unexpected message %v %#v", msg.ObjectType, msg.Object)
+			}
+			return out
+		case <-deadline:
+			t.Fatal("timed out waiting for exec output")
+			return ""
+		}
+	}
+}
+
+// expectNoExecOutput fails if a message arrives within d.
+func expectNoExecOutput(t *testing.T, msgCh <-chan *broker.Message, d time.Duration) {
+	t.Helper()
+	select {
+	case msg := <-msgCh:
+		t.Fatalf("unexpected message before stop: %v %q", msg.ObjectType, msg.Object)
+	case <-time.After(d):
 	}
 }
 
@@ -330,4 +508,470 @@ func TestTerminalSizeQueueAdapter(t *testing.T) {
 			t.Fatalf("Next() = %+v, want nil", got)
 		}
 	})
+}
+
+// failingBroker returns an error from Publish and Unsubscribe: it exercises the
+// error-logging paths that used to dereference h.Log without a nil guard.
+type failingBroker struct{ broker.Handler }
+
+func (f *failingBroker) Publish(string, *broker.Message) error { return context.Canceled }
+func (f *failingBroker) Unsubscribe(string) error              { return context.Canceled }
+
+// TestExecHandlerNilLogUnsubscribeDoesNotPanic is the regression test for the
+// nil-Log panic in exec.go (meshery/meshsync#711): unsubscribeSessionInput used
+// to call h.Log.Error(ErrExecTerminal(err)) directly, so a Handler built with
+// Log: nil panicked when Unsubscribe failed. The error must be swallowed by the
+// nil-safe logError helper instead.
+func TestExecHandlerNilLogUnsubscribeDoesNotPanic(t *testing.T) {
+	h := &Handler{Log: nil, Broker: &failingBroker{}}
+	// Must not panic even though Log is nil and Unsubscribe fails.
+	h.unsubscribeSessionInput("input.exec.ns.pod.ctr.req-nil-log")
+}
+
+// TestExecHandlerNilLogPublishErrorDoesNotPanic is the regression test for the
+// nil-Log panic on the publish-error paths in processExecRequest and
+// streamSession: a Handler built with Log: nil and a broker that fails to
+// publish must not panic on the now-nil-safe logDebugf/logError helpers.
+func TestExecHandlerNilLogPublishErrorDoesNotPanic(t *testing.T) {
+	h := &Handler{Log: nil, Broker: &failingBroker{}}
+	// processExecRequest publishes active_sessions.exec right after starting a
+	// session; with Log: nil and a failing broker the error is logged, not
+	// returned, and nothing may panic.
+	if err := h.processExecRequest(model.ExecRequests{
+		"1": {ID: "req-publish-fail", Namespace: "ns", Name: testLogPod, Container: "ctr"},
+	}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("processExecRequest: %v", err)
+	}
+	// Let the streamSession goroutine run (it returns immediately on a nil
+	// kubeClient) so nothing is left dangling.
+	time.Sleep(50 * time.Millisecond)
+}
+
+// signalingBroker counts publishes and closes firstPublish on the first one, so
+// tests can wait deterministically for the streamChannelPool ticker to fire
+// instead of sleeping for a fixed duration.
+type signalingBroker struct {
+	broker.Handler
+	mu           sync.Mutex
+	publishes    int
+	firstPublish chan struct{}
+	once         sync.Once
+}
+
+func (b *signalingBroker) Publish(string, *broker.Message) error {
+	b.mu.Lock()
+	b.publishes++
+	b.mu.Unlock()
+	b.once.Do(func() { close(b.firstPublish) })
+	return nil
+}
+
+func (b *signalingBroker) publishCount() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.publishes
+}
+
+// TestExecHandlerNilLogStreamChannelPoolDoesNotPanic is the regression test for
+// the nil-Log panic in streamChannelPool: it used to call h.Log.Debug(...) on
+// exit, so a Handler built with Log: nil panicked when the pool stopped. The test
+// waits for the ticker to actually publish before closing the stop channel, so it
+// does not pass on a loaded CI runner having exercised only the stopping line.
+func TestExecHandlerNilLogStreamChannelPoolDoesNotPanic(t *testing.T) {
+	stopCh := make(chan struct{})
+	br := &signalingBroker{firstPublish: make(chan struct{})}
+	h := &Handler{
+		Log:    nil,
+		Broker: br,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: channels.StopChannel(stopCh),
+		},
+	}
+	h.poolTickerInterval = 5 * time.Millisecond
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.streamChannelPool()
+	}()
+
+	// Wait for the first publish so the ticker path is deterministically covered.
+	select {
+	case <-br.firstPublish:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for streamChannelPool to publish")
+	}
+
+	close(stopCh)
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for streamChannelPool to stop")
+	}
+
+	if got := br.publishCount(); got < 1 {
+		t.Fatalf("expected at least one publish before stop, got %d", got)
+	}
+}
+
+const testNilBrokerID = "nil-broker"
+
+func TestStreamSessionNilBrokerDoesNotPanic(t *testing.T) {
+	stopCh := channels.NewStopChannel()
+	defer close(stopCh)
+
+	h := &Handler{
+		kubeClient:  &mesherykube.Client{KubeClient: &kubernetes.Clientset{}},
+		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+	}
+
+	id := "exec.default.web-0.app.nil-broker"
+	h.addSession(id)
+
+	h.streamSession(id, model.ExecRequest{
+		ID:        testNilBrokerID,
+		Namespace: testLogNamespace,
+		Name:      testLogPod,
+		Container: testLogContainer,
+	}, config.ListenerConfig{})
+
+	if _, ok := h.getSession(id); ok {
+		t.Fatalf("session %q should be deleted when Broker is nil", id)
+	}
+}
+
+func TestUnsubscribeSessionInputNilBrokerDoesNotPanic(t *testing.T) {
+	h := &Handler{}
+	h.unsubscribeSessionInput("input.exec.default.web-0.app.nil-broker")
+}
+
+func TestProcessExecRequestNilBrokerReturnsErrorWithoutPanic(t *testing.T) {
+	h := &Handler{}
+	reqs := model.ExecRequests{
+		"1": {
+			ID:        testNilBrokerID,
+			Namespace: testLogNamespace,
+			Name:      testLogPod,
+			Container: testLogContainer,
+		},
+	}
+
+	err := h.processExecRequest(reqs, config.ListenerConfig{})
+	if got := meshkiterrors.GetCode(err); got != ErrNilBrokerCode {
+		t.Fatalf("expected error code %s, got %q (err=%v)", ErrNilBrokerCode, got, err)
+	}
+}
+
+func TestProcessExecRequestNilBrokerStillProcessesStopInMixedBatch(t *testing.T) {
+	h := &Handler{}
+	stopID := "exec.default.web-0.app.stop-existing"
+	stopCh, _ := h.addSession(stopID)
+
+	reqs := model.ExecRequests{
+		"start": {
+			ID:        testNilBrokerID,
+			Namespace: testLogNamespace,
+			Name:      testLogPod,
+			Container: testLogContainer,
+		},
+		"stop": {
+			ID:        "stop-existing",
+			Namespace: testLogNamespace,
+			Name:      testLogPod,
+			Container: testLogContainer,
+			Stop:      true,
+		},
+	}
+
+	err := h.processExecRequest(reqs, config.ListenerConfig{})
+	if got := meshkiterrors.GetCode(err); got != ErrNilBrokerCode {
+		t.Fatalf("expected error code %s, got %q (err=%v)", ErrNilBrokerCode, got, err)
+	}
+
+	select {
+	case <-stopCh:
+	default:
+		t.Fatal("expected Stop request in mixed batch to still signal existing session")
+	}
+}
+
+type countingErrorLogger struct {
+	logger.Handler
+	mu    sync.Mutex
+	codes []string
+}
+
+func (l *countingErrorLogger) Error(err error) {
+	l.mu.Lock()
+	l.codes = append(l.codes, meshkiterrors.GetCode(err))
+	l.mu.Unlock()
+}
+
+func (l *countingErrorLogger) count() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.codes)
+}
+
+func TestStreamChannelPoolNilBrokerLogsOnceAndDoesNotPanic(t *testing.T) {
+	stopCh := make(chan struct{})
+	logSpy := &countingErrorLogger{Handler: newTestLogger(t)}
+	h := &Handler{
+		Log:    logSpy,
+		Broker: nil,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: channels.StopChannel(stopCh),
+		},
+	}
+	h.poolTickerInterval = 5 * time.Millisecond
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.streamChannelPool()
+	}()
+
+	// Wait deterministically for the first ErrNilBroker log so the test does not
+	// depend on a fixed sleep on a loaded CI runner.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if logSpy.count() >= 1 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if logSpy.count() < 1 {
+		t.Fatal("timed out waiting for streamChannelPool to log ErrNilBroker")
+	}
+
+	// Allow a few more ticks so the once-per-pool guard is exercised, then stop.
+	time.Sleep(3 * h.poolTickerInterval)
+	close(stopCh)
+
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for streamChannelPool to stop")
+	}
+
+	if got := logSpy.count(); got != 1 {
+		t.Fatalf("expected ErrNilBroker to be logged once across ticks, got %d (codes=%v)", got, logSpy.codes)
+	}
+	if logSpy.codes[0] != ErrNilBrokerCode {
+		t.Fatalf("expected logged error code %s, got %s", ErrNilBrokerCode, logSpy.codes[0])
+	}
+}
+
+func activeChannelStrings(t *testing.T, msg *broker.Message) []string {
+	t.Helper()
+	if msg == nil {
+		t.Fatal("received nil broker message")
+	}
+	if msg.ObjectType != broker.ActiveExecObject {
+		t.Fatalf("ObjectType = %v, want %v", msg.ObjectType, broker.ActiveExecObject)
+	}
+	ptrs, ok := msg.Object.([]*string)
+	if !ok {
+		t.Fatalf("Object has type %T, want []*string", msg.Object)
+	}
+	out := make([]string, 0, len(ptrs))
+	for _, p := range ptrs {
+		if p != nil {
+			out = append(out, *p)
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
+func TestGetActiveChannelsFiltersOutNonExecSessions(t *testing.T) {
+	execID1 := execSessionID(model.ExecRequest{ID: "exec-1", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer})
+	execID2 := execSessionID(model.ExecRequest{ID: "exec-2", Namespace: testLogNamespace, Name: "api-0", Container: testLogContainer})
+	logID1 := logSessionID(model.LogRequest{ID: "log-1", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer})
+	// Pod name containing "exec" exercises prefix matching rather than substring matching.
+	logID2 := logSessionID(model.LogRequest{ID: "log-2", Namespace: testLogNamespace, Name: "exec-worker", Container: testLogContainer})
+
+	cases := []struct {
+		name      string
+		sessionID []string
+		want      []string
+	}{
+		{
+			name:      "no sessions returns non-nil empty slice",
+			sessionID: nil,
+			want:      []string{},
+		},
+		{
+			name:      "logs only returns non-nil empty slice",
+			sessionID: []string{logID1, logID2},
+			want:      []string{},
+		},
+		{
+			name:      "mixed exec and log sessions returns only exec sessions",
+			sessionID: []string{execID1, execID2, logID1, logID2},
+			want:      []string{execID1, execID2},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h := newSessionsHandler()
+			for _, id := range tc.sessionID {
+				h.addSession(id)
+			}
+
+			gotPtrs := h.getActiveChannels()
+			assertActiveChannelsJSON(t, gotPtrs, len(tc.want) == 0)
+
+			got := make([]string, 0, len(gotPtrs))
+			for _, p := range gotPtrs {
+				if p != nil {
+					got = append(got, *p)
+				}
+			}
+			slices.Sort(got)
+
+			want := slices.Clone(tc.want)
+			slices.Sort(want)
+			if !slices.Equal(got, want) {
+				t.Fatalf("getActiveChannels() = %v, want %v", got, want)
+			}
+			if all := h.activeSessionIDs(); len(all) != len(tc.sessionID) {
+				t.Fatalf("activeSessionIDs() len = %d, want %d", len(all), len(tc.sessionID))
+			}
+		})
+	}
+}
+
+// assertActiveChannelsJSON fails if got is nil, and, when wantEmpty is set, if it
+// does not marshal to "[]" (a nil slice would marshal to "null").
+func assertActiveChannelsJSON(t *testing.T, got []*string, wantEmpty bool) {
+	t.Helper()
+	if got == nil {
+		t.Fatal("getActiveChannels() = nil, want non-nil slice")
+	}
+	if !wantEmpty {
+		return
+	}
+	raw, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("json.Marshal(getActiveChannels()): %v", err)
+	}
+	if string(raw) != "[]" {
+		t.Fatalf("json.Marshal(getActiveChannels()) = %s, want []", raw)
+	}
+}
+
+func TestActiveExecChannelPublicationsExcludeLogSessions(t *testing.T) {
+	t.Run("processExecRequest publishes only exec sessions", testProcessExecRequestPublishesOnlyExecSessions)
+	t.Run("streamChannelPool publishes only exec sessions", testStreamChannelPoolPublishesOnlyExecSessions)
+}
+
+// waitForActiveExecChannels waits for the next active_sessions.exec message and
+// fails unless it lists exactly wantID. who names the publisher in failures.
+func waitForActiveExecChannels(t *testing.T, activeCh <-chan *broker.Message, wantID, who string) {
+	t.Helper()
+	select {
+	case msg := <-activeCh:
+		got := activeChannelStrings(t, msg)
+		if !slices.Equal(got, []string{wantID}) {
+			t.Fatalf("%s published active channels = %v, want [%s]", who, got, wantID)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for %s to publish active_sessions.exec", who)
+	}
+}
+
+func testProcessExecRequestPublishesOnlyExecSessions(t *testing.T) {
+	const wantOutput = "exec-active-output"
+	release := make(chan struct{})
+	serverDone := make(chan struct{})
+	h := newExecTestHarness(t, newExecSPDYHandler(t, wantOutput, release, serverDone))
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(releaseServer)
+
+	activeCh := make(chan *broker.Message, 8)
+	if err := h.Broker.SubscribeWithChannel(activeExecSessionsSubject, "", activeCh); err != nil {
+		t.Fatalf("SubscribeWithChannel: %v", err)
+	}
+	t.Cleanup(func() { _ = h.Broker.Unsubscribe(activeExecSessionsSubject) })
+
+	logID := logSessionID(model.LogRequest{ID: "log-active", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer})
+	h.addSession(logID)
+
+	req := model.ExecRequest{ID: "exec-active", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
+	execID := execSessionID(req)
+
+	outCh := make(chan *broker.Message, 8)
+	if err := h.Broker.SubscribeWithChannel(execID, "", outCh); err != nil {
+		t.Fatalf("SubscribeWithChannel(exec output): %v", err)
+	}
+	t.Cleanup(func() { _ = h.Broker.Unsubscribe(execID) })
+
+	if err := h.processExecRequest(model.ExecRequests{"1": req}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("processExecRequest: %v", err)
+	}
+
+	waitForActiveExecChannels(t, activeCh, execID, "processExecRequest")
+
+	if out := receiveExecOutput(t, outCh); out != wantOutput {
+		t.Fatalf("exec output = %q, want %q", out, wantOutput)
+	}
+
+	stop := req
+	stop.Stop = true
+	if err := h.processExecRequest(model.ExecRequests{testStopRequestKey: stop}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("stop session: %v", err)
+	}
+	waitForSessionAbsent(t, h, execID)
+
+	releaseServer()
+	select {
+	case <-serverDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("exec server handler did not return")
+	}
+	h.sessionsWg.Wait()
+}
+
+func testStreamChannelPoolPublishesOnlyExecSessions(t *testing.T) {
+	stopCh := make(chan struct{})
+	br := channel.NewChannelBrokerHandler()
+	t.Cleanup(br.CloseConnection)
+
+	activeCh := make(chan *broker.Message, 8)
+	if err := br.SubscribeWithChannel(activeExecSessionsSubject, "", activeCh); err != nil {
+		t.Fatalf("SubscribeWithChannel: %v", err)
+	}
+	t.Cleanup(func() { _ = br.Unsubscribe(activeExecSessionsSubject) })
+
+	h := &Handler{
+		Log:    newTestLogger(t),
+		Broker: br,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: channels.StopChannel(stopCh),
+		},
+		poolTickerInterval: 5 * time.Millisecond,
+	}
+	execID := execSessionID(model.ExecRequest{ID: "exec-pool", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer})
+	logID := logSessionID(model.LogRequest{ID: "log-pool", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer})
+	h.addSession(execID)
+	h.addSession(logID)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.streamChannelPool()
+	}()
+
+	waitForActiveExecChannels(t, activeCh, execID, "streamChannelPool")
+
+	close(stopCh)
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for streamChannelPool to stop")
+	}
 }

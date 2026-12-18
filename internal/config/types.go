@@ -21,6 +21,8 @@ const (
 	InformerStore     = "informer-store"
 	OutputModeBroker  = "broker"
 	OutputModeFile    = "file"
+	DiscoveryKey      = "discovery"
+	TierConfigKey     = "tier-config"
 
 	// EnvBrokerContentDedup, when truthy, enables in-memory content-hash
 	// deduplication on the broker output path so that byte-identical
@@ -60,6 +62,56 @@ type PipelineConfig struct {
 	Name      string   `json:"name" yaml:"name"`
 	PublishTo string   `json:"publish-to" yaml:"publish-to"`
 	Events    []string `json:"events" yaml:"events"`
+	Tier      Tier     `json:"tier,omitempty" yaml:"tier,omitempty"`
+}
+
+// DiscoveryMode describes how discovery configuration was supplied.
+type DiscoveryMode string
+
+const (
+	// DiscoveryModeWhitelistBlacklist is the legacy flat whitelist/blacklist mode.
+	DiscoveryModeWhitelistBlacklist DiscoveryMode = "whitelist-blacklist"
+	// DiscoveryModeTiered enables tiered discovery and conditional Tier-3 infra gating.
+	DiscoveryModeTiered DiscoveryMode = "tiered"
+)
+
+// Tier identifies a resource's discovery tier (FD1). Zero means unspecified
+// (legacy behavior).
+type Tier int
+
+const (
+	TierUnspecified Tier = 0
+	Tier1           Tier = 1
+	Tier2           Tier = 2
+	Tier3           Tier = 3
+)
+
+// DiscoveryConfig controls tiered discovery and conditional Tier-3
+// infrastructure gating. Presence of a non-nil DiscoveryConfig on
+// MeshsyncConfig (parsed from the CR's tier-config key) gates Tier-3 behavior;
+// when nil, MeshSync falls through to the legacy whitelist/blacklist path
+// unchanged.
+type DiscoveryConfig struct {
+	Mode          DiscoveryMode `json:"mode,omitempty" yaml:"mode,omitempty"`
+	EnabledInfra  []string      `json:"enabledInfra,omitempty" yaml:"enabledInfra,omitempty"`
+	DisabledInfra []string      `json:"disabledInfra,omitempty" yaml:"disabledInfra,omitempty"`
+}
+
+// IsInfraEnabled reports whether Tier-3 discovery is enabled for the named
+// infrastructure. A nil DiscoveryConfig or any non-tiered mode disables Tier-3
+// by default. Explicit DisabledInfra entries always take precedence over
+// EnabledInfra.
+func (c *DiscoveryConfig) IsInfraEnabled(name string) bool {
+	if c == nil || name == "" || c.Mode != DiscoveryModeTiered {
+		return false
+	}
+	if slices.Contains(c.DisabledInfra, name) {
+		return false
+	}
+	if len(c.EnabledInfra) > 0 {
+		return slices.Contains(c.EnabledInfra, name)
+	}
+	return true
 }
 
 type ListenerConfigs []ListenerConfig
@@ -78,6 +130,7 @@ type MeshsyncConfig struct {
 	Pipelines map[string]PipelineConfigs `json:"pipeline-configs,omitempty" yaml:"pipeline-configs,omitempty"`
 	Listeners map[string]ListenerConfig  `json:"listener-config,omitempty" yaml:"listener-config,omitempty"`
 	WhiteList []ResourceConfig           `json:"resource-configs" yaml:"resource-configs"`
+	Discovery *DiscoveryConfig           `json:"discovery,omitempty" yaml:"discovery,omitempty"`
 }
 
 // Watched Resource configuration

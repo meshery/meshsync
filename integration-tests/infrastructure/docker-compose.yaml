@@ -8,7 +8,8 @@ services:
       - "4222:4222"   # client connections
       - "8222:8222"   # HTTP monitoring (optional)
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8222/varz"]
+      # BusyBox wget must bypass HTTP proxies for this loopback request.
+      test: ["CMD", "wget", "-Y", "off", "-qO", "/dev/null", "http://localhost:8222/varz"]
       interval: 5s
       timeout: 3s
       retries: 5
