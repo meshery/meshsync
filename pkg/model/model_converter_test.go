@@ -33,6 +33,11 @@ const (
 	testConfigMapKind        = "ConfigMap"
 	testWidgetAPIVersion     = "example.com/v1"
 	testWidgetKind           = "Widget"
+	testLogLevelKey          = "log_level"
+	testLogLevelDebug        = "debug"
+	testSecretName           = "db-creds"
+	testSecretType           = "Opaque"
+	testSecretKeyCert        = "cert"
 	testSecretKeyPassword    = "password"
 	testSecretKeyUsername    = "username"
 	testSecretKeyToken       = "token"
@@ -146,10 +151,10 @@ func TestParseList_SecretRedactionDisabledByDefault(t *testing.T) {
 		k8sKeyAPIVersion: "v1",
 		k8sKeyKind:       "Secret",
 		k8sKeyMetadata: map[string]interface{}{
-			k8sKeyName:      "db-creds",
+			k8sKeyName:      testSecretName,
 			k8sKeyNamespace: testDefaultNamespace,
 		},
-		k8sKeyType: "Opaque",
+		k8sKeyType: testSecretType,
 		k8sKeyData: map[string]interface{}{
 			testSecretKeyPassword: testSecretPasswordBase64,
 			testSecretKeyUsername: testSecretUsernameBase64,
@@ -183,10 +188,10 @@ func TestParseList_SecretRedactionEnabled(t *testing.T) {
 		k8sKeyAPIVersion: "v1",
 		k8sKeyKind:       "Secret",
 		k8sKeyMetadata: map[string]interface{}{
-			k8sKeyName:      "db-creds",
+			k8sKeyName:      testSecretName,
 			k8sKeyNamespace: testDefaultNamespace,
 		},
-		k8sKeyType: "Opaque",
+		k8sKeyType: testSecretType,
 		k8sKeyData: map[string]interface{}{
 			testSecretKeyPassword: testSecretPasswordBase64,
 			testSecretKeyUsername: testSecretUsernameBase64,
@@ -195,7 +200,7 @@ func TestParseList_SecretRedactionEnabled(t *testing.T) {
 			testSecretKeyToken: testSecretPlaintextToken,
 		},
 		k8sKeyBinaryData: map[string]interface{}{
-			"cert": "YmluYXJ5",
+			testSecretKeyCert: "YmluYXJ5",
 		},
 	})
 
@@ -209,7 +214,7 @@ func TestParseList_SecretRedactionEnabled(t *testing.T) {
 		testSecretKeyToken: redactedSecretPlaceholder,
 	})
 	assertJSONEqual(t, result.BinaryData, map[string]string{
-		"cert": redactedSecretPlaceholder,
+		testSecretKeyCert: redactedSecretPlaceholder,
 	})
 }
 
@@ -227,15 +232,116 @@ func TestParseList_RedactionEnabledLeavesConfigMapUntouched(t *testing.T) {
 			k8sKeyNamespace: testDefaultNamespace,
 		},
 		k8sKeyData: map[string]interface{}{
-			"log_level": "debug",
+			testLogLevelKey: testLogLevelDebug,
 		},
 	})
 
 	result := ParseList(obj, broker.Add, "cluster-1")
 
 	assertJSONEqual(t, result.Data, map[string]string{
-		"log_level": "debug",
+		testLogLevelKey: testLogLevelDebug,
 	})
+}
+
+const testSecretLastApplied = `{"apiVersion":"v1","kind":"Secret","metadata":{"name":"db-creds","namespace":"default"},` +
+	`"type":"Opaque","data":{"password":"cGFzc3dvcmQ="},"stringData":{"token":"plaintext-token"},"binaryData":{"cert":"YmluYXJ5"}}`
+
+// newSecretWithLastApplied returns a Secret as kubectl apply leaves it, with
+// the applied manifest stored in the last-applied-configuration annotation.
+func newSecretWithLastApplied(annotation string) unstructured.Unstructured {
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       secretKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      testSecretName,
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		k8sKeyType: testSecretType,
+		k8sKeyData: map[string]interface{}{
+			testSecretKeyPassword: testSecretPasswordBase64,
+		},
+	})
+	obj.SetAnnotations(map[string]string{lastAppliedConfigAnnotation: annotation, "team": "payments"})
+	return obj
+}
+
+func annotationValues(result KubernetesResource) map[string]string {
+	values := map[string]string{}
+	for _, a := range result.KubernetesResourceMeta.Annotations {
+		values[a.Key] = a.Value
+	}
+	return values
+}
+
+// TestParseList_SecretRedactionCoversLastAppliedConfiguration asserts that
+// redaction also reaches the kubectl.kubernetes.io/last-applied-configuration
+// annotation. kubectl apply stores the whole applied manifest there, so without
+// this the Secret's data, and its stringData in plain text, would still be
+// published in the annotation after the data fields themselves are redacted.
+func TestParseList_SecretRedactionCoversLastAppliedConfiguration(t *testing.T) {
+	t.Setenv(redactSecretsEnvKey, "true")
+
+	annotations := annotationValues(ParseList(newSecretWithLastApplied(testSecretLastApplied), broker.Add, "cluster-1"))
+	got := annotations[lastAppliedConfigAnnotation]
+
+	for _, secret := range []string{testSecretPasswordBase64, testSecretPlaintextToken, "YmluYXJ5"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("last-applied-configuration still contains Secret value %q: %s", secret, got)
+		}
+	}
+
+	var manifest map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(got), &manifest); err != nil {
+		t.Fatalf("redacted annotation is not valid JSON: %v (%q)", err, got)
+	}
+	assertJSONEqual(t, string(manifest[k8sKeyData]), map[string]string{testSecretKeyPassword: redactedSecretPlaceholder})
+	assertJSONEqual(t, string(manifest[k8sKeyStringData]), map[string]string{testSecretKeyToken: redactedSecretPlaceholder})
+	assertJSONEqual(t, string(manifest[k8sKeyBinaryData]), map[string]string{testSecretKeyCert: redactedSecretPlaceholder})
+	if string(manifest[k8sKeyKind]) != `"Secret"` || string(manifest[k8sKeyType]) != `"Opaque"` {
+		t.Errorf("non-secret fields of the manifest should be kept, got %s", got)
+	}
+	if annotations["team"] != "payments" {
+		t.Errorf("other annotations should be untouched, got %q", annotations["team"])
+	}
+}
+
+func TestParseList_SecretRedactionReplacesUnparseableLastApplied(t *testing.T) {
+	t.Setenv(redactSecretsEnvKey, "true")
+
+	annotations := annotationValues(ParseList(newSecretWithLastApplied(`not json, password=hunter2`), broker.Add, "cluster-1"))
+	if got := annotations[lastAppliedConfigAnnotation]; got != redactedSecretPlaceholder {
+		t.Errorf("got %q, want %q", got, redactedSecretPlaceholder)
+	}
+}
+
+func TestParseList_LastAppliedUnchangedWithoutRedaction(t *testing.T) {
+	t.Setenv(redactSecretsEnvKey, "")
+
+	annotations := annotationValues(ParseList(newSecretWithLastApplied(testSecretLastApplied), broker.Add, "cluster-1"))
+	if got := annotations[lastAppliedConfigAnnotation]; got != testSecretLastApplied {
+		t.Errorf("annotation should pass through unchanged, got %q", got)
+	}
+}
+
+func TestParseList_RedactionLeavesConfigMapLastAppliedUntouched(t *testing.T) {
+	t.Setenv(redactSecretsEnvKey, "true")
+
+	const cmLastApplied = `{"apiVersion":"v1","kind":"ConfigMap","data":{"log_level":"debug"}}`
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       testConfigMapKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "app-config",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		k8sKeyData: map[string]interface{}{testLogLevelKey: testLogLevelDebug},
+	})
+	obj.SetAnnotations(map[string]string{lastAppliedConfigAnnotation: cmLastApplied})
+
+	annotations := annotationValues(ParseList(obj, broker.Add, "cluster-1"))
+	if got := annotations[lastAppliedConfigAnnotation]; got != cmLastApplied {
+		t.Errorf("ConfigMap annotation should pass through unchanged, got %q", got)
+	}
 }
 
 func TestRedactSecretsEnabled(t *testing.T) {

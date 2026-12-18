@@ -574,6 +574,24 @@
       "suggestedRemediation": [
         "Ensure upstream pipeline steps pass a map[string]cache.Store in Request.Data"
       ]
+    },
+    {
+      "code": "meshsync-1036",
+      "moniker": "ErrNilYAMLWriterCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1036",
+      "severity": "alert",
+      "shortDescription": "YAML writer is nil",
+      "longDescription": "YAMLWriter was invoked with a nil receiver, nil writeCloser, or after Close",
+      "probableCause": [
+        "YAMLWriter was not initialized via NewYAMLWriter or was already closed"
+      ],
+      "suggestedRemediation": [
+        "Construct YAMLWriter via NewYAMLWriter and avoid calling Write or Close after Close"
+      ]
     }
   ],
   "schemaVersion": 2
