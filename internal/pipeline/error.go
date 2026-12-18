@@ -14,7 +14,7 @@ const (
 	ErrWriteOutputCode        = "1015"
 	ErrNilInformerFactoryCode = "1034"
 	ErrInvalidRequestDataCode = "1035"
-	ErrEmptyPipelineCode      = "replace_me"
+	ErrEmptyPipelineCode      = "meshsync-1037"
 )
 
 func ErrDynamicClient(name string, err error) error {
