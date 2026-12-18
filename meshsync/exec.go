@@ -17,6 +17,7 @@ package meshsync
 import (
 	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -201,12 +202,7 @@ loop:
 }
 
 // streamSession wires up one exec session: its input subscription and teardown,
-// the TTY exec stream, stdout publishing, and the input loop. Its branch count
-// (the four-case select plus the teardown/streaming closures) exceeds cyclop's
-// default; the body is a linear setup-then-loop sequence, so splitting it would
-// scatter the shared pipes/channels and hurt readability more than it helps.
-//
-//nolint:cyclop
+// the TTY exec stream, stdout publishing, and the stdin pump.
 func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.ListenerConfig) {
 	if h.kubeClient == nil || h.kubeClient.KubeClient == nil {
 		h.deleteSession(id)
@@ -257,7 +253,7 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 		})
 	}
 	var childWg sync.WaitGroup
-	childWg.Add(2)
+	childWg.Add(3)
 	defer childWg.Wait()
 
 	defer terminate()
@@ -342,15 +338,43 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 		})
 	}()
 
-	for {
-		// If terminate() has already removed the session, bail out.
-		sessionCh, ok := h.getSession(id)
-		if !ok {
-			h.logDebugf("Session closed for: %s", id)
-			return
-		}
+	// Stdin pump Goroutine: writing to putStdin is synchronous and blocks until
+	// StreamWithContext drains tstdin, so keeping it off the control loop below
+	// prevents a slow handshake or non-reading container from blocking explicit
+	// Stop or global shutdown.
+	go h.pumpExecInput(id, subCh, putStdin, done, terminate, &childWg)
 
+	sessionCh, ok := h.getSession(id)
+	if !ok {
+		h.logDebugf("Session closed for: %s", id)
+		return
+	}
+
+	select {
+	case <-sessionCh:
+		h.logDebugf("Closing session %s", id)
+	case <-h.stopSignal():
+		h.logDebugf("Stopping session %s on global stop", id)
+	case <-done:
+		h.logDebugf("Session closed for: %s", id)
+	}
+}
+
+func (h *Handler) pumpExecInput(
+	id string,
+	subCh <-chan *broker.Message,
+	putStdin io.Writer,
+	done <-chan struct{},
+	terminate func(),
+	childWg *sync.WaitGroup,
+) {
+	defer childWg.Done()
+	defer terminate()
+
+	for {
 		select {
+		case <-done:
+			return
 		case msg, ok := <-subCh:
 			if !ok {
 				// A broker implementation that closes the delivery channel on
@@ -360,26 +384,30 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 				h.logDebugf("Input channel closed for session %s", id)
 				return
 			}
-			// Guard the payload assertion too: a malformed ExecInput message with a
-			// non-string object must not panic the session loop.
-			if msg != nil && msg.ObjectType == broker.ExecInputObject {
-				if input, isStr := msg.Object.(string); isStr {
-					if _, err := io.CopyBuffer(putStdin, strings.NewReader(input+"\n"), nil); err != nil {
-						h.logError(ErrExecTerminal(err))
-					}
-				}
+			if !h.forwardExecInputMessage(msg, putStdin) {
+				return
 			}
-		case <-sessionCh:
-			h.logDebugf("Closing session %s", id)
-			return
-		case <-h.stopSignal():
-			h.logDebugf("Stopping session %s on global stop", id)
-			return
-		case <-done:
-			h.logDebugf("Session closed for: %s", id)
-			return
 		}
 	}
+}
+
+func (h *Handler) forwardExecInputMessage(msg *broker.Message, putStdin io.Writer) bool {
+	if msg == nil || msg.ObjectType != broker.ExecInputObject {
+		return true
+	}
+	// Guard the payload assertion: a malformed ExecInput message with a
+	// non-string object must not panic the stdin pump.
+	input, ok := msg.Object.(string)
+	if !ok {
+		return true
+	}
+	if _, err := io.WriteString(putStdin, input+"\n"); err != nil {
+		if !errors.Is(err, io.ErrClosedPipe) {
+			h.logError(ErrExecTerminal(err))
+		}
+		return false
+	}
+	return true
 }
 
 // unsubscribeSessionInput tears down an exec session's stdin subscription

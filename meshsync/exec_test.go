@@ -391,7 +391,7 @@ func newExecTestHarness(t *testing.T, apiServer http.Handler) *Handler {
 	}
 
 	stopCh := channels.NewStopChannel()
-	t.Cleanup(func() { close(stopCh) })
+	t.Cleanup(func() { stopCh.Stop() })
 
 	return &Handler{
 		Log:        newTestLogger(t),
@@ -403,17 +403,18 @@ func newExecTestHarness(t *testing.T, apiServer http.Handler) *Handler {
 	}
 }
 
-// newExecSPDYHandler stands in for the API server's pods/exec endpoint: it
-// upgrades to SPDY, accepts the four streams of a TTY session (error, stdin,
-// stdout, resize), writes output on stdout and holds the connection open until
-// release is closed or the client hangs up.
-func newExecSPDYHandler(t *testing.T, output string, release <-chan struct{}, done chan<- struct{}) http.Handler {
-	t.Helper()
+type acceptedSPDYStream struct {
+	stream    httpstream.Stream
+	replySent <-chan struct{}
+}
 
-	type accepted struct {
-		stream    httpstream.Stream
-		replySent <-chan struct{}
-	}
+func newExecSPDYServerHandler(
+	t *testing.T,
+	release <-chan struct{},
+	done chan<- struct{},
+	onStreams func(streams map[string]acceptedSPDYStream),
+) http.Handler {
+	t.Helper()
 
 	var doneOnce sync.Once
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -424,9 +425,9 @@ func newExecSPDYHandler(t *testing.T, output string, release <-chan struct{}, do
 			return
 		}
 
-		streams := make(chan accepted, 4)
+		streams := make(chan acceptedSPDYStream, 4)
 		conn := spdy.NewResponseUpgrader().UpgradeResponse(w, r, func(s httpstream.Stream, replySent <-chan struct{}) error {
-			streams <- accepted{stream: s, replySent: replySent}
+			streams <- acceptedSPDYStream{stream: s, replySent: replySent}
 			return nil
 		})
 		if conn == nil {
@@ -435,7 +436,7 @@ func newExecSPDYHandler(t *testing.T, output string, release <-chan struct{}, do
 		}
 		defer func() { _ = conn.Close() }()
 
-		byType := make(map[string]accepted, 4)
+		byType := make(map[string]acceptedSPDYStream, 4)
 		for len(byType) < 4 {
 			select {
 			case s := <-streams:
@@ -446,6 +447,22 @@ func newExecSPDYHandler(t *testing.T, output string, release <-chan struct{}, do
 			}
 		}
 
+		onStreams(byType)
+
+		select {
+		case <-release:
+		case <-conn.CloseChan():
+		}
+	})
+}
+
+// newExecSPDYHandler stands in for the API server's pods/exec endpoint: it
+// upgrades to SPDY, accepts the four streams of a TTY session (error, stdin,
+// stdout, resize), writes output on stdout and holds the connection open until
+// release is closed or the client hangs up.
+func newExecSPDYHandler(t *testing.T, output string, release <-chan struct{}, done chan<- struct{}) http.Handler {
+	t.Helper()
+	return newExecSPDYServerHandler(t, release, done, func(byType map[string]acceptedSPDYStream) {
 		stdout, ok := byType[corev1.StreamTypeStdout]
 		if !ok {
 			t.Error("client did not open a stdout stream")
@@ -455,11 +472,6 @@ func newExecSPDYHandler(t *testing.T, output string, release <-chan struct{}, do
 		if _, err := stdout.stream.Write([]byte(output)); err != nil {
 			// The client may already be gone; the test body reports that.
 			return
-		}
-
-		select {
-		case <-release:
-		case <-conn.CloseChan():
 		}
 	})
 }
@@ -973,5 +985,190 @@ func testStreamChannelPoolPublishesOnlyExecSessions(t *testing.T) {
 	case <-done:
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for streamChannelPool to stop")
+	}
+}
+
+// TestStreamSessionStopsWhenStdinPipeBlocks drives a real SPDY exec session
+// whose container never reads from stdin, fills the SPDY stdin flow-control
+// window so io.PipeWriter blocks, and verifies both explicit Stop and global
+// shutdown still terminate the session promptly without leaking goroutines.
+func assertExecSessionStopsPromptlyWhenStdinBlocks(t *testing.T, triggerStop func(h *Handler, stopCh channels.StopChannel, req model.ExecRequest)) {
+	t.Helper()
+	// Snapshot baseline goroutines before starting the harness/test server and
+	// verify after t.Cleanup closes the server, stop channel, and broker so
+	// goleak catches any leaked TTY, stdout, stdin-pump, or broker goroutine.
+	ignoreCurrent := goleak.IgnoreCurrent()
+	t.Cleanup(func() {
+		goleak.VerifyNone(t, ignoreCurrent)
+	})
+
+	const readyOutput = "ready"
+	release := make(chan struct{})
+	serverDone := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+
+	h := newExecTestHarness(t, newExecSPDYHandler(t, readyOutput, release, serverDone))
+	t.Cleanup(releaseServer)
+	t.Cleanup(func() { h.Broker.CloseConnection() })
+
+	req := model.ExecRequest{ID: "req-stdin-block", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
+	id := execSessionID(req)
+	inputSubject := "input." + id
+
+	outCh := make(chan *broker.Message, 16)
+	if err := h.Broker.SubscribeWithChannel(id, "", outCh); err != nil {
+		t.Fatalf("SubscribeWithChannel(exec output): %v", err)
+	}
+	t.Cleanup(func() { _ = h.Broker.Unsubscribe(id) })
+
+	if err := h.processExecRequest(model.ExecRequests{"1": req}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+
+	if out := receiveExecOutput(t, outCh); out != readyOutput {
+		t.Fatalf("first output = %q, want %q", out, readyOutput)
+	}
+
+	// Publish more than SPDY's stream flow-control window while the server
+	// never reads stdin, causing putStdin.Write in pumpExecInput to block.
+	largeInput := strings.Repeat("x", 128*KB)
+	for range 4 {
+		if err := h.Broker.Publish(inputSubject, &broker.Message{
+			ObjectType: broker.ExecInputObject,
+			Object:     largeInput,
+		}); err != nil {
+			t.Fatalf("Publish stdin: %v", err)
+		}
+	}
+	// Allow pumpExecInput to fill the SPDY window and block on putStdin.
+	time.Sleep(50 * time.Millisecond)
+
+	stopCh := h.channelPool[channels.Stop].(channels.StopChannel)
+	triggerStop(h, stopCh, req)
+
+	waitForSessionAbsent(t, h, id)
+
+	waited := make(chan struct{})
+	go func() {
+		h.sessionsWg.Wait()
+		close(waited)
+	}()
+	select {
+	case <-waited:
+	case <-time.After(3 * time.Second):
+		t.Fatal("sessionsWg.Wait deadlocked while stdin pipe was blocked")
+	}
+
+	releaseServer()
+	select {
+	case <-serverDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("exec server handler did not exit")
+	}
+}
+
+func TestStreamSessionStopsWhenStdinPipeBlocks(t *testing.T) {
+	t.Run("explicit stop request", func(t *testing.T) {
+		assertExecSessionStopsPromptlyWhenStdinBlocks(t, func(h *Handler, _ channels.StopChannel, req model.ExecRequest) {
+			stop := req
+			stop.Stop = true
+			if err := h.processExecRequest(model.ExecRequests{testStopRequestKey: stop}, config.ListenerConfig{}); err != nil {
+				t.Fatalf("stop session: %v", err)
+			}
+		})
+	})
+
+	t.Run("global stop channel", func(t *testing.T) {
+		assertExecSessionStopsPromptlyWhenStdinBlocks(t, func(_ *Handler, stopCh channels.StopChannel, _ model.ExecRequest) {
+			stopCh.Stop()
+		})
+	})
+}
+
+func waitForBrokerEndpoint(t *testing.T, br broker.Handler, prefix string) {
+	t.Helper()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		for _, ep := range br.ConnectedEndpoints() {
+			if strings.HasPrefix(ep, prefix) {
+				return
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("timed out waiting for subscription matching %q", prefix)
+}
+
+// TestStreamSessionForwardsStdinToContainer verifies normal stdin delivery
+// through pumpExecInput over a live SPDY exec stream.
+func TestStreamSessionForwardsStdinToContainer(t *testing.T) {
+	ignoreCurrent := goleak.IgnoreCurrent()
+	t.Cleanup(func() {
+		goleak.VerifyNone(t, ignoreCurrent)
+	})
+
+	release := make(chan struct{})
+	serverDone := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+
+	echoHandler := newExecSPDYServerHandler(t, release, serverDone, func(byType map[string]acceptedSPDYStream) {
+		stdinStream := byType[corev1.StreamTypeStdin]
+		stdoutStream := byType[corev1.StreamTypeStdout]
+		<-stdinStream.replySent
+		<-stdoutStream.replySent
+
+		buf := make([]byte, 64)
+		n, err := stdinStream.stream.Read(buf)
+		if err == nil && n > 0 {
+			_, _ = stdoutStream.stream.Write(buf[:n])
+		}
+	})
+
+	h := newExecTestHarness(t, echoHandler)
+	t.Cleanup(releaseServer)
+	t.Cleanup(func() { h.Broker.CloseConnection() })
+
+	req := model.ExecRequest{ID: "req-stdin-echo", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
+	id := execSessionID(req)
+
+	outCh := make(chan *broker.Message, 16)
+	if err := h.Broker.SubscribeWithChannel(id, "", outCh); err != nil {
+		t.Fatalf("SubscribeWithChannel(exec output): %v", err)
+	}
+	t.Cleanup(func() { _ = h.Broker.Unsubscribe(id) })
+
+	if err := h.processExecRequest(model.ExecRequests{"1": req}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+
+	inputSubject := "input." + id
+	waitForBrokerEndpoint(t, h.Broker, inputSubject+"::")
+
+	if err := h.Broker.Publish(inputSubject, &broker.Message{
+		ObjectType: broker.ExecInputObject,
+		Object:     "hello-stdin",
+	}); err != nil {
+		t.Fatalf("Publish stdin: %v", err)
+	}
+
+	if got := receiveExecOutputSkippingErrors(t, outCh); got != "hello-stdin\n" {
+		t.Fatalf("echoed stdout = %q, want %q", got, "hello-stdin\n")
+	}
+
+	stop := req
+	stop.Stop = true
+	if err := h.processExecRequest(model.ExecRequests{testStopRequestKey: stop}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("stop session: %v", err)
+	}
+	waitForSessionAbsent(t, h, id)
+	h.sessionsWg.Wait()
+
+	releaseServer()
+	select {
+	case <-serverDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("echo server handler did not exit")
 	}
 }
