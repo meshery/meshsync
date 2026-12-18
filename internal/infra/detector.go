@@ -15,6 +15,7 @@
 package infra
 
 import (
+	"reflect"
 	"sort"
 	"strings"
 
@@ -83,15 +84,28 @@ func Detect(stores map[string]cache.Store, signatures []InfraSignature) []Detect
 	return detected
 }
 
+func isNilStore(store cache.Store) bool {
+	if store == nil {
+		return true
+	}
+	v := reflect.ValueOf(store)
+	switch v.Kind() {
+	case reflect.Ptr, reflect.Interface, reflect.Slice, reflect.Map, reflect.Func, reflect.Chan:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
 func collectInstalledCRDGVRs(crdStores ...cache.Store) map[string]struct{} {
 	gvrs := make(map[string]struct{})
 	for _, crdStore := range crdStores {
-		if crdStore == nil {
+		if isNilStore(crdStore) {
 			continue
 		}
 		for _, obj := range crdStore.List() {
 			u, ok := obj.(*unstructured.Unstructured)
-			if !ok {
+			if !ok || u == nil {
 				continue
 			}
 			for _, gvr := range crdObjectGVRs(u.Object) {
@@ -161,7 +175,7 @@ func findMatchedCRDs(stores map[string]cache.Store, installedCRDs map[string]str
 		}
 		_, installed := installedCRDs[crd]
 		store := stores[crd]
-		if !installed && (store == nil || len(store.ListKeys()) == 0) {
+		if !installed && (isNilStore(store) || len(store.ListKeys()) == 0) {
 			continue
 		}
 		seen[crd] = struct{}{}
@@ -172,12 +186,12 @@ func findMatchedCRDs(stores map[string]cache.Store, installedCRDs map[string]str
 }
 
 func hasMatchingNamespaceLabel(nsStore cache.Store, selector map[string]string) bool {
-	if nsStore == nil || len(selector) == 0 {
+	if isNilStore(nsStore) || len(selector) == 0 {
 		return false
 	}
 	for _, obj := range nsStore.List() {
 		u, ok := obj.(*unstructured.Unstructured)
-		if !ok {
+		if !ok || u == nil {
 			continue
 		}
 		if labelsMatch(u.GetLabels(), selector) {
