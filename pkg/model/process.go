@@ -8,51 +8,105 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/utils/kubernetes"
 	v1 "k8s.io/api/core/v1"
 )
 
-type K8SService struct{}
+// defaultServiceProbeTimeout bounds external LoadBalancer reachability checks
+// so unreachable addresses do not stall the informer or request-listener hot
+// paths for MeshKit's 5s default TcpCheck timeout per service.
+const defaultServiceProbeTimeout = 300 * time.Millisecond
+
+type K8SService struct {
+	probeTimeout time.Duration
+	dialContext  func(ctx context.Context, network, address string) (net.Conn, error)
+}
 
 func (s *K8SService) Process(data []byte, k8sresource *KubernetesResource, evtype broker.EventType) error {
-	if evtype == broker.Delete {
+	if evtype == broker.Delete || k8sresource == nil {
 		return nil
 	}
 
 	k8sservice := &v1.Service{}
-
-	err := json.Unmarshal(data, k8sservice)
-	if err != nil {
+	if err := json.Unmarshal(data, k8sservice); err != nil {
 		return err
+	}
+
+	urls := s.extractServiceURLs(context.Background(), k8sservice)
+	setServiceCapabilities(k8sresource, urls)
+	return nil
+}
+
+func (s *K8SService) extractServiceURLs(ctx context.Context, svc *v1.Service) []string {
+	var clusterPort int32
+	for _, port := range svc.Spec.Ports {
+		if port.Port > 0 {
+			clusterPort = port.Port
+		}
 	}
 
 	urls := []string{}
-	endpoint, err := kubernetes.GetEndpoint(context.Background(), &kubernetes.ServiceOptions{}, k8sservice)
-	// GetEndpoint can return the endpoint it has built together with an error.
-	// Any error returned with a non-nil endpoint drops the external address, not
-	// only ErrEndpointNotFound: MeshSync calls GetEndpoint with empty
-	// ServiceOptions, so an unreachable LoadBalancer address surfaces as
-	// ErrInvalidAPIServer from the empty APIServerURL fallback. The in-cluster
-	// endpoint is still kept, and it is checked by validateURL below.
-	if err != nil && endpoint == nil {
-		return err
-	}
-	externalVerified := err == nil
-
-	if endpoint != nil {
-		if endpoint.External != nil && externalVerified {
-			urls = s.appendValidatedURL(urls, endpoint.External.Address, endpoint.External.Port)
-		}
-		if endpoint.Internal != nil {
-			urls = s.appendValidatedURL(urls, endpoint.Internal.Address, endpoint.Internal.Port)
+	if extHost, ok := loadBalancerHost(svc); ok && clusterPort > 0 {
+		if validated, err := s.validateURL(extHost, clusterPort); err == nil {
+			if s.isEndpointReachable(ctx, extHost, clusterPort) {
+				urls = append(urls, validated)
+			}
 		}
 	}
 
-	setServiceCapabilities(k8sresource, urls)
+	intHost := internalServiceHost(svc)
+	urls = s.appendValidatedURL(urls, intHost, clusterPort)
+	return urls
+}
 
-	return nil
+func loadBalancerHost(svc *v1.Service) (string, bool) {
+	if len(svc.Status.LoadBalancer.Ingress) == 0 {
+		return "", false
+	}
+	ing := svc.Status.LoadBalancer.Ingress[0]
+	ip := strings.TrimSpace(ing.IP)
+	if ip != "" {
+		if ip == "<pending>" || ip == strings.TrimSpace(svc.Spec.ClusterIP) {
+			return "", false
+		}
+		return ip, true
+	}
+	host := strings.TrimSpace(ing.Hostname)
+	if host == "" {
+		return "", false
+	}
+	return host, true
+}
+
+func internalServiceHost(svc *v1.Service) string {
+	clusterIP := strings.TrimSpace(svc.Spec.ClusterIP)
+	if clusterIP == "" && svc.Spec.Type == v1.ServiceTypeExternalName {
+		return svc.Spec.ExternalName
+	}
+	return clusterIP
+}
+
+func (s *K8SService) isEndpointReachable(ctx context.Context, host string, port int32) bool {
+	timeout := s.probeTimeout
+	if timeout <= 0 {
+		timeout = defaultServiceProbeTimeout
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	dial := s.dialContext
+	if dial == nil {
+		dial = (&net.Dialer{Timeout: timeout}).DialContext
+	}
+	conn, err := dial(probeCtx, "tcp", net.JoinHostPort(strings.TrimSpace(host), strconv.Itoa(int(port))))
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
 }
 
 func (s *K8SService) appendValidatedURL(urls []string, address string, port int32) []string {
@@ -73,19 +127,22 @@ func setServiceCapabilities(k8sresource *KubernetesResource, urls []string) {
 }
 
 func (s *K8SService) validateURL(address string, port int32) (serviceurl string, err error) {
+	trimmed := strings.TrimSpace(address)
+	// Headless ClusterIP services set ClusterIP to "None", and ExternalName /
+	// portless services may omit an IP or port; reject all of them rather than
+	// publishing unroutable ":0" or hostless URLs.
+	if trimmed == "" || strings.EqualFold(trimmed, "none") || port <= 0 || port > 65535 {
+		return serviceurl, kubernetes.ErrEndpointNotFound
+	}
+
 	protocol := "http"
 	if port == 443 {
 		protocol = "https"
 	}
 
-	// For some Cluster IP type svc the address is set as None
-	// Hence to prevent adding these IPs as URLs, below check is added.
-	if strings.EqualFold(strings.TrimSpace(address), "none") {
-		return serviceurl, kubernetes.ErrEndpointNotFound
-	}
 	// JoinHostPort brackets IPv6 literals as RFC 3986 requires; without the
 	// brackets ParseRequestURI rejects the URL and the Service gets no URL.
-	serviceurl = fmt.Sprintf("%s://%s", protocol, net.JoinHostPort(address, strconv.Itoa(int(port))))
+	serviceurl = fmt.Sprintf("%s://%s", protocol, net.JoinHostPort(trimmed, strconv.Itoa(int(port))))
 	_, err = url.ParseRequestURI(serviceurl)
 	return serviceurl, err
 }
