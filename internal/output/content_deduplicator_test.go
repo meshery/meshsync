@@ -244,6 +244,7 @@ func TestContentDeduplicatorWriter_FailedWriteNotRecorded(t *testing.T) {
 }
 
 type blockingSameUIDWriter struct {
+	startOnce  sync.Once
 	addStarted chan struct{}
 	releaseAdd chan struct{}
 
@@ -253,10 +254,11 @@ type blockingSameUIDWriter struct {
 }
 
 func (b *blockingSameUIDWriter) Write(obj model.KubernetesResource, evtype broker.EventType, _ config.PipelineConfig) error {
-	if evtype == broker.Add && b.addStarted != nil {
-		close(b.addStarted)
-		b.addStarted = nil
-		<-b.releaseAdd
+	if evtype == broker.Add && b.addStarted != nil && b.releaseAdd != nil {
+		b.startOnce.Do(func() {
+			close(b.addStarted)
+			<-b.releaseAdd
+		})
 	}
 	b.mu.Lock()
 	b.events = append(b.events, evtype)
@@ -265,6 +267,18 @@ func (b *blockingSameUIDWriter) Write(obj model.KubernetesResource, evtype broke
 	}
 	b.mu.Unlock()
 	return nil
+}
+
+func (b *blockingSameUIDWriter) recordedEvents() []broker.EventType {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]broker.EventType(nil), b.events...)
+}
+
+func (b *blockingSameUIDWriter) recordedRVs() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]string(nil), b.rvs...)
 }
 
 // TestContentDeduplicatorWriter_DeleteDuringInFlightAddNotResurrected verifies
@@ -299,7 +313,7 @@ func TestContentDeduplicatorWriter_DeleteDuringInFlightAddNotResurrected(t *test
 	assert.False(t, hasCachedEntry(writer, "uid-race", ""), "completed ADD must not resurrect deleted UID cache entry")
 
 	assert.NoError(t, writer.Write(res, broker.Add, cfg))
-	assert.Equal(t, []broker.EventType{broker.Add, broker.Delete, broker.Add}, inner.events)
+	assert.Equal(t, []broker.EventType{broker.Add, broker.Delete, broker.Add}, inner.recordedEvents())
 }
 
 // TestContentDeduplicatorWriter_ConcurrentSameUIDSerializesUpdates ensures two
@@ -338,7 +352,7 @@ func TestContentDeduplicatorWriter_ConcurrentSameUIDSerializesUpdates(t *testing
 	// reverting to v1 must publish.
 	assert.NoError(t, writer.Write(v2, broker.Update, cfg))
 	assert.NoError(t, writer.Write(v1, broker.Update, cfg))
-	assert.Equal(t, []string{revFirst, revSecond, revFirst}, inner.rvs)
+	assert.Equal(t, []string{revFirst, revSecond, revFirst}, inner.recordedRVs())
 }
 
 func TestContentDeduplicatorWriter_DistinctPublishSubjectsIndependent(t *testing.T) {
