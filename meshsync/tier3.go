@@ -147,10 +147,10 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 		h.tier3Active[mgr] = struct{}{}
 		go func(infraName string, cfgs map[string]config.PipelineConfigs, m *tier3Pipeline) {
 			defer func() {
-				close(m.doneCh)
 				h.tier3Mu.Lock()
 				delete(h.tier3Active, m)
 				h.tier3Mu.Unlock()
+				close(m.doneCh)
 			}()
 			h.runTier3Pipeline(infraName, cfgs, m.stopCh)
 		}(name, scoped, mgr)
@@ -265,9 +265,12 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 	}
 }
 
-// ShutdownTier3Pipelines stops every running Tier-3 pipeline, clears the active
-// manager registry, and waits for all Tier-3 goroutines to exit. It is safe to
-// call multiple times or concurrently with reconciliation.
+// ShutdownTier3Pipelines stops every currently active Tier-3 pipeline, clears
+// the manager registry, and waits for those snapshotted goroutines to exit.
+// Shutdown is not terminal: later reconciliation (for example after a resync or
+// mode switch) may start new Tier-3 pipelines, and a concurrent
+// reconcileTier3Managers call may start one after the snapshot without
+// ShutdownTier3Pipelines waiting on it. Safe to call multiple times.
 func (h *Handler) ShutdownTier3Pipelines() {
 	h.tier3Mu.Lock()
 	for name, mgr := range h.tier3Managers {
