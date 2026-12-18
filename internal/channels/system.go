@@ -1,11 +1,16 @@
 package channels
 
-import "os"
+import (
+	"os"
+	"sync"
+)
 
 var (
 	OS     = "os"
 	Stop   = "stop"
 	ReSync = "resync"
+
+	stopChannelCloseMu sync.Mutex
 )
 
 func NewStopChannel() StopChannel {
@@ -18,6 +23,8 @@ func (ch StopChannel) Stop() {
 	if ch == nil {
 		return
 	}
+	stopChannelCloseMu.Lock()
+	defer stopChannelCloseMu.Unlock()
 	select {
 	case <-ch:
 	default:
@@ -94,9 +101,12 @@ func drainStructOrSignal[T any](ch chan T) {
 	if ch == nil {
 		return
 	}
-	for {
+	for range max(cap(ch), 1) {
 		select {
-		case <-ch:
+		case _, ok := <-ch:
+			if !ok {
+				return
+			}
 		default:
 			return
 		}
