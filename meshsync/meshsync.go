@@ -72,9 +72,10 @@ type Handler struct {
 	stopped           bool
 
 	// Tier-3 conditional pipeline tracking (guarded by tier3Mu)
-	tier3Mu       sync.Mutex
-	tier3Managers map[string]*tier3Pipeline
-	tier3Wg       sync.WaitGroup
+	tier3Mu        sync.Mutex
+	tier3Managers  map[string]*tier3Pipeline
+	tier3Delegated map[string]infra.DetectedInfra
+	tier3Wg        sync.WaitGroup
 	// Optional test/extension hooks; nil uses defaults in tier3.go.
 	tier3Signatures []infra.InfraSignature
 	tier3Starter    func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})
@@ -135,6 +136,7 @@ func New(
 		channelPool:      pool,
 		sessions:         make(map[string]channels.StructChannel),
 		tier3Managers:    make(map[string]*tier3Pipeline),
+		tier3Delegated:   make(map[string]infra.DetectedInfra),
 		outputFiltration: outputFiltration,
 	}, nil
 }
