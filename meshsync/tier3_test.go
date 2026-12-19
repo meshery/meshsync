@@ -19,7 +19,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/config/provider"
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/logger"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/infra"
@@ -43,6 +45,7 @@ const (
 	testPromPlural     = "prometheuses"
 	testPromVersion    = "v1"
 	testIstioVSName    = "virtualservices.v1beta1.networking.istio.io"
+	testIstioGWName    = "gateways.v1beta1.networking.istio.io"
 )
 
 func newTestCRDStore(t *testing.T, crds ...struct {
@@ -528,7 +531,7 @@ func TestTier3_RestartManagerWhenMatchedCRDsChange(t *testing.T) {
 		gotNames = append(gotNames, entry.Name)
 	}
 	assert.Equal(t, []string{
-		"gateways.v1beta1.networking.istio.io",
+		testIstioGWName,
 		testIstioVSName,
 	}, gotNames)
 
@@ -647,4 +650,179 @@ func TestTier3_ResyncShutsDownTier3BeforeInformerUpdate(t *testing.T) {
 	assert.False(t, h.restartDiscovery(nil))
 	assert.True(t, updaterSawStopped, "expected Tier-3 stopCh to close before UpdateInformer")
 	assert.True(t, updaterSawEmptyManagers, "expected tier3Managers to be cleared before UpdateInformer")
+}
+
+type publishedBrokerMsg struct {
+	subject string
+	msg     *broker.Message
+}
+
+type mockTier3Broker struct {
+	broker.Handler
+	mu       sync.Mutex
+	msgs     []publishedBrokerMsg
+	attempts int
+	nextErr  error
+}
+
+func (m *mockTier3Broker) Publish(subject string, msg *broker.Message) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.attempts++
+	if m.nextErr != nil {
+		return m.nextErr
+	}
+	m.msgs = append(m.msgs, publishedBrokerMsg{subject: subject, msg: msg})
+	return nil
+}
+
+func (m *mockTier3Broker) attemptCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.attempts
+}
+
+func (m *mockTier3Broker) setNextErr(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextErr = err
+}
+
+func (m *mockTier3Broker) snapshot() []publishedBrokerMsg {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := make([]publishedBrokerMsg, len(m.msgs))
+	copy(out, m.msgs)
+	return out
+}
+
+func TestTier3_DelegatedInfraPublishesOnceAndTracksTransitions(t *testing.T) {
+	h, rec := newTier3TestHandler(t)
+	br := &mockTier3Broker{}
+	h.Broker = br
+	h.clusterID = "cluster-abc"
+	h.tier3Signatures = []infra.InfraSignature{
+		{
+			Name:              infra.InfraIstio,
+			IndicatorCRDs:     []string{testIstioVSName, testIstioGWName},
+			Tier3ResourceKey:  infra.InfraIstio,
+			DelegateToAdapter: true,
+		},
+	}
+
+	stores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+		),
+	}
+	cfg := &config.DiscoveryConfig{
+		Mode:         config.DiscoveryModeTiered,
+		EnabledInfra: []string{infra.InfraIstio},
+	}
+
+	// Initial detection publishes Add once and starts no in-process pipeline.
+	h.runInfraDetectionAndTier3(cfg, stores)
+	msgs := br.snapshot()
+	require.Len(t, msgs, 1)
+	assert.Equal(t, config.DefaultInfraDetectedSubject, msgs[0].subject)
+	assert.Equal(t, broker.InfraDetected, msgs[0].msg.ObjectType)
+	assert.Equal(t, broker.Add, msgs[0].msg.EventType)
+	payload, ok := msgs[0].msg.Object.(*broker.DetectedInfraPayload)
+	require.True(t, ok)
+	assert.Equal(t, infra.InfraIstio, payload.Name)
+	assert.Equal(t, []string{testIstioVSName}, payload.MatchedCRDs)
+	assert.Equal(t, "cluster-abc", payload.ClusterID)
+	assert.Empty(t, rec.events)
+
+	// Steady-state resync with unchanged detection must not republish.
+	h.runInfraDetectionAndTier3(cfg, stores)
+	assert.Len(t, br.snapshot(), 1)
+
+	// Adding another indicator CRD emits Update once with both CRDs.
+	expandedStores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+			struct{ group, plural, version string }{testIstioGroup, "gateways", testIstioVSVersion},
+		),
+	}
+	h.runInfraDetectionAndTier3(cfg, expandedStores)
+	msgs = br.snapshot()
+	require.Len(t, msgs, 2)
+	assert.Equal(t, broker.Update, msgs[1].msg.EventType)
+	updPayload, ok := msgs[1].msg.Object.(*broker.DetectedInfraPayload)
+	require.True(t, ok)
+	assert.Equal(t, []string{testIstioGWName, testIstioVSName}, updPayload.MatchedCRDs)
+
+	// Preserving delegated history across ShutdownTier3Pipelines (as called by
+	// restartDiscovery) must not re-emit Add on steady-state resync.
+	h.ShutdownTier3Pipelines()
+	h.runInfraDetectionAndTier3(cfg, expandedStores)
+	assert.Len(t, br.snapshot(), 2)
+
+	// Disabling or undetecting publishes Delete once.
+	h.runInfraDetectionAndTier3(&config.DiscoveryConfig{
+		Mode:          config.DiscoveryModeTiered,
+		DisabledInfra: []string{infra.InfraIstio},
+	}, expandedStores)
+	msgs = br.snapshot()
+	require.Len(t, msgs, 3)
+	assert.Equal(t, broker.Delete, msgs[2].msg.EventType)
+	delPayload, ok := msgs[2].msg.Object.(*broker.DetectedInfraPayload)
+	require.True(t, ok)
+	assert.Equal(t, infra.InfraIstio, delPayload.Name)
+
+	// Subsequent steady-state while disabled must not republish Delete.
+	h.runInfraDetectionAndTier3(&config.DiscoveryConfig{
+		Mode:          config.DiscoveryModeTiered,
+		DisabledInfra: []string{infra.InfraIstio},
+	}, expandedStores)
+	assert.Len(t, br.snapshot(), 3)
+}
+
+func TestTier3_DelegatedInfraNilBrokerOrPublishErrorIsNonFatal(t *testing.T) {
+	sig := []infra.InfraSignature{
+		{
+			Name:              infra.InfraIstio,
+			IndicatorCRDs:     []string{testIstioVSName},
+			Tier3ResourceKey:  infra.InfraIstio,
+			DelegateToAdapter: true,
+		},
+	}
+	stores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+		),
+	}
+	cfg := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
+
+	// Nil broker must log, not panic, and not record state so a broker wired up
+	// later receives the Add transition on the next resync.
+	nilHandler, _ := newTier3TestHandler(t)
+	nilHandler.tier3Signatures = sig
+	nilHandler.runInfraDetectionAndTier3(cfg, stores)
+	lateBr := &mockTier3Broker{}
+	nilHandler.Broker = lateBr
+	nilHandler.runInfraDetectionAndTier3(cfg, stores)
+	require.Len(t, lateBr.snapshot(), 1)
+	assert.Equal(t, broker.Add, lateBr.snapshot()[0].msg.EventType)
+
+	// Failing Publish must actually reach Broker.Publish, log without blocking,
+	// and roll back pending state so a later resync retries and succeeds.
+	errHandler, _ := newTier3TestHandler(t)
+	errHandler.tier3Signatures = sig
+	br := &mockTier3Broker{
+		nextErr: meshkiterrors.New("TEST", meshkiterrors.Alert, []string{"publish failed"}, nil, nil, nil),
+	}
+	errHandler.Broker = br
+	errHandler.runInfraDetectionAndTier3(cfg, stores)
+	assert.Equal(t, 1, br.attemptCount(), "expected Broker.Publish to be attempted")
+	assert.Empty(t, br.snapshot())
+
+	// Clear error and resync: rolled-back Add must be retried and succeed.
+	br.setNextErr(nil)
+	errHandler.runInfraDetectionAndTier3(cfg, stores)
+	assert.Equal(t, 2, br.attemptCount())
+	msgs := br.snapshot()
+	require.Len(t, msgs, 1)
+	assert.Equal(t, broker.Add, msgs[0].msg.EventType)
 }
