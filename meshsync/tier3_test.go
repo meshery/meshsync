@@ -795,10 +795,16 @@ func TestTier3_DelegatedInfraNilBrokerOrPublishErrorIsNonFatal(t *testing.T) {
 	}
 	cfg := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
 
-	// Nil broker must log and return without panicking.
+	// Nil broker must log, not panic, and not record state so a broker wired up
+	// later receives the Add transition on the next resync.
 	nilHandler, _ := newTier3TestHandler(t)
 	nilHandler.tier3Signatures = sig
 	nilHandler.runInfraDetectionAndTier3(cfg, stores)
+	lateBr := &mockTier3Broker{}
+	nilHandler.Broker = lateBr
+	nilHandler.runInfraDetectionAndTier3(cfg, stores)
+	require.Len(t, lateBr.snapshot(), 1)
+	assert.Equal(t, broker.Add, lateBr.snapshot()[0].msg.EventType)
 
 	// Failing Publish must actually reach Broker.Publish, log without blocking,
 	// and roll back pending state so a later resync retries and succeeds.

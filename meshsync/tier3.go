@@ -120,6 +120,12 @@ type delegatedBrokerEvent struct {
 }
 
 func (h *Handler) reconcileDelegatedInfra(delegated map[string]infra.DetectedInfra) {
+	if h.Broker == nil {
+		if len(delegated) > 0 {
+			h.logDebugf("Tier-3 delegated infra publish skipped: broker is nil")
+		}
+		return
+	}
 	h.tier3Mu.Lock()
 	if h.tier3Delegated == nil {
 		h.tier3Delegated = make(map[string]infra.DetectedInfra)
