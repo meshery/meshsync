@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"reflect"
 	"slices"
 	"time"
 
@@ -451,18 +452,43 @@ func (h *Handler) publishMeshSyncMeta() {
 	}
 }
 
+func appendUniqueStore(stores []cache.Store, seen map[cache.Store]struct{}, store cache.Store) []cache.Store {
+	if store == nil {
+		return stores
+	}
+	if reflect.TypeOf(store).Comparable() {
+		if _, exists := seen[store]; exists {
+			return stores
+		}
+		seen[store] = struct{}{}
+	}
+	return append(stores, store)
+}
+
+func (h *Handler) collectSnapshotStores() []cache.Store {
+	h.storesMu.RLock()
+	defer h.storesMu.RUnlock()
+
+	stores := make([]cache.Store, 0, len(h.stores))
+	seenStores := make(map[cache.Store]struct{}, len(h.stores))
+	for _, v := range h.stores {
+		stores = appendUniqueStore(stores, seenStores, v)
+	}
+	for _, infraStores := range h.tier3Stores {
+		for _, v := range infraStores {
+			stores = appendUniqueStore(stores, seenStores, v)
+		}
+	}
+	return stores
+}
+
 func (h *Handler) listStoreObjects() []model.KubernetesResource {
 	objects := make([]interface{}, 0)
-	h.storesMu.RLock()
-	stores := make([]cache.Store, 0, len(h.stores))
-	for _, v := range h.stores {
-		stores = append(stores, v)
-	}
-	h.storesMu.RUnlock()
-	for _, v := range stores {
+	for _, v := range h.collectSnapshotStores() {
 		objects = append(objects, v.List()...)
 	}
 	parsedObjects := make([]model.KubernetesResource, 0)
+	seenUIDs := make(map[string]struct{})
 	for _, obj := range objects {
 		resource, ok := obj.(*unstructured.Unstructured)
 		if !ok {
@@ -470,6 +496,12 @@ func (h *Handler) listStoreObjects() []model.KubernetesResource {
 		}
 		if !h.outputFiltration.NamespaceSet.Allows(resource.GetNamespace()) {
 			continue
+		}
+		if uid := string(resource.GetUID()); uid != "" {
+			if _, exists := seenUIDs[uid]; exists {
+				continue
+			}
+			seenUIDs[uid] = struct{}{}
 		}
 		parsedObjects = append(
 			parsedObjects,
