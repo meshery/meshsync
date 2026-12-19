@@ -15,6 +15,7 @@
 package meshsync
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -979,5 +980,87 @@ func TestTier3_SnapshotConcurrentReconcileAndShutdownNoRace(t *testing.T) {
 	wg.Wait()
 
 	h.ShutdownTier3Pipelines()
+	assert.Empty(t, h.listStoreObjects())
+}
+
+type warnCaptureLogger struct {
+	logger.Handler
+	mu       sync.Mutex
+	warnings []string
+}
+
+func (l *warnCaptureLogger) Warnf(format string, args ...interface{}) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.warnings = append(l.warnings, fmt.Sprintf(format, args...))
+}
+
+func (l *warnCaptureLogger) snapshotWarnings() []string {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	out := make([]string, len(l.warnings))
+	copy(out, l.warnings)
+	return out
+}
+
+func newFakeResourceStore(t *testing.T, objs ...*unstructured.Unstructured) cache.Store {
+	t.Helper()
+	store := cache.NewStore(cache.MetaNamespaceKeyFunc)
+	for _, obj := range objs {
+		require.NoError(t, store.Add(obj))
+	}
+	return store
+}
+
+func TestTier3_SnapshotSharedKeyAcrossInfrasUsesStoreAndObjectIdentity(t *testing.T) {
+	h, _ := newTier3TestHandler(t)
+	const sharedKey = "shared-resource"
+
+	// Distinct stores under the same key across two Tier-3 infras must both appear deterministically.
+	storeAlpha := newFakeResourceStore(t, newTestVirtualService("alpha-vs", "default"))
+	storeBeta := newFakeResourceStore(t, newTestVirtualService("beta-vs", "default"))
+	h.setTier3Stores("infra-alpha", map[string]cache.Store{sharedKey: storeAlpha})
+	h.setTier3Stores("infra-beta", map[string]cache.Store{sharedKey: storeBeta})
+
+	for i := 0; i < 10; i++ {
+		assert.ElementsMatch(t, []string{"alpha-vs", "beta-vs"}, snapshotNames(h.listStoreObjects()))
+	}
+
+	// Identical store shared under the same key must only be listed once.
+	h.setTier3Stores("infra-beta", map[string]cache.Store{sharedKey: storeAlpha})
+	assert.Equal(t, []string{"alpha-vs"}, snapshotNames(h.listStoreObjects()))
+
+	// Distinct stores containing the same Kubernetes object UID must deduplicate by UID.
+	uidObj1 := newTestVirtualService("shared-uid-vs", "default")
+	uidObj1.SetUID("uid-shared-1")
+	uidObj2 := newTestVirtualService("shared-uid-vs", "default")
+	uidObj2.SetUID("uid-shared-1")
+	h.setTier3Stores("infra-alpha", map[string]cache.Store{sharedKey: newFakeResourceStore(t, uidObj1)})
+	h.setTier3Stores("infra-beta", map[string]cache.Store{sharedKey: newFakeResourceStore(t, uidObj2)})
+	assert.Equal(t, []string{"shared-uid-vs"}, snapshotNames(h.listStoreObjects()))
+}
+
+func TestTier3_RegisterStoresWarnsOnInvalidOrEmptyResultData(t *testing.T) {
+	baseLog, err := logger.New("meshsync-tier3-warn-test", logger.Options{})
+	require.NoError(t, err)
+	captureLog := &warnCaptureLogger{Handler: baseLog}
+
+	h, _ := newTier3TestHandler(t)
+	h.Log = captureLog
+
+	stopCh := make(chan struct{})
+	h.tier3Mu.Lock()
+	h.tier3Managers["custom-infra"] = &tier3Pipeline{stopCh: stopCh}
+	h.tier3Mu.Unlock()
+
+	h.registerTier3Stores("custom-infra", &pipeline.Result{Data: "unexpected-string"}, stopCh)
+	h.registerTier3Stores("custom-infra", &pipeline.Result{Data: map[string]cache.Store{}}, stopCh)
+
+	warnings := captureLog.snapshotWarnings()
+	require.Len(t, warnings, 2)
+	assert.Contains(t, warnings[0], "custom-infra")
+	assert.Contains(t, warnings[0], "unexpected result data type")
+	assert.Contains(t, warnings[1], "custom-infra")
+	assert.Contains(t, warnings[1], "empty store map")
 	assert.Empty(t, h.listStoreObjects())
 }

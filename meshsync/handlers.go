@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"reflect"
 	"slices"
 	"time"
 
@@ -451,35 +452,43 @@ func (h *Handler) publishMeshSyncMeta() {
 	}
 }
 
-func (h *Handler) listStoreObjects() []model.KubernetesResource {
-	objects := make([]interface{}, 0)
-	h.storesMu.RLock()
-	stores := make([]cache.Store, 0, len(h.stores))
-	seen := make(map[string]struct{}, len(h.stores))
-	for k, v := range h.stores {
-		if v == nil {
-			continue
+func appendUniqueStore(stores []cache.Store, seen map[cache.Store]struct{}, store cache.Store) []cache.Store {
+	if store == nil {
+		return stores
+	}
+	if reflect.TypeOf(store).Comparable() {
+		if _, exists := seen[store]; exists {
+			return stores
 		}
-		stores = append(stores, v)
-		seen[k] = struct{}{}
+		seen[store] = struct{}{}
+	}
+	return append(stores, store)
+}
+
+func (h *Handler) collectSnapshotStores() []cache.Store {
+	h.storesMu.RLock()
+	defer h.storesMu.RUnlock()
+
+	stores := make([]cache.Store, 0, len(h.stores))
+	seenStores := make(map[cache.Store]struct{}, len(h.stores))
+	for _, v := range h.stores {
+		stores = appendUniqueStore(stores, seenStores, v)
 	}
 	for _, infraStores := range h.tier3Stores {
-		for k, v := range infraStores {
-			if v == nil {
-				continue
-			}
-			if _, exists := seen[k]; exists {
-				continue
-			}
-			seen[k] = struct{}{}
-			stores = append(stores, v)
+		for _, v := range infraStores {
+			stores = appendUniqueStore(stores, seenStores, v)
 		}
 	}
-	h.storesMu.RUnlock()
-	for _, v := range stores {
+	return stores
+}
+
+func (h *Handler) listStoreObjects() []model.KubernetesResource {
+	objects := make([]interface{}, 0)
+	for _, v := range h.collectSnapshotStores() {
 		objects = append(objects, v.List()...)
 	}
 	parsedObjects := make([]model.KubernetesResource, 0)
+	seenUIDs := make(map[string]struct{})
 	for _, obj := range objects {
 		resource, ok := obj.(*unstructured.Unstructured)
 		if !ok {
@@ -487,6 +496,12 @@ func (h *Handler) listStoreObjects() []model.KubernetesResource {
 		}
 		if !h.outputFiltration.NamespaceSet.Allows(resource.GetNamespace()) {
 			continue
+		}
+		if uid := string(resource.GetUID()); uid != "" {
+			if _, exists := seenUIDs[uid]; exists {
+				continue
+			}
+			seenUIDs[uid] = struct{}{}
 		}
 		parsedObjects = append(
 			parsedObjects,

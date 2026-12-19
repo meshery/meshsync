@@ -409,8 +409,17 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 		return
 	}
 
+	h.registerTier3Stores(name, result, stopCh)
+}
+
+func (h *Handler) registerTier3Stores(name string, result *pipeline.Result, stopCh chan struct{}) {
 	stores, ok := result.Data.(map[string]cache.Store)
-	if !ok || len(stores) == 0 {
+	if !ok {
+		h.logWarnf("Tier-3 pipeline for %q returned unexpected result data type %T (expected map[string]cache.Store); snapshot stores not registered", name, result.Data)
+		return
+	}
+	if len(stores) == 0 {
+		h.logWarnf("Tier-3 pipeline for %q returned empty store map; snapshot stores not registered", name)
 		return
 	}
 
