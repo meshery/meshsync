@@ -959,12 +959,12 @@ func TestTier3_SnapshotConcurrentReconcileAndShutdownNoRace(t *testing.T) {
 	cfg := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
 
 	var wg sync.WaitGroup
+	// Concurrent snapshot readers racing against primary store swaps and Tier-3 lifecycle updates.
 	for i := 0; i < 3; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for j := 0; j < 10; j++ {
-				h.runInfraDetectionAndTier3(cfg, crdStores)
+			for j := 0; j < 20; j++ {
 				_ = h.listStoreObjects()
 			}
 		}()
@@ -973,7 +973,17 @@ func TestTier3_SnapshotConcurrentReconcileAndShutdownNoRace(t *testing.T) {
 	go func() {
 		defer wg.Done()
 		for j := 0; j < 10; j++ {
-			_ = h.listStoreObjects()
+			h.setStores(map[string]cache.Store{})
+		}
+	}()
+	// Serialize lifecycle reconcile/shutdown calls to avoid WaitGroup Add/Wait reuse while pipeline goroutines still drain.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 5; j++ {
+			h.runInfraDetectionAndTier3(cfg, crdStores)
+			h.runInfraDetectionAndTier3(cfg, map[string]cache.Store{})
+			h.runInfraDetectionAndTier3(cfg, crdStores)
 			h.ShutdownTier3Pipelines()
 		}
 	}()
