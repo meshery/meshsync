@@ -551,3 +551,73 @@ func TestPublishItemEmitsEnvelope(t *testing.T) {
 	require.NotNil(t, got[0].Kubernetes)
 	assert.Equal(t, "test-cluster", got[0].Kubernetes.ClusterID)
 }
+
+func TestGetEventHandlers_InvalidAndNilObjectsDoNotPanic(t *testing.T) {
+	var typedNil *unstructured.Unstructured
+	invalidInputs := []struct {
+		name string
+		obj  interface{}
+	}{
+		{name: "untyped nil", obj: nil},
+		{name: "typed nil", obj: typedNil},
+		{name: "unexpected type", obj: "not-an-unstructured"},
+	}
+
+	valid := newUnstructuredPodWithRV("web", metav1.NamespaceDefault, "1")
+
+	for _, tc := range invalidInputs {
+		t.Run("AddFunc/"+tc.name, func(t *testing.T) {
+			ri, writer := newTestRegisterInformer(t)
+			ri.config.Events = []string{string(broker.Add)}
+			handlers := ri.GetEventHandlers()
+
+			require.NotPanics(t, func() {
+				handlers.AddFunc(tc.obj)
+			})
+			assert.Empty(t, writer.written)
+		})
+
+		t.Run("UpdateFunc/invalid old/"+tc.name, func(t *testing.T) {
+			ri, writer := newUpdateTestRegisterInformer(t)
+			handlers := ri.GetEventHandlers()
+
+			require.NotPanics(t, func() {
+				handlers.UpdateFunc(tc.obj, valid)
+			})
+			assert.Empty(t, writer.written)
+		})
+
+		t.Run("UpdateFunc/invalid new/"+tc.name, func(t *testing.T) {
+			ri, writer := newUpdateTestRegisterInformer(t)
+			handlers := ri.GetEventHandlers()
+
+			require.NotPanics(t, func() {
+				handlers.UpdateFunc(valid, tc.obj)
+			})
+			assert.Empty(t, writer.written)
+		})
+
+		t.Run("DeleteFunc/"+tc.name, func(t *testing.T) {
+			ri, writer := newTestRegisterInformer(t)
+			handlers := ri.GetEventHandlers()
+
+			require.NotPanics(t, func() {
+				handlers.DeleteFunc(tc.obj)
+			})
+			assert.Empty(t, writer.written)
+		})
+	}
+
+	t.Run("DeleteFunc/tombstone wrapping typed nil", func(t *testing.T) {
+		ri, writer := newTestRegisterInformer(t)
+		handlers := ri.GetEventHandlers()
+
+		require.NotPanics(t, func() {
+			handlers.DeleteFunc(cache.DeletedFinalStateUnknown{
+				Key: "default/web",
+				Obj: typedNil,
+			})
+		})
+		assert.Empty(t, writer.written)
+	})
+}

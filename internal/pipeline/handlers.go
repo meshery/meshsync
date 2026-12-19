@@ -11,10 +11,19 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
+func asUnstructured(obj interface{}) (*unstructured.Unstructured, bool) {
+	u, ok := obj.(*unstructured.Unstructured)
+	return u, ok && u != nil
+}
+
 func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 	return cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
-			objCasted := obj.(*unstructured.Unstructured)
+			objCasted, ok := asUnstructured(obj)
+			if !ok {
+				ri.logErrorf("RegisterInformer::AddFunc: unexpected or nil object type %T in add event; skipping", obj)
+				return
+			}
 			err := ri.publishItem(objCasted, broker.Add, ri.config)
 			if err != nil {
 				ri.logError(err)
@@ -22,8 +31,16 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 			ri.logDebugf("Received ADD event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
 		},
 		UpdateFunc: func(oldObj, obj interface{}) {
-			oldObjCasted := oldObj.(*unstructured.Unstructured)
-			objCasted := obj.(*unstructured.Unstructured)
+			oldObjCasted, ok := asUnstructured(oldObj)
+			if !ok {
+				ri.logErrorf("RegisterInformer::UpdateFunc: unexpected or nil old object type %T in update event; skipping", oldObj)
+				return
+			}
+			objCasted, ok := asUnstructured(obj)
+			if !ok {
+				ri.logErrorf("RegisterInformer::UpdateFunc: unexpected or nil new object type %T in update event; skipping", obj)
+				return
+			}
 
 			// resourceVersion is an opaque string per the Kubernetes API contract
 			// and must not be parsed or ordered numerically. A pure resync delivers
@@ -62,9 +79,9 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 				obj = staleObj.Obj
 			}
 
-			objCasted, ok := obj.(*unstructured.Unstructured)
+			objCasted, ok := asUnstructured(obj)
 			if !ok {
-				ri.logErrorf("RegisterInformer::DeleteFunc: unexpected object type %T in delete event; skipping", obj)
+				ri.logErrorf("RegisterInformer::DeleteFunc: unexpected or nil object type %T in delete event; skipping", obj)
 				return
 			}
 
