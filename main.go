@@ -32,6 +32,9 @@ var (
 	serviceName  = "meshsync"
 	provider     = configprovider.ViperKey
 	pingEndpoint = ":8222/connz"
+	// serviceAccountNamespaceFile holds the namespace of the pod MeshSync runs
+	// in; Kubernetes mounts it with the pod's service account token.
+	serviceAccountNamespaceFile = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
 )
 
 // cliOptions holds the parsed command-line input params.
@@ -116,11 +119,23 @@ func startMeshSync(opts cliOptions) int {
 		libmeshsync.WithVersion(version),
 		libmeshsync.WithPingEndpoint(pingEndpoint),
 		libmeshsync.WithMeshkitConfigProvider(provider),
+		// The operator deploys MeshSync into the namespace of its CR.
+		libmeshsync.WithMeshsyncCRNamespace(podNamespace(serviceAccountNamespaceFile)),
 	); err != nil {
 		log.Error(err)
 		return 1
 	}
 	return 0
+}
+
+// podNamespace returns the namespace written in path, the pod's service
+// account namespace file, or "" when MeshSync does not run in a pod.
+func podNamespace(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
 }
 
 // parseFlags parses args with a FlagSet of its own, so parsing has no

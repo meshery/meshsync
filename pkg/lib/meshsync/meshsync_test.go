@@ -159,10 +159,11 @@ func TestDetermineUseCRDFlagAndFallbackOnNotFound(t *testing.T) {
 	})
 
 	kubeClient := &mesherykube.Client{DynamicKubeClient: dynamicClient}
-	useCRD := determineUseCRDFlag(Options{OutputMode: config.OutputModeBroker}, log, kubeClient)
+	useCRD, crNamespace := determineUseCRDFlag(Options{OutputMode: config.OutputModeBroker}, log, kubeClient)
 	assert.False(t, useCRD, "determineUseCRDFlag must return false when MeshSync CR is not found")
+	assert.Empty(t, crNamespace)
 
-	crdCfg, err := getMeshsyncCRDConfigs(useCRD, kubeClient)
+	crdCfg, err := getMeshsyncCRDConfigs(useCRD, kubeClient, crNamespace)
 	require.NoError(t, err)
 	localCfg, err := config.GetMeshsyncCRDConfigsLocal()
 	require.NoError(t, err)

@@ -61,6 +61,10 @@ type Handler struct {
 	// watchList is the MeshSync CR watch-list in effect; nil when none was
 	// read at startup.
 	watchList *internalconfig.MeshsyncConfig
+	// meshsyncCRNamespace is the namespace WatchMeshsyncCR watches; empty
+	// means internalconfig.DefaultMeshsyncCRNamespace. It is set before the
+	// watch starts and not changed after.
+	meshsyncCRNamespace string
 
 	// Debounce and discovery lifecycle fields
 	DebounceDuration  time.Duration
