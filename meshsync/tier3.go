@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/internal/pipeline"
@@ -82,17 +83,25 @@ func (h *Handler) infraSignatures() []infra.InfraSignature {
 func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig, stores map[string]cache.Store) {
 	if discoveryCfg == nil || discoveryCfg.Mode != config.DiscoveryModeTiered {
 		h.ShutdownTier3Pipelines()
+		h.reconcileDelegatedInfra(nil)
 		return
 	}
 
 	detected := infra.Detect(stores, h.infraSignatures())
 	desired := make(map[string]infra.DetectedInfra, len(detected))
+	delegated := make(map[string]infra.DetectedInfra)
 	for _, d := range detected {
-		if d.DelegateToAdapter || !discoveryCfg.IsInfraEnabled(d.Name) {
+		if !discoveryCfg.IsInfraEnabled(d.Name) {
+			continue
+		}
+		if d.DelegateToAdapter {
+			delegated[d.Name] = d
 			continue
 		}
 		desired[d.Name] = d
 	}
+
+	h.reconcileDelegatedInfra(delegated)
 
 	pipelineConfigs, err := h.loadPipelineConfigs()
 	if err != nil {
@@ -101,6 +110,77 @@ func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig
 	}
 
 	h.reconcileTier3Managers(desired, pipelineConfigs)
+}
+
+type delegatedBrokerEvent struct {
+	eventType broker.EventType
+	infra     infra.DetectedInfra
+}
+
+func (h *Handler) reconcileDelegatedInfra(delegated map[string]infra.DetectedInfra) {
+	h.tier3Mu.Lock()
+	if h.tier3Delegated == nil {
+		h.tier3Delegated = make(map[string]infra.DetectedInfra)
+	}
+	var events []delegatedBrokerEvent
+	for name, prev := range h.tier3Delegated {
+		if _, keep := delegated[name]; !keep {
+			delete(h.tier3Delegated, name)
+			events = append(events, delegatedBrokerEvent{eventType: broker.Delete, infra: prev})
+		}
+	}
+	for name, cur := range delegated {
+		prev, exists := h.tier3Delegated[name]
+		if exists && equalDetectedInfra(prev, cur) {
+			continue
+		}
+		h.tier3Delegated[name] = cloneDetectedInfra(cur)
+		evType := broker.Add
+		if exists {
+			evType = broker.Update
+		}
+		events = append(events, delegatedBrokerEvent{eventType: evType, infra: cur})
+	}
+	h.tier3Mu.Unlock()
+
+	for _, ev := range events {
+		h.publishDelegatedInfra(ev.eventType, ev.infra)
+	}
+}
+
+func (h *Handler) publishDelegatedInfra(eventType broker.EventType, d infra.DetectedInfra) {
+	if h.Broker == nil {
+		h.logDebugf("Tier-3 delegated infra publish skipped for %q (%s): broker is nil", d.Name, eventType)
+		return
+	}
+	msg := &broker.Message{
+		ObjectType: broker.InfraDetected,
+		EventType:  eventType,
+		Object: &broker.DetectedInfraPayload{
+			Name:          d.Name,
+			MatchedCRDs:   slices.Clone(d.MatchedCRDs),
+			MatchedLabels: slices.Clone(d.MatchedLabelPairs),
+			ClusterID:     h.clusterID,
+		},
+	}
+	if err := h.Broker.Publish(config.DefaultInfraDetectedSubject, msg); err != nil {
+		h.logWarnf("Tier-3 delegated infra publish failed for %q (%s): %v", d.Name, eventType, err)
+	}
+}
+
+func cloneDetectedInfra(d infra.DetectedInfra) infra.DetectedInfra {
+	d.MatchedCRDs = slices.Clone(d.MatchedCRDs)
+	d.MatchedLabelPairs = slices.Clone(d.MatchedLabelPairs)
+	return d
+}
+
+func equalDetectedInfra(a, b infra.DetectedInfra) bool {
+	return a.Name == b.Name &&
+		a.MatchedLabels == b.MatchedLabels &&
+		a.Tier3ResourceKey == b.Tier3ResourceKey &&
+		a.DelegateToAdapter == b.DelegateToAdapter &&
+		slices.Equal(a.MatchedCRDs, b.MatchedCRDs) &&
+		slices.Equal(a.MatchedLabelPairs, b.MatchedLabelPairs)
 }
 
 func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra, pipelineConfigs map[string]config.PipelineConfigs) {
@@ -253,8 +333,8 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 }
 
 // ShutdownTier3Pipelines stops every running Tier-3 pipeline, clears the active
-// manager registry, and waits for all Tier-3 goroutines to exit. It is safe to
-// call multiple times.
+// manager and delegated-infra state, and waits for all Tier-3 goroutines to
+// exit. It is safe to call multiple times.
 func (h *Handler) ShutdownTier3Pipelines() {
 	h.tier3Mu.Lock()
 	for name, mgr := range h.tier3Managers {
@@ -262,6 +342,7 @@ func (h *Handler) ShutdownTier3Pipelines() {
 		mgr.stop()
 		delete(h.tier3Managers, name)
 	}
+	clear(h.tier3Delegated)
 	h.tier3Mu.Unlock()
 
 	h.tier3Wg.Wait()
