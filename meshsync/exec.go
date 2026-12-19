@@ -16,6 +16,7 @@ package meshsync
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -214,6 +215,13 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 		h.logError(ErrNilBroker())
 		return
 	}
+	// Resolve the stop channel for this session instance before launching
+	// child goroutines so a fast teardown cannot rebind a reused ID.
+	sessionCh, ok := h.getSession(id)
+	if !ok {
+		h.logDebugf("Session closed for: %s", id)
+		return
+	}
 
 	// Buffered (see execInputChannelBuffer) so a burst of stdin - or a delivery
 	// already in flight at teardown - lands in the buffer instead of blocking the
@@ -274,81 +282,12 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 	ctx, cancel := h.stopContext()
 	defer cancel()
 
-	// TTY request GoRoutine
-	go func() {
-		defer childWg.Done()
-
-		defer terminate()
-
-		fn := func() error {
-			request := h.kubeClient.KubeClient.CoreV1().RESTClient().Post().
-				Namespace(req.Namespace).
-				Resource("pods").
-				Name(req.Name).
-				SubResource("exec")
-			request.VersionedParams(&corev1.PodExecOptions{
-				Container: req.Container,
-				Command:   []string{"/bin/sh"},
-				Stdin:     true,
-				Stdout:    true,
-				Stderr:    true,
-				TTY:       true,
-			}, scheme.ParameterCodec)
-
-			exec, postErr := remotecommand.NewSPDYExecutor(&h.kubeClient.RestConfig, "POST", request.URL())
-			if postErr != nil {
-				return postErr
-			}
-
-			return exec.StreamWithContext(ctx, remotecommand.StreamOptions{
-				Stdin:             stdin,
-				Stdout:            stdout,
-				Stderr:            stdout,
-				Tty:               true,
-				TerminalSizeQueue: sizeQueue})
-		}
-
-		if err := t.Safe(fn); err != nil {
-			h.logError(ErrExecTerminal(err))
-
-			// If the TTY fails then send the error message to the client
-			if pubErr := h.Broker.Publish(id, &broker.Message{
-				ObjectType: broker.ErrorObject,
-				Object:     err.Error(),
-			}); pubErr != nil {
-				h.logError(ErrExecTerminal(pubErr))
-			}
-		}
-	}()
-
-	// TTY stdout streaming Goroutine
-	go func() {
-		defer childWg.Done()
-		// forwardChunks keeps UTF-8 characters whole across 1KB reads. EOF or a
-		// closed pipe (session terminated) ends the reader, so its error is not
-		// logged. No cleanup on EOF alone as it can be a false positive
-		// mid-session.
-		_ = forwardChunks(bufio.NewReader(getStdout), 1*KB, func(out string) {
-			if pubErr := h.Broker.Publish(id, &broker.Message{
-				ObjectType: broker.ExecOutputObject,
-				Object:     out,
-			}); pubErr != nil {
-				h.logError(ErrExecTerminal(pubErr))
-			}
-		})
-	}()
-
-	// Stdin pump Goroutine: writing to putStdin is synchronous and blocks until
-	// StreamWithContext drains tstdin, so keeping it off the control loop below
-	// prevents a slow handshake or non-reading container from blocking explicit
-	// Stop or global shutdown.
+	go h.runExecTTY(ctx, id, req, t, sizeQueue, terminate, &childWg)
+	go h.streamExecStdout(id, getStdout, &childWg)
+	// Writing to putStdin is synchronous and blocks until StreamWithContext
+	// drains tstdin, so keeping it off the control select prevents a slow
+	// handshake or non-reading container from blocking Stop or shutdown.
 	go h.pumpExecInput(id, subCh, putStdin, done, terminate, &childWg)
-
-	sessionCh, ok := h.getSession(id)
-	if !ok {
-		h.logDebugf("Session closed for: %s", id)
-		return
-	}
 
 	select {
 	case <-sessionCh:
@@ -360,6 +299,75 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 	}
 }
 
+func (h *Handler) runExecTTY(
+	ctx context.Context,
+	id string,
+	req model.ExecRequest,
+	tty term.TTY,
+	sizeQueue remotecommand.TerminalSizeQueue,
+	terminate func(),
+	childWg *sync.WaitGroup,
+) {
+	defer childWg.Done()
+	defer terminate()
+
+	fn := func() error {
+		request := h.kubeClient.KubeClient.CoreV1().RESTClient().Post().
+			Namespace(req.Namespace).
+			Resource("pods").
+			Name(req.Name).
+			SubResource("exec")
+		request.VersionedParams(&corev1.PodExecOptions{
+			Container: req.Container,
+			Command:   []string{"/bin/sh"},
+			Stdin:     true,
+			Stdout:    true,
+			Stderr:    true,
+			TTY:       true,
+		}, scheme.ParameterCodec)
+
+		exec, postErr := remotecommand.NewSPDYExecutor(&h.kubeClient.RestConfig, "POST", request.URL())
+		if postErr != nil {
+			return postErr
+		}
+
+		return exec.StreamWithContext(ctx, remotecommand.StreamOptions{
+			Stdin:             tty.In,
+			Stdout:            tty.Out,
+			Stderr:            tty.Out,
+			Tty:               true,
+			TerminalSizeQueue: sizeQueue,
+		})
+	}
+
+	if err := tty.Safe(fn); err != nil {
+		h.logError(ErrExecTerminal(err))
+
+		// If the TTY fails then send the error message to the client.
+		if pubErr := h.Broker.Publish(id, &broker.Message{
+			ObjectType: broker.ErrorObject,
+			Object:     err.Error(),
+		}); pubErr != nil {
+			h.logError(ErrExecTerminal(pubErr))
+		}
+	}
+}
+
+func (h *Handler) streamExecStdout(id string, getStdout io.Reader, childWg *sync.WaitGroup) {
+	defer childWg.Done()
+	// forwardChunks keeps UTF-8 characters whole across 1KB reads. EOF or a
+	// closed pipe (session terminated) ends the reader, so its error is not
+	// logged. No cleanup on EOF alone as it can be a false positive mid-session.
+	_ = forwardChunks(bufio.NewReader(getStdout), 1*KB, func(out string) {
+		if pubErr := h.Broker.Publish(id, &broker.Message{
+			ObjectType: broker.ExecOutputObject,
+			Object:     out,
+		}); pubErr != nil {
+			h.logError(ErrExecTerminal(pubErr))
+		}
+	})
+}
+
 func (h *Handler) pumpExecInput(
 	id string,
 	subCh <-chan *broker.Message,
@@ -369,7 +377,6 @@ func (h *Handler) pumpExecInput(
 	childWg *sync.WaitGroup,
 ) {
 	defer childWg.Done()
-	defer terminate()
 
 	for {
 		select {
@@ -382,9 +389,13 @@ func (h *Handler) pumpExecInput(
 				// session rather than spin on the closed channel or dereference a
 				// nil message.
 				h.logDebugf("Input channel closed for session %s", id)
+				terminate()
 				return
 			}
 			if !h.forwardExecInputMessage(msg, putStdin) {
+				// Stop pumping stdin on write error (for example, if the container
+				// closed stdin while still emitting stdout) without tearing down
+				// the active session.
 				return
 			}
 		}

@@ -3,7 +3,9 @@ package meshsync
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -1041,7 +1043,9 @@ func assertExecSessionStopsPromptlyWhenStdinBlocks(t *testing.T, triggerStop fun
 			t.Fatalf("Publish stdin: %v", err)
 		}
 	}
-	// Allow pumpExecInput to fill the SPDY window and block on putStdin.
+	// Best-effort wait for pumpExecInput to saturate SPDY's stream flow-control
+	// window and block on putStdin; spdystream exposes no window-saturation
+	// signal to poll on.
 	time.Sleep(50 * time.Millisecond)
 
 	stopCh := h.channelPool[channels.Stop].(channels.StopChannel)
@@ -1170,5 +1174,122 @@ func TestStreamSessionForwardsStdinToContainer(t *testing.T) {
 	case <-serverDone:
 	case <-time.After(3 * time.Second):
 		t.Fatal("echo server handler did not exit")
+	}
+}
+
+type errWriter struct{ err error }
+
+func (w errWriter) Write([]byte) (int, error) { return 0, w.err }
+
+type blockingStdinWriter struct {
+	enteredOnce sync.Once
+	entered     chan struct{}
+	release     <-chan struct{}
+}
+
+func (w *blockingStdinWriter) Write(p []byte) (int, error) {
+	w.enteredOnce.Do(func() { close(w.entered) })
+	<-w.release
+	return 0, io.ErrClosedPipe
+}
+
+func TestPumpExecInputWriteErrorDoesNotTerminateSession(t *testing.T) {
+	logSpy := &countingErrorLogger{Handler: newTestLogger(t)}
+	h := &Handler{Log: logSpy}
+
+	subCh := make(chan *broker.Message, 2)
+	done := make(chan struct{})
+	calledTerminate := false
+	terminate := func() {
+		calledTerminate = true
+		close(done)
+	}
+
+	var childWg sync.WaitGroup
+	childWg.Add(1)
+	go h.pumpExecInput("exec.ns.pod.ctr.req-write-err", subCh, errWriter{err: errors.New("broken stdin")}, done, terminate, &childWg)
+
+	subCh <- &broker.Message{ObjectType: broker.ExecInputObject, Object: "ls"}
+
+	waited := make(chan struct{})
+	go func() {
+		childWg.Wait()
+		close(waited)
+	}()
+	select {
+	case <-waited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pumpExecInput did not return after write error")
+	}
+
+	if calledTerminate {
+		t.Fatal("pumpExecInput must not terminate the whole session on a stdin write error")
+	}
+	if got := logSpy.count(); got != 1 {
+		t.Fatalf("expected 1 logged error, got %d", got)
+	}
+}
+
+func TestPumpExecInputClosedChannelTerminatesSession(t *testing.T) {
+	h := &Handler{Log: newTestLogger(t)}
+	subCh := make(chan *broker.Message)
+	done := make(chan struct{})
+	var terminateOnce sync.Once
+	terminated := make(chan struct{})
+
+	var childWg sync.WaitGroup
+	childWg.Add(1)
+	go h.pumpExecInput("exec.ns.pod.ctr.req-closed-ch", subCh, io.Discard, done, func() {
+		terminateOnce.Do(func() {
+			close(done)
+			close(terminated)
+		})
+	}, &childWg)
+
+	close(subCh)
+
+	select {
+	case <-terminated:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pumpExecInput did not terminate session when subCh closed")
+	}
+	childWg.Wait()
+}
+
+func TestPumpExecInputBlockedWriteUnblocksOnTeardown(t *testing.T) {
+	h := &Handler{Log: newTestLogger(t)}
+	subCh := make(chan *broker.Message, 1)
+	done := make(chan struct{})
+	release := make(chan struct{})
+	writer := &blockingStdinWriter{
+		entered: make(chan struct{}),
+		release: release,
+	}
+
+	var childWg sync.WaitGroup
+	childWg.Add(1)
+	go h.pumpExecInput("exec.ns.pod.ctr.req-blocked", subCh, writer, done, func() {}, &childWg)
+
+	subCh <- &broker.Message{ObjectType: broker.ExecInputObject, Object: "ls"}
+
+	select {
+	case <-writer.entered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pumpExecInput never reached stdin Write")
+	}
+
+	// Simulate session teardown closing done and the stdin pipe while Write is blocked.
+	close(done)
+	close(release)
+
+	waited := make(chan struct{})
+	go func() {
+		childWg.Wait()
+		close(waited)
+	}()
+	select {
+	case <-waited:
+	case <-time.After(2 * time.Second):
+		t.Fatal("pumpExecInput did not exit promptly after blocked Write unblocked")
 	}
 }
