@@ -16,6 +16,20 @@ func asUnstructured(obj interface{}) (*unstructured.Unstructured, bool) {
 	return u, ok && u != nil
 }
 
+func unwrapTombstone(obj interface{}) interface{} {
+	switch stale := obj.(type) {
+	case cache.DeletedFinalStateUnknown:
+		return stale.Obj
+	case *cache.DeletedFinalStateUnknown:
+		if stale == nil {
+			return nil
+		}
+		return stale.Obj
+	default:
+		return obj
+	}
+}
+
 func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 	return cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
@@ -31,11 +45,6 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 			ri.logDebugf("Received ADD event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
 		},
 		UpdateFunc: func(oldObj, obj interface{}) {
-			oldObjCasted, ok := asUnstructured(oldObj)
-			if !ok {
-				ri.logErrorf("RegisterInformer::UpdateFunc: unexpected or nil old object type %T in update event; skipping", oldObj)
-				return
-			}
 			objCasted, ok := asUnstructured(obj)
 			if !ok {
 				ri.logErrorf("RegisterInformer::UpdateFunc: unexpected or nil new object type %T in update event; skipping", obj)
@@ -46,10 +55,15 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 			// and must not be parsed or ordered numerically. A pure resync delivers
 			// an UPDATE with an unchanged resourceVersion, so equal versions mean no
 			// change and the event is suppressed; any difference is a real update.
-			oldRV := oldObjCasted.GetResourceVersion()
+			// If oldObj is missing or unexpected, treat the prior version as unknown
+			// so a valid new object is still published.
 			newRV := objCasted.GetResourceVersion()
+			oldObjCasted, oldOK := asUnstructured(oldObj)
+			if !oldOK {
+				ri.logDebugf("RegisterInformer::UpdateFunc: unexpected or nil old object type %T in update event; publishing new object", oldObj)
+			}
 
-			if oldRV != newRV {
+			if !oldOK || oldObjCasted.GetResourceVersion() != newRV {
 				err := ri.publishItem(objCasted, broker.Update, ri.config)
 
 				if err != nil {
@@ -73,11 +87,9 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 
 			// refer 'https://pkg.go.dev/k8s.io/client-go/tools/cache#ResourceEventHandler.OnDelete'
 
-			// Unwrap the tombstone first. Asserting *unstructured.Unstructured directly
+			// Unwrap the tombstone first (value or pointer form). Asserting *unstructured.Unstructured directly
 			// on a cache.DeletedFinalStateUnknown would panic and crash this goroutine.
-			if staleObj, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-				obj = staleObj.Obj
-			}
+			obj = unwrapTombstone(obj)
 
 			objCasted, ok := asUnstructured(obj)
 			if !ok {

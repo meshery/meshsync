@@ -564,6 +564,7 @@ func TestGetEventHandlers_InvalidAndNilObjectsDoNotPanic(t *testing.T) {
 	}
 
 	valid := newUnstructuredPodWithRV("web", metav1.NamespaceDefault, "1")
+	const tombstoneKey = "default/web"
 
 	for _, tc := range invalidInputs {
 		t.Run("AddFunc/"+tc.name, func(t *testing.T) {
@@ -583,6 +584,17 @@ func TestGetEventHandlers_InvalidAndNilObjectsDoNotPanic(t *testing.T) {
 
 			require.NotPanics(t, func() {
 				handlers.UpdateFunc(tc.obj, valid)
+			})
+			require.Len(t, writer.written, 1)
+			assert.Equal(t, broker.Update, writer.events[0])
+		})
+
+		t.Run("UpdateFunc/invalid old and new/"+tc.name, func(t *testing.T) {
+			ri, writer := newUpdateTestRegisterInformer(t)
+			handlers := ri.GetEventHandlers()
+
+			require.NotPanics(t, func() {
+				handlers.UpdateFunc(tc.obj, tc.obj)
 			})
 			assert.Empty(t, writer.written)
 		})
@@ -614,10 +626,61 @@ func TestGetEventHandlers_InvalidAndNilObjectsDoNotPanic(t *testing.T) {
 
 		require.NotPanics(t, func() {
 			handlers.DeleteFunc(cache.DeletedFinalStateUnknown{
-				Key: "default/web",
+				Key: tombstoneKey,
 				Obj: typedNil,
 			})
 		})
 		assert.Empty(t, writer.written)
+	})
+
+	t.Run("DeleteFunc/tombstone wrapping nil", func(t *testing.T) {
+		ri, writer := newTestRegisterInformer(t)
+		handlers := ri.GetEventHandlers()
+
+		require.NotPanics(t, func() {
+			handlers.DeleteFunc(cache.DeletedFinalStateUnknown{
+				Key: tombstoneKey,
+				Obj: nil,
+			})
+		})
+		assert.Empty(t, writer.written)
+	})
+
+	t.Run("DeleteFunc/typed nil tombstone pointer", func(t *testing.T) {
+		ri, writer := newTestRegisterInformer(t)
+		handlers := ri.GetEventHandlers()
+		var nilTombstone *cache.DeletedFinalStateUnknown
+
+		require.NotPanics(t, func() {
+			handlers.DeleteFunc(nilTombstone)
+		})
+		assert.Empty(t, writer.written)
+	})
+
+	t.Run("DeleteFunc/pointer tombstone wrapping nil", func(t *testing.T) {
+		ri, writer := newTestRegisterInformer(t)
+		handlers := ri.GetEventHandlers()
+
+		require.NotPanics(t, func() {
+			handlers.DeleteFunc(&cache.DeletedFinalStateUnknown{
+				Key: tombstoneKey,
+				Obj: nil,
+			})
+		})
+		assert.Empty(t, writer.written)
+	})
+
+	t.Run("DeleteFunc/pointer tombstone wrapping valid object", func(t *testing.T) {
+		ri, writer := newTestRegisterInformer(t)
+		handlers := ri.GetEventHandlers()
+
+		require.NotPanics(t, func() {
+			handlers.DeleteFunc(&cache.DeletedFinalStateUnknown{
+				Key: tombstoneKey,
+				Obj: valid,
+			})
+		})
+		require.Len(t, writer.written, 1)
+		assert.Equal(t, broker.Delete, writer.events[0])
 	})
 }
