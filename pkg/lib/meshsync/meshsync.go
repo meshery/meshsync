@@ -3,6 +3,7 @@ package meshsync
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -299,7 +300,7 @@ func runWithPlatformRegistry(
 	osCh := chPool[channels.OS].(channels.OSChannel)
 	signal.Notify(osCh, syscall.SIGTERM, os.Interrupt)
 
-	waitForShutdown(options.Context, osCh, watchDone, options.StopAfterDuration, log)
+	watchExited := waitForShutdown(options.Context, osCh, watchDone, options.StopAfterDuration, log)
 
 	// StopChannel.Stop() is idempotent and mutex-guarded so an earlier Stop call
 	// cannot trigger a double-close panic on shutdown.
@@ -308,11 +309,17 @@ func runWithPlatformRegistry(
 	<-watchDone
 	logInfo(log, "meshsync: shutting down")
 
+	// When shutdown was triggered externally (signal, context cancel, or
+	// stopAfter), treat a cancellation error from Watch as a clean exit.
+	if !watchExited && (errors.Is(errWatch, context.Canceled) || errors.Is(errWatch, context.DeadlineExceeded)) {
+		return nil
+	}
 	return errWatch
 }
 
 // waitForShutdown blocks until stopAfter elapses (when > -1), an OS signal
 // arrives on osCh, ctx is canceled, or watchDone closes (early Watch exit).
+// It reports true only when watchDone fired first.
 // Using time.NewTimer with defer Stop avoids leaking a timer or helper
 // goroutine when shutdown is triggered early.
 func waitForShutdown(
@@ -321,7 +328,7 @@ func waitForShutdown(
 	watchDone <-chan struct{},
 	stopAfter time.Duration,
 	log logger.Handler,
-) {
+) bool {
 	var timeoutCh <-chan time.Time
 	if stopAfter > -1 {
 		stopTimer := time.NewTimer(stopAfter)
@@ -337,7 +344,9 @@ func waitForShutdown(
 		logDebug(log, "meshsync: cancellation signal received from client code")
 	case <-watchDone:
 		logDebug(log, "meshsync: discoverer watch exited; initiating shutdown")
+		return true
 	}
+	return false
 }
 
 // brokerContentDedupEnabled reports whether the operator opted into broker
@@ -409,6 +418,8 @@ func brokerPingURLs(brokerURL, pingEndpoint string) ([]string, error) {
 	return pingURLs, nil
 }
 
+const brokerPingTimeout = 5 * time.Second
+
 // connectivityTest makes sure at least one broker monitoring endpoint is
 // reachable before the NATS client is started. It retries once per second and
 // gives up once the timeout elapses, returning an error so that the caller exits
@@ -418,17 +429,17 @@ func connectivityTest(log logger.Handler, pingEndpoint string, brokerURL string,
 	if err != nil {
 		return err
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
+	client := &http.Client{Timeout: brokerPingTimeout}
 	defer client.CloseIdleConnections()
 
 	deadline := time.Now().Add(timeout)
 	for {
-		failedURL, errPing := probeAnyBrokerPingURL(client, pingURLs)
+		failedURL, errPing := probeAnyBrokerPingURLUntil(client, pingURLs, deadline)
 		if errPing == nil {
 			return nil
 		}
 		logWarnf(log, "meshsync: broker connectivity test failed for %s: %v, retrying...", failedURL, errPing)
-		if time.Now().After(deadline) {
+		if !time.Now().Before(deadline) {
 			return fmt.Errorf("broker connectivity test did not succeed within %s: %s: %w", timeout, failedURL, errPing)
 		}
 		time.Sleep(1 * time.Second)
@@ -449,11 +460,48 @@ func probeAnyBrokerPingURL(client *http.Client, pingURLs []string) (string, erro
 	return failedURL, lastErr
 }
 
+// probeAnyBrokerPingURLUntil probes seeds in order while bounding each request
+// to the smaller of brokerPingTimeout and the remaining deadline, stopping
+// between seeds once the deadline has elapsed. When deadline has already passed
+// before the first seed (for example timeout == 0), it still attempts the first
+// seed once so callers get a concrete probe error.
+func probeAnyBrokerPingURLUntil(client *http.Client, pingURLs []string, deadline time.Time) (string, error) {
+	var failedURL string
+	var lastErr error
+	for i, pingURL := range pingURLs {
+		remaining := time.Until(deadline)
+		if i > 0 && remaining <= 0 {
+			break
+		}
+		reqTimeout := brokerPingTimeout
+		if remaining > 0 && remaining < reqTimeout {
+			reqTimeout = remaining
+		}
+		reqCtx, cancel := context.WithTimeout(context.Background(), reqTimeout)
+		err := pingBrokerWithContext(reqCtx, client, pingURL)
+		cancel()
+		if err == nil {
+			return "", nil
+		}
+		failedURL = pingURL
+		lastErr = err
+	}
+	return failedURL, lastErr
+}
+
 // pingBrokerWithClient performs a single HTTP GET against the broker monitoring
 // endpoint and reports any failure to reach it or non-OK response status.
 // Draining the body before Close allows keep-alive reuse across retries.
 func pingBrokerWithClient(client *http.Client, pingURL string) error {
-	resp, err := client.Get(pingURL) //nolint
+	return pingBrokerWithContext(context.Background(), client, pingURL)
+}
+
+func pingBrokerWithContext(ctx context.Context, client *http.Client, pingURL string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pingURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req) //nolint
 	if err != nil {
 		return err
 	}
@@ -477,7 +525,7 @@ func createNatsBrokerHandler(log logger.Handler, pingEndpoint string, brokerURL 
 		return nil, err
 	}
 	opts := natsBrokerOptions(brokerURL)
-	opts.Logger = log
+	opts.Logger = normalizeLogger(log)
 	return nats.New(opts)
 }
 

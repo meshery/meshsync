@@ -189,7 +189,7 @@ func (d *stubDiscoverer) Shutdown() {
 	}
 }
 
-func runWithStubDiscoverer(t *testing.T, disc discovery.Discoverer) error {
+func runWithStubDiscoverer(t *testing.T, disc discovery.Discoverer, extraOpts ...OptionsSetter) error {
 	t.Helper()
 	ignoreCurrent := goleak.IgnoreCurrent()
 	t.Cleanup(func() {
@@ -200,6 +200,12 @@ func runWithStubDiscoverer(t *testing.T, disc discovery.Discoverer) error {
 	br := channel.NewChannelBrokerHandler()
 	t.Cleanup(br.CloseConnection)
 
+	opts := append([]OptionsSetter{
+		WithOutputMode(config.OutputModeBroker),
+		WithBrokerHandler(br),
+		WithKubeConfig(newFakeKubeAPI(t, 200)),
+	}, extraOpts...)
+
 	done := make(chan error, 1)
 	go func() {
 		done <- runWithPlatformRegistry(
@@ -209,9 +215,7 @@ func runWithStubDiscoverer(t *testing.T, disc discovery.Discoverer) error {
 					return disc, nil
 				})
 			},
-			WithOutputMode(config.OutputModeBroker),
-			WithBrokerHandler(br),
-			WithKubeConfig(newFakeKubeAPI(t, 200)),
+			opts...,
 		)
 	}()
 
@@ -248,6 +252,32 @@ func TestRunExitsPromptlyAndPropagatesEarlyWatchExit(t *testing.T) {
 		}
 
 		err := runWithStubDiscoverer(t, disc)
+		require.NoError(t, err)
+		<-disc.shutdownCh
+	})
+
+	t.Run("returns nil when Watch returns context.Canceled on normal shutdown", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		started := make(chan struct{})
+		disc := &stubDiscoverer{
+			shutdownCh: make(chan struct{}),
+			watchFn: func(ctx context.Context, stopCh <-chan struct{}, _ discovery.EmitFunc) error {
+				close(started)
+				select {
+				case <-stopCh:
+					return context.Canceled
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			},
+		}
+
+		go func() {
+			<-started
+			cancel()
+		}()
+
+		err := runWithStubDiscoverer(t, disc, WithContext(ctx))
 		require.NoError(t, err)
 		<-disc.shutdownCh
 	})
