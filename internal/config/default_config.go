@@ -100,11 +100,6 @@ var (
 				Name:      "job.v1.batch",
 				PublishTo: DefaultPublishingSubject,
 			},
-			// Added service APIs support
-			{
-				Name:      "service.apis",
-				PublishTo: DefaultPublishingSubject,
-			},
 			// Added  csidriver support
 			{
 				Name:      "csidriver.v1.storage.k8s.io",
