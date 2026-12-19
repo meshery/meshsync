@@ -19,6 +19,7 @@ const (
 	positionalError  = "unexpected argument(s): extra\n"
 	testVersion      = "v1.0.4"
 	testCommit       = "1a2b3c4d"
+	defaultNamespace = "default"
 )
 
 // setBuildValues stands in for the -ldflags values for one test.
@@ -86,9 +87,22 @@ func TestRunWithoutVersionStartsMeshSync(t *testing.T) {
 			want: cliOptions{
 				outputMode:        config.OutputModeFile,
 				outputFileName:    "snapshot.yaml",
-				outputNamespaces:  []string{"default", "agile-otter"},
+				outputNamespaces:  []string{defaultNamespace, "agile-otter"},
 				outputResources:   []string{"pod", "service"},
 				stopAfterDuration: 8 * time.Second,
+			},
+		},
+		{
+			name: "spaces and empty items in the lists",
+			args: []string{
+				"-outputNamespaces", "default, kube-system,,",
+				"-outputResources", ",pod, service",
+			},
+			want: cliOptions{
+				outputMode:        config.OutputModeBroker,
+				outputNamespaces:  []string{defaultNamespace, "kube-system"},
+				outputResources:   []string{"pod", "service"},
+				stopAfterDuration: -1,
 			},
 		},
 	}
@@ -109,6 +123,28 @@ func TestRunWithoutVersionStartsMeshSync(t *testing.T) {
 			}
 			if stdout.Len() != 0 || stderr.Len() != 0 {
 				t.Errorf("stdout %q, stderr %q; want both empty", stdout.String(), stderr.String())
+			}
+		})
+	}
+}
+
+func TestSplitList(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+		want  []string
+	}{
+		{name: "empty value means no filter", value: "", want: nil},
+		{name: "only commas and spaces means no filter", value: " , ,", want: nil},
+		{name: "items are trimmed and empty ones dropped", value: "default, kube-system,,", want: []string{defaultNamespace, "kube-system"}},
+		// The sets built from this list absorb duplicates.
+		{name: "duplicates are kept", value: "default,default", want: []string{defaultNamespace, defaultNamespace}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := splitList(tt.value); !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("splitList(%q) = %#v, want %#v", tt.value, got, tt.want)
 			}
 		})
 	}

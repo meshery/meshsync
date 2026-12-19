@@ -193,14 +193,19 @@ func parseFlags(program string, args []string, output io.Writer) (opts cliOption
 		return cliOptions{}, 2, false
 	}
 
-	outputNamespacesString = strings.TrimSpace((outputNamespacesString))
-	if outputNamespacesString != "" {
-		opts.outputNamespaces = strings.Split(outputNamespacesString, ",")
-	}
-
-	outputResourcesString = strings.TrimSpace((outputResourcesString))
-	if outputResourcesString != "" {
-		opts.outputResources = strings.Split(outputResourcesString, ",")
-	}
+	opts.outputNamespaces = splitList(outputNamespacesString)
+	opts.outputResources = splitList(outputResourcesString)
 	return opts, 0, true
+}
+
+// splitList splits a comma-separated flag value, trimming spaces around each
+// item and dropping empty ones, so "default, kube-system" names two namespaces.
+func splitList(value string) []string {
+	var items []string
+	for _, item := range strings.Split(value, ",") {
+		if item = strings.TrimSpace(item); item != "" {
+			items = append(items, item)
+		}
+	}
+	return items
 }
