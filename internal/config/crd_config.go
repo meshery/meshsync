@@ -114,16 +114,15 @@ func WatchMeshsyncCR(ctx context.Context, dyClient dynamic.Interface) (watch.Int
 }
 
 // SameWatchList reports whether two configs carry the same watch-list, i.e. the
-// same whitelist, blacklist, and discovery tier-config. Pipelines and listeners
-// are derived from or unrelated to the watch-list, so they are not compared.
+// same whitelist, blacklist, and discovery tier-config regardless of entry
+// order. Pipelines and listeners are derived from or unrelated to the
+// watch-list, so they are not compared.
 func SameWatchList(a, b *MeshsyncConfig) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return slices.Equal(a.BlackList, b.BlackList) &&
-		slices.EqualFunc(a.WhiteList, b.WhiteList, func(x, y ResourceConfig) bool {
-			return x.Resource == y.Resource && slices.Equal(x.Events, y.Events)
-		}) &&
+	return sameStringSet(a.BlackList, b.BlackList, true) &&
+		sameWhiteList(a.WhiteList, b.WhiteList) &&
 		sameDiscoveryConfig(a.Discovery, b.Discovery)
 }
 
@@ -132,8 +131,64 @@ func sameDiscoveryConfig(a, b *DiscoveryConfig) bool {
 		return a == b
 	}
 	return a.Mode == b.Mode &&
-		slices.Equal(a.EnabledInfra, b.EnabledInfra) &&
-		slices.Equal(a.DisabledInfra, b.DisabledInfra)
+		sameStringSet(a.EnabledInfra, b.EnabledInfra, true) &&
+		sameStringSet(a.DisabledInfra, b.DisabledInfra, true)
+}
+
+func sameWhiteList(a, b []ResourceConfig) bool {
+	ma := whiteListMap(a)
+	mb := whiteListMap(b)
+	if len(ma) != len(mb) {
+		return false
+	}
+	for name, eventsA := range ma {
+		eventsB, ok := mb[name]
+		if !ok || !sameStringMaps(eventsA, eventsB) {
+			return false
+		}
+	}
+	return true
+}
+
+// whiteListMap indexes whitelist entries by trimmed resource name using
+// first-entry-wins semantics to match findWhitelistEntry.
+func whiteListMap(list []ResourceConfig) map[string]map[string]struct{} {
+	indexed := make(map[string]map[string]struct{}, len(list))
+	for _, entry := range list {
+		name := strings.TrimSpace(entry.Resource)
+		if _, exists := indexed[name]; exists {
+			continue
+		}
+		indexed[name] = stringSet(entry.Events, false)
+	}
+	return indexed
+}
+
+func stringSet(values []string, trim bool) map[string]struct{} {
+	set := make(map[string]struct{}, len(values))
+	for _, v := range values {
+		if trim {
+			v = strings.TrimSpace(v)
+		}
+		set[v] = struct{}{}
+	}
+	return set
+}
+
+func sameStringMaps(a, b map[string]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func sameStringSet(a, b []string, trim bool) bool {
+	return sameStringMaps(stringSet(a, trim), stringSet(b, trim))
 }
 
 // tierConfigErrorReporter logs malformed tier-config errors loudly while
@@ -458,8 +513,10 @@ func populatePipelinesFromBlackList(cfg *MeshsyncConfig) {
 func filterBlacklistedPipelines(pipelines PipelineConfigs, blackList []string) PipelineConfigs {
 	result := make(PipelineConfigs, 0)
 	for _, v := range pipelines {
-		if idx := slices.IndexFunc(blackList, func(c string) bool { return c == v.Name }); idx == -1 {
-			v.Events = DefaultEvents
+		if idx := slices.IndexFunc(blackList, func(c string) bool {
+			return strings.TrimSpace(c) == v.Name
+		}); idx == -1 {
+			v.Events = resolvePipelineEvents(nil)
 			result = append(result, v)
 		}
 	}

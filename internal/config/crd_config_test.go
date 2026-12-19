@@ -363,3 +363,32 @@ func TestWhiteListEventsDoNotAliasBackingSlices(t *testing.T) {
 		t.Fatalf("source whitelist Events backing array mutated: got=%v podEvents=%v", got, podEvents)
 	}
 }
+
+// TestBlackListTrimsEntriesAndClonesDefaultEvents verifies that blacklist
+// matching ignores surrounding whitespace (matching whitelist handling) and
+// that resolved pipeline configs never alias the global DefaultEvents slice.
+func TestBlackListTrimsEntriesAndClonesDefaultEvents(t *testing.T) {
+	defaultSnapshot := slices.Clone(DefaultEvents)
+
+	cfg, err := PopulateConfigsFromMap(map[string]string{
+		testBlacklistKey: `[" namespaces.v1. ", "  pods.v1.  "]`,
+	})
+	if err != nil {
+		t.Fatalf("PopulateConfigsFromMap returned unexpected error: %v", err)
+	}
+
+	if _, found := pipelineByName(cfg.Pipelines[GlobalResourceKey], testNamespacesPipeline); found {
+		t.Fatalf("trimmed blacklist entry failed to exclude %s", testNamespacesPipeline)
+	}
+	if _, found := pipelineByName(cfg.Pipelines[LocalResourceKey], testPodsPipeline); found {
+		t.Fatalf("trimmed blacklist entry failed to exclude %s", testPodsPipeline)
+	}
+
+	if len(cfg.Pipelines[LocalResourceKey]) == 0 {
+		t.Fatal("expected remaining local pipelines after blacklist filtering")
+	}
+	cfg.Pipelines[LocalResourceKey][0].Events[0] = "MUTATED"
+	if !reflect.DeepEqual(DefaultEvents, defaultSnapshot) {
+		t.Fatalf("DefaultEvents mutated to %v, want %v", DefaultEvents, defaultSnapshot)
+	}
+}
