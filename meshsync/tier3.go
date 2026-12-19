@@ -82,8 +82,8 @@ func (h *Handler) infraSignatures() []infra.InfraSignature {
 // it tears down any active Tier-3 pipelines and acts as a no-op otherwise.
 func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig, stores map[string]cache.Store) {
 	if discoveryCfg == nil || discoveryCfg.Mode != config.DiscoveryModeTiered {
-		h.ShutdownTier3Pipelines()
 		h.reconcileDelegatedInfra(nil)
+		h.ShutdownTier3Pipelines()
 		return
 	}
 
@@ -115,6 +115,8 @@ func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig
 type delegatedBrokerEvent struct {
 	eventType broker.EventType
 	infra     infra.DetectedInfra
+	hasPrev   bool
+	prev      infra.DetectedInfra
 }
 
 func (h *Handler) reconcileDelegatedInfra(delegated map[string]infra.DetectedInfra) {
@@ -126,7 +128,12 @@ func (h *Handler) reconcileDelegatedInfra(delegated map[string]infra.DetectedInf
 	for name, prev := range h.tier3Delegated {
 		if _, keep := delegated[name]; !keep {
 			delete(h.tier3Delegated, name)
-			events = append(events, delegatedBrokerEvent{eventType: broker.Delete, infra: prev})
+			events = append(events, delegatedBrokerEvent{
+				eventType: broker.Delete,
+				infra:     prev,
+				hasPrev:   true,
+				prev:      prev,
+			})
 		}
 	}
 	for name, cur := range delegated {
@@ -139,19 +146,50 @@ func (h *Handler) reconcileDelegatedInfra(delegated map[string]infra.DetectedInf
 		if exists {
 			evType = broker.Update
 		}
-		events = append(events, delegatedBrokerEvent{eventType: evType, infra: cur})
+		events = append(events, delegatedBrokerEvent{
+			eventType: evType,
+			infra:     cur,
+			hasPrev:   exists,
+			prev:      prev,
+		})
 	}
 	h.tier3Mu.Unlock()
 
 	for _, ev := range events {
-		h.publishDelegatedInfra(ev.eventType, ev.infra)
+		if err := h.publishDelegatedInfra(ev.eventType, ev.infra); err != nil {
+			h.rollbackDelegatedInfra(ev)
+		}
 	}
 }
 
-func (h *Handler) publishDelegatedInfra(eventType broker.EventType, d infra.DetectedInfra) {
+func (h *Handler) rollbackDelegatedInfra(ev delegatedBrokerEvent) {
+	h.tier3Mu.Lock()
+	defer h.tier3Mu.Unlock()
+	if h.tier3Delegated == nil {
+		return
+	}
+	name := ev.infra.Name
+	cur, exists := h.tier3Delegated[name]
+	if ev.eventType == broker.Delete {
+		if !exists {
+			h.tier3Delegated[name] = cloneDetectedInfra(ev.prev)
+		}
+		return
+	}
+	if !exists || !equalDetectedInfra(cur, ev.infra) {
+		return
+	}
+	if ev.hasPrev {
+		h.tier3Delegated[name] = cloneDetectedInfra(ev.prev)
+	} else {
+		delete(h.tier3Delegated, name)
+	}
+}
+
+func (h *Handler) publishDelegatedInfra(eventType broker.EventType, d infra.DetectedInfra) error {
 	if h.Broker == nil {
 		h.logDebugf("Tier-3 delegated infra publish skipped for %q (%s): broker is nil", d.Name, eventType)
-		return
+		return nil
 	}
 	msg := &broker.Message{
 		ObjectType: broker.InfraDetected,
@@ -165,7 +203,9 @@ func (h *Handler) publishDelegatedInfra(eventType broker.EventType, d infra.Dete
 	}
 	if err := h.Broker.Publish(config.DefaultInfraDetectedSubject, msg); err != nil {
 		h.logWarnf("Tier-3 delegated infra publish failed for %q (%s): %v", d.Name, eventType, err)
+		return err
 	}
+	return nil
 }
 
 func cloneDetectedInfra(d infra.DetectedInfra) infra.DetectedInfra {
@@ -333,8 +373,10 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 }
 
 // ShutdownTier3Pipelines stops every running Tier-3 pipeline, clears the active
-// manager and delegated-infra state, and waits for all Tier-3 goroutines to
-// exit. It is safe to call multiple times.
+// manager registry, and waits for all Tier-3 goroutines to exit. Delegated
+// infra history (tier3Delegated) is preserved across informer-factory restarts
+// so steady-state resyncs do not emit duplicate Add events. It is safe to call
+// multiple times.
 func (h *Handler) ShutdownTier3Pipelines() {
 	h.tier3Mu.Lock()
 	for name, mgr := range h.tier3Managers {
@@ -342,7 +384,6 @@ func (h *Handler) ShutdownTier3Pipelines() {
 		mgr.stop()
 		delete(h.tier3Managers, name)
 	}
-	clear(h.tier3Delegated)
 	h.tier3Mu.Unlock()
 
 	h.tier3Wg.Wait()

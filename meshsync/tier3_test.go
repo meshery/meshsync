@@ -45,6 +45,7 @@ const (
 	testPromPlural     = "prometheuses"
 	testPromVersion    = "v1"
 	testIstioVSName    = "virtualservices.v1beta1.networking.istio.io"
+	testIstioGWName    = "gateways.v1beta1.networking.istio.io"
 )
 
 func newTestCRDStore(t *testing.T, crds ...struct {
@@ -530,7 +531,7 @@ func TestTier3_RestartManagerWhenMatchedCRDsChange(t *testing.T) {
 		gotNames = append(gotNames, entry.Name)
 	}
 	assert.Equal(t, []string{
-		"gateways.v1beta1.networking.istio.io",
+		testIstioGWName,
 		testIstioVSName,
 	}, gotNames)
 
@@ -658,19 +659,33 @@ type publishedBrokerMsg struct {
 
 type mockTier3Broker struct {
 	broker.Handler
-	mu      sync.Mutex
-	msgs    []publishedBrokerMsg
-	nextErr error
+	mu       sync.Mutex
+	msgs     []publishedBrokerMsg
+	attempts int
+	nextErr  error
 }
 
 func (m *mockTier3Broker) Publish(subject string, msg *broker.Message) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.attempts++
 	if m.nextErr != nil {
 		return m.nextErr
 	}
 	m.msgs = append(m.msgs, publishedBrokerMsg{subject: subject, msg: msg})
 	return nil
+}
+
+func (m *mockTier3Broker) attemptCount() int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.attempts
+}
+
+func (m *mockTier3Broker) setNextErr(err error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.nextErr = err
 }
 
 func (m *mockTier3Broker) snapshot() []publishedBrokerMsg {
@@ -689,7 +704,7 @@ func TestTier3_DelegatedInfraPublishesOnceAndTracksTransitions(t *testing.T) {
 	h.tier3Signatures = []infra.InfraSignature{
 		{
 			Name:              infra.InfraIstio,
-			IndicatorCRDs:     []string{testIstioVSName, "gateways.v1beta1.networking.istio.io"},
+			IndicatorCRDs:     []string{testIstioVSName, testIstioGWName},
 			Tier3ResourceKey:  infra.InfraIstio,
 			DelegateToAdapter: true,
 		},
@@ -736,7 +751,13 @@ func TestTier3_DelegatedInfraPublishesOnceAndTracksTransitions(t *testing.T) {
 	assert.Equal(t, broker.Update, msgs[1].msg.EventType)
 	updPayload, ok := msgs[1].msg.Object.(*broker.DetectedInfraPayload)
 	require.True(t, ok)
-	assert.Equal(t, []string{"gateways.v1beta1.networking.istio.io", testIstioVSName}, updPayload.MatchedCRDs)
+	assert.Equal(t, []string{testIstioGWName, testIstioVSName}, updPayload.MatchedCRDs)
+
+	// Preserving delegated history across ShutdownTier3Pipelines (as called by
+	// restartDiscovery) must not re-emit Add on steady-state resync.
+	h.ShutdownTier3Pipelines()
+	h.runInfraDetectionAndTier3(cfg, expandedStores)
+	assert.Len(t, br.snapshot(), 2)
 
 	// Disabling or undetecting publishes Delete once.
 	h.runInfraDetectionAndTier3(&config.DiscoveryConfig{
@@ -759,8 +780,7 @@ func TestTier3_DelegatedInfraPublishesOnceAndTracksTransitions(t *testing.T) {
 }
 
 func TestTier3_DelegatedInfraNilBrokerOrPublishErrorIsNonFatal(t *testing.T) {
-	h, _ := newTier3TestHandler(t)
-	h.tier3Signatures = []infra.InfraSignature{
+	sig := []infra.InfraSignature{
 		{
 			Name:              infra.InfraIstio,
 			IndicatorCRDs:     []string{testIstioVSName},
@@ -775,12 +795,28 @@ func TestTier3_DelegatedInfraNilBrokerOrPublishErrorIsNonFatal(t *testing.T) {
 	}
 	cfg := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
 
-	// Nil broker must not panic.
-	h.runInfraDetectionAndTier3(cfg, stores)
+	// Nil broker must log and return without panicking.
+	nilHandler, _ := newTier3TestHandler(t)
+	nilHandler.tier3Signatures = sig
+	nilHandler.runInfraDetectionAndTier3(cfg, stores)
 
-	// Broker publish error must be non-fatal and not panic.
-	h.Broker = &mockTier3Broker{
+	// Failing Publish must actually reach Broker.Publish, log without blocking,
+	// and roll back pending state so a later resync retries and succeeds.
+	errHandler, _ := newTier3TestHandler(t)
+	errHandler.tier3Signatures = sig
+	br := &mockTier3Broker{
 		nextErr: meshkiterrors.New("TEST", meshkiterrors.Alert, []string{"publish failed"}, nil, nil, nil),
 	}
-	h.runInfraDetectionAndTier3(&config.DiscoveryConfig{Mode: config.DiscoveryModeWhitelistBlacklist}, stores)
+	errHandler.Broker = br
+	errHandler.runInfraDetectionAndTier3(cfg, stores)
+	assert.Equal(t, 1, br.attemptCount(), "expected Broker.Publish to be attempted")
+	assert.Empty(t, br.snapshot())
+
+	// Clear error and resync: rolled-back Add must be retried and succeed.
+	br.setNextErr(nil)
+	errHandler.runInfraDetectionAndTier3(cfg, stores)
+	assert.Equal(t, 2, br.attemptCount())
+	msgs := br.snapshot()
+	require.Len(t, msgs, 1)
+	assert.Equal(t, broker.Add, msgs[0].msg.EventType)
 }
