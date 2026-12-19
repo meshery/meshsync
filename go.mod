@@ -7,7 +7,7 @@ go 1.27.5
 require (
 	github.com/go-logr/logr v1.4.4
 	github.com/google/uuid v1.6.0
-	github.com/meshery/meshkit v1.0.32
+	github.com/meshery/meshkit v1.0.34-0.20261218173502-717cfe1ef266
 	github.com/nats-io/nats.go v1.47.0
 	github.com/sirupsen/logrus v1.9.4
 	github.com/spf13/viper v1.21.0
@@ -123,7 +123,7 @@ require (
 	github.com/mattn/go-isatty v0.0.20 // indirect
 	github.com/mattn/go-runewidth v0.0.19 // indirect
 	github.com/mattn/go-sqlite3 v1.14.32 // indirect
-	github.com/meshery/schemas v1.3.120 // indirect
+	github.com/meshery/schemas v1.3.141-0.20261206071228-a7282bd5ab87 // indirect
 	github.com/mitchellh/copystructure v1.2.0 // indirect
 	github.com/mitchellh/go-wordwrap v1.0.1 // indirect
 	github.com/mitchellh/reflectwalk v1.0.2 // indirect

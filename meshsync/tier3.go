@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/internal/pipeline"
@@ -81,18 +82,26 @@ func (h *Handler) infraSignatures() []infra.InfraSignature {
 // it tears down any active Tier-3 pipelines and acts as a no-op otherwise.
 func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig, stores map[string]cache.Store) {
 	if discoveryCfg == nil || discoveryCfg.Mode != config.DiscoveryModeTiered {
+		h.reconcileDelegatedInfra(nil)
 		h.ShutdownTier3Pipelines()
 		return
 	}
 
 	detected := infra.Detect(stores, h.infraSignatures())
 	desired := make(map[string]infra.DetectedInfra, len(detected))
+	delegated := make(map[string]infra.DetectedInfra)
 	for _, d := range detected {
-		if d.DelegateToAdapter || !discoveryCfg.IsInfraEnabled(d.Name) {
+		if !discoveryCfg.IsInfraEnabled(d.Name) {
+			continue
+		}
+		if d.DelegateToAdapter {
+			delegated[d.Name] = d
 			continue
 		}
 		desired[d.Name] = d
 	}
+
+	h.reconcileDelegatedInfra(delegated)
 
 	pipelineConfigs, err := h.loadPipelineConfigs()
 	if err != nil {
@@ -101,6 +110,128 @@ func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig
 	}
 
 	h.reconcileTier3Managers(desired, pipelineConfigs)
+}
+
+type delegatedBrokerEvent struct {
+	eventType broker.EventType
+	infra     infra.DetectedInfra
+	hasPrev   bool
+	prev      infra.DetectedInfra
+}
+
+func (h *Handler) reconcileDelegatedInfra(delegated map[string]infra.DetectedInfra) {
+	if h.Broker == nil {
+		if len(delegated) > 0 {
+			h.logDebugf("Tier-3 delegated infra publish skipped: broker is nil")
+		}
+		return
+	}
+
+	events := h.computeDelegatedEvents(delegated)
+	for _, ev := range events {
+		if err := h.publishDelegatedInfra(ev.eventType, ev.infra); err != nil {
+			h.rollbackDelegatedInfra(ev)
+		}
+	}
+}
+
+func (h *Handler) computeDelegatedEvents(delegated map[string]infra.DetectedInfra) []delegatedBrokerEvent {
+	h.tier3Mu.Lock()
+	defer h.tier3Mu.Unlock()
+	if h.tier3Delegated == nil {
+		h.tier3Delegated = make(map[string]infra.DetectedInfra)
+	}
+	var events []delegatedBrokerEvent
+	for name, prev := range h.tier3Delegated {
+		if _, keep := delegated[name]; !keep {
+			delete(h.tier3Delegated, name)
+			events = append(events, delegatedBrokerEvent{
+				eventType: broker.Delete,
+				infra:     prev,
+				hasPrev:   true,
+				prev:      prev,
+			})
+		}
+	}
+	for name, cur := range delegated {
+		prev, exists := h.tier3Delegated[name]
+		if exists && equalDetectedInfra(prev, cur) {
+			continue
+		}
+		h.tier3Delegated[name] = cloneDetectedInfra(cur)
+		evType := broker.Add
+		if exists {
+			evType = broker.Update
+		}
+		events = append(events, delegatedBrokerEvent{
+			eventType: evType,
+			infra:     cur,
+			hasPrev:   exists,
+			prev:      prev,
+		})
+	}
+	return events
+}
+
+func (h *Handler) rollbackDelegatedInfra(ev delegatedBrokerEvent) {
+	h.tier3Mu.Lock()
+	defer h.tier3Mu.Unlock()
+	if h.tier3Delegated == nil {
+		return
+	}
+	name := ev.infra.Name
+	cur, exists := h.tier3Delegated[name]
+	if ev.eventType == broker.Delete {
+		if !exists {
+			h.tier3Delegated[name] = cloneDetectedInfra(ev.prev)
+		}
+		return
+	}
+	if !exists || !equalDetectedInfra(cur, ev.infra) {
+		return
+	}
+	if ev.hasPrev {
+		h.tier3Delegated[name] = cloneDetectedInfra(ev.prev)
+	} else {
+		delete(h.tier3Delegated, name)
+	}
+}
+
+func (h *Handler) publishDelegatedInfra(eventType broker.EventType, d infra.DetectedInfra) error {
+	if h.Broker == nil {
+		h.logDebugf("Tier-3 delegated infra publish skipped for %q (%s): broker is nil", d.Name, eventType)
+		return nil
+	}
+	msg := &broker.Message{
+		ObjectType: broker.InfraDetected,
+		EventType:  eventType,
+		Object: &broker.DetectedInfraPayload{
+			Name:          d.Name,
+			MatchedCRDs:   slices.Clone(d.MatchedCRDs),
+			MatchedLabels: slices.Clone(d.MatchedLabelPairs),
+			ClusterID:     h.clusterID,
+		},
+	}
+	if err := h.Broker.Publish(config.DefaultInfraDetectedSubject, msg); err != nil {
+		h.logWarnf("Tier-3 delegated infra publish failed for %q (%s): %v", d.Name, eventType, err)
+		return err
+	}
+	return nil
+}
+
+func cloneDetectedInfra(d infra.DetectedInfra) infra.DetectedInfra {
+	d.MatchedCRDs = slices.Clone(d.MatchedCRDs)
+	d.MatchedLabelPairs = slices.Clone(d.MatchedLabelPairs)
+	return d
+}
+
+func equalDetectedInfra(a, b infra.DetectedInfra) bool {
+	return a.Name == b.Name &&
+		a.MatchedLabels == b.MatchedLabels &&
+		a.Tier3ResourceKey == b.Tier3ResourceKey &&
+		a.DelegateToAdapter == b.DelegateToAdapter &&
+		slices.Equal(a.MatchedCRDs, b.MatchedCRDs) &&
+		slices.Equal(a.MatchedLabelPairs, b.MatchedLabelPairs)
 }
 
 func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra, pipelineConfigs map[string]config.PipelineConfigs) {
@@ -253,8 +384,10 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 }
 
 // ShutdownTier3Pipelines stops every running Tier-3 pipeline, clears the active
-// manager registry, and waits for all Tier-3 goroutines to exit. It is safe to
-// call multiple times.
+// manager registry, and waits for all Tier-3 goroutines to exit. Delegated
+// infra history (tier3Delegated) is preserved across informer-factory restarts
+// so steady-state resyncs do not emit duplicate Add events. It is safe to call
+// multiple times.
 func (h *Handler) ShutdownTier3Pipelines() {
 	h.tier3Mu.Lock()
 	for name, mgr := range h.tier3Managers {
