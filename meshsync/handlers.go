@@ -455,8 +455,25 @@ func (h *Handler) listStoreObjects() []model.KubernetesResource {
 	objects := make([]interface{}, 0)
 	h.storesMu.RLock()
 	stores := make([]cache.Store, 0, len(h.stores))
-	for _, v := range h.stores {
+	seen := make(map[string]struct{}, len(h.stores))
+	for k, v := range h.stores {
+		if v == nil {
+			continue
+		}
 		stores = append(stores, v)
+		seen[k] = struct{}{}
+	}
+	for _, infraStores := range h.tier3Stores {
+		for k, v := range infraStores {
+			if v == nil {
+				continue
+			}
+			if _, exists := seen[k]; exists {
+				continue
+			}
+			seen[k] = struct{}{}
+			stores = append(stores, v)
+		}
 	}
 	h.storesMu.RUnlock()
 	for _, v := range stores {

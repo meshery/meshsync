@@ -24,8 +24,10 @@ import (
 	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/logger"
 	"github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/discovery"
 	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/internal/pipeline"
+	"github.com/meshery/meshsync/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -825,4 +827,157 @@ func TestTier3_DelegatedInfraNilBrokerOrPublishErrorIsNonFatal(t *testing.T) {
 	msgs := br.snapshot()
 	require.Len(t, msgs, 1)
 	assert.Equal(t, broker.Add, msgs[0].msg.EventType)
+}
+
+func newTier3SnapshotTestHandler(t *testing.T, objects ...runtime.Object) (*Handler, map[string]cache.Store) {
+	t.Helper()
+
+	log, err := logger.New("meshsync-tier3-snapshot-test", logger.Options{})
+	require.NoError(t, err)
+
+	vsGVR := schema.GroupVersionResource{
+		Group:    testIstioGroup,
+		Version:  testIstioVSVersion,
+		Resource: testIstioVSPlural,
+	}
+	scheme := runtime.NewScheme()
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
+		vsGVR: "VirtualServiceList",
+	}, objects...)
+	inf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynClient, 0, "", nil)
+
+	h, _ := newTier3TestHandler(t)
+	h.Log = log
+	h.informer = inf
+	h.tier3Starter = nil
+	h.SetEmitFunc(discovery.EmitFunc(func(_ model.DiscoveredResource, _ broker.EventType, _ config.PipelineConfig) error {
+		return nil
+	}))
+	h.setStores(map[string]cache.Store{})
+
+	crdStores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+		),
+	}
+	return h, crdStores
+}
+
+func newTestVirtualService(name, namespace string) *unstructured.Unstructured {
+	return &unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "networking.istio.io/v1beta1",
+			"kind":       "VirtualService",
+			"metadata": map[string]any{
+				"name":      name,
+				"namespace": namespace,
+			},
+		},
+	}
+}
+
+func snapshotNames(objs []model.KubernetesResource) []string {
+	names := make([]string, 0, len(objs))
+	for _, obj := range objs {
+		if obj.KubernetesResourceMeta != nil {
+			names = append(names, obj.KubernetesResourceMeta.Name)
+		}
+	}
+	return names
+}
+
+func TestTier3_SnapshotIncludesTier3AndHonorsNamespaceFilter(t *testing.T) {
+	h, crdStores := newTier3SnapshotTestHandler(
+		t,
+		newTestVirtualService("reviews-vs", "default"),
+		newTestVirtualService("hidden-vs", "ignored-ns"),
+	)
+	h.outputFiltration = config.OutputFiltrationContainer{
+		NamespaceSet: config.NewOutputNamespaceSet("default"),
+	}
+
+	h.runInfraDetectionAndTier3(&config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}, crdStores)
+
+	require.Eventually(t, func() bool {
+		return len(h.listStoreObjects()) == 1
+	}, testWaitTimeout, 20*time.Millisecond)
+	assert.Equal(t, []string{"reviews-vs"}, snapshotNames(h.listStoreObjects()))
+
+	// Primary store replacement must not wipe active Tier-3 stores.
+	h.setStores(map[string]cache.Store{})
+	assert.Equal(t, []string{"reviews-vs"}, snapshotNames(h.listStoreObjects()))
+
+	// Duplicate keys across primary and Tier-3 stores must not double-count objects.
+	h.tier3Mu.Lock()
+	h.storesMu.RLock()
+	istioStore := h.tier3Stores[infra.InfraIstio][testIstioVSName]
+	h.storesMu.RUnlock()
+	h.tier3Mu.Unlock()
+	require.NotNil(t, istioStore)
+
+	h.setStores(map[string]cache.Store{testIstioVSName: istioStore})
+	assert.Equal(t, []string{"reviews-vs"}, snapshotNames(h.listStoreObjects()))
+}
+
+func TestTier3_SnapshotPrunesOnDisableShutdownAndIgnoresStaleGoroutines(t *testing.T) {
+	h, crdStores := newTier3SnapshotTestHandler(t, newTestVirtualService("reviews-vs", "default"))
+	cfg := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
+
+	h.runInfraDetectionAndTier3(cfg, crdStores)
+	require.Eventually(t, func() bool {
+		return len(h.listStoreObjects()) == 1
+	}, testWaitTimeout, 20*time.Millisecond)
+
+	// Disabling/removing infra must immediately drop its snapshot stores.
+	h.runInfraDetectionAndTier3(cfg, map[string]cache.Store{})
+	assert.Empty(t, h.listStoreObjects())
+
+	// Re-enabling restores Tier-3 snapshot coverage; ShutdownTier3Pipelines clears it.
+	h.runInfraDetectionAndTier3(cfg, crdStores)
+	require.Eventually(t, func() bool {
+		return len(h.listStoreObjects()) == 1
+	}, testWaitTimeout, 20*time.Millisecond)
+
+	h.ShutdownTier3Pipelines()
+	assert.Empty(t, h.listStoreObjects())
+
+	// A pipeline completing with an already-closed stopCh must not re-insert stale stores.
+	closedCh := make(chan struct{})
+	close(closedCh)
+	scoped := map[string]config.PipelineConfigs{
+		config.LocalResourceKey: {
+			{Name: testIstioVSName, Events: config.DefaultEvents, Tier: config.Tier3},
+		},
+	}
+	h.runTier3Pipeline(infra.InfraIstio, scoped, closedCh)
+	assert.Empty(t, h.listStoreObjects())
+}
+
+func TestTier3_SnapshotConcurrentReconcileAndShutdownNoRace(t *testing.T) {
+	h, crdStores := newTier3SnapshotTestHandler(t, newTestVirtualService("reviews-vs", "default"))
+	cfg := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				h.runInfraDetectionAndTier3(cfg, crdStores)
+				_ = h.listStoreObjects()
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 10; j++ {
+			_ = h.listStoreObjects()
+			h.ShutdownTier3Pipelines()
+		}
+	}()
+	wg.Wait()
+
+	h.ShutdownTier3Pipelines()
+	assert.Empty(t, h.listStoreObjects())
 }
