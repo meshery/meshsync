@@ -126,7 +126,18 @@ func (h *Handler) reconcileDelegatedInfra(delegated map[string]infra.DetectedInf
 		}
 		return
 	}
+
+	events := h.computeDelegatedEvents(delegated)
+	for _, ev := range events {
+		if err := h.publishDelegatedInfra(ev.eventType, ev.infra); err != nil {
+			h.rollbackDelegatedInfra(ev)
+		}
+	}
+}
+
+func (h *Handler) computeDelegatedEvents(delegated map[string]infra.DetectedInfra) []delegatedBrokerEvent {
 	h.tier3Mu.Lock()
+	defer h.tier3Mu.Unlock()
 	if h.tier3Delegated == nil {
 		h.tier3Delegated = make(map[string]infra.DetectedInfra)
 	}
@@ -159,13 +170,7 @@ func (h *Handler) reconcileDelegatedInfra(delegated map[string]infra.DetectedInf
 			prev:      prev,
 		})
 	}
-	h.tier3Mu.Unlock()
-
-	for _, ev := range events {
-		if err := h.publishDelegatedInfra(ev.eventType, ev.infra); err != nil {
-			h.rollbackDelegatedInfra(ev)
-		}
-	}
+	return events
 }
 
 func (h *Handler) rollbackDelegatedInfra(ev delegatedBrokerEvent) {
