@@ -9,13 +9,21 @@ import (
 	"time"
 
 	"github.com/meshery/meshkit/broker"
+	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 const (
-	testServiceKind = "Service"
-	testClusterID   = "cluster-1"
-	testClusterIP   = "10.96.0.10"
+	testServiceKind         = "Service"
+	testClusterID           = "cluster-1"
+	testClusterIP           = "10.96.0.10"
+	k8sKeyClusterIP         = "clusterIP"
+	k8sKeyPorts             = "ports"
+	k8sKeyPort              = "port"
+	k8sKeyProtocol          = "protocol"
+	k8sKeyProtocolTCP       = "TCP"
+	k8sPortNameHTTP         = "http"
+	k8sServiceTypeClusterIP = "ClusterIP"
 )
 
 func serviceURLs(t *testing.T, kr KubernetesResource) []string {
@@ -64,10 +72,10 @@ func TestParseListServiceUnreachableLoadBalancerKeepsCapabilities(t *testing.T) 
 			k8sKeyUID:       "svc-uid-1",
 		},
 		k8sKeySpec: map[string]interface{}{
-			k8sKeyType:  "LoadBalancer",
-			"clusterIP": testClusterIP,
-			"ports": []interface{}{
-				map[string]interface{}{k8sKeyName: "http", "port": port, "nodePort": int64(30080), "protocol": "TCP"},
+			k8sKeyType:      "LoadBalancer",
+			k8sKeyClusterIP: testClusterIP,
+			k8sKeyPorts: []interface{}{
+				map[string]interface{}{k8sKeyName: k8sPortNameHTTP, k8sKeyPort: port, "nodePort": int64(30080), k8sKeyProtocol: k8sKeyProtocolTCP},
 			},
 		},
 		k8sKeyStatus: map[string]interface{}{
@@ -218,10 +226,10 @@ func TestParseListServiceEdgeCases(t *testing.T) {
 		{
 			name: "NodePort does not synthesize localhost external URL",
 			spec: map[string]interface{}{
-				k8sKeyType:  "NodePort",
-				"clusterIP": "10.96.0.20",
-				"ports": []interface{}{
-					map[string]interface{}{k8sKeyName: "http", "port": int64(80), "nodePort": int64(30080), "protocol": "TCP"},
+				k8sKeyType:      "NodePort",
+				k8sKeyClusterIP: "10.96.0.20",
+				k8sKeyPorts: []interface{}{
+					map[string]interface{}{k8sKeyName: k8sPortNameHTTP, k8sKeyPort: int64(80), "nodePort": int64(30080), k8sKeyProtocol: k8sKeyProtocolTCP},
 				},
 			},
 			wantURLs: []string{"http://10.96.0.20:80"},
@@ -229,8 +237,8 @@ func TestParseListServiceEdgeCases(t *testing.T) {
 		{
 			name: "portless ClusterIP service emits empty urls",
 			spec: map[string]interface{}{
-				k8sKeyType:  "ClusterIP",
-				"clusterIP": "10.96.0.30",
+				k8sKeyType:      k8sServiceTypeClusterIP,
+				k8sKeyClusterIP: "10.96.0.30",
 			},
 			wantURLs: []string{},
 		},
@@ -247,11 +255,35 @@ func TestParseListServiceEdgeCases(t *testing.T) {
 			spec: map[string]interface{}{
 				k8sKeyType:     "ExternalName",
 				"externalName": "db.example.com",
-				"ports": []interface{}{
-					map[string]interface{}{k8sKeyName: "pg", "port": int64(5432), "protocol": "TCP"},
+				k8sKeyPorts: []interface{}{
+					map[string]interface{}{k8sKeyName: "pg", k8sKeyPort: int64(5432), k8sKeyProtocol: k8sKeyProtocolTCP},
 				},
 			},
 			wantURLs: []string{"http://db.example.com:5432"},
+		},
+		{
+			name: "multi-port service selects last positive port matching GetEndpoint",
+			spec: map[string]interface{}{
+				k8sKeyType:      k8sServiceTypeClusterIP,
+				k8sKeyClusterIP: testClusterIP,
+				k8sKeyPorts: []interface{}{
+					map[string]interface{}{k8sKeyName: k8sPortNameHTTP, k8sKeyPort: int64(80), k8sKeyProtocol: k8sKeyProtocolTCP},
+					map[string]interface{}{k8sKeyName: "alt", k8sKeyPort: int64(8080), k8sKeyProtocol: k8sKeyProtocolTCP},
+				},
+			},
+			wantURLs: []string{"http://" + testClusterIP + ":8080"},
+		},
+		{
+			name: "multi-port service skips trailing non-positive port",
+			spec: map[string]interface{}{
+				k8sKeyType:      k8sServiceTypeClusterIP,
+				k8sKeyClusterIP: testClusterIP,
+				k8sKeyPorts: []interface{}{
+					map[string]interface{}{k8sKeyName: k8sPortNameHTTP, k8sKeyPort: int64(80), k8sKeyProtocol: k8sKeyProtocolTCP},
+					map[string]interface{}{k8sKeyName: "zero", k8sKeyPort: int64(0), k8sKeyProtocol: k8sKeyProtocolTCP},
+				},
+			},
+			wantURLs: []string{"http://" + testClusterIP + ":80"},
 		},
 	}
 
@@ -303,10 +335,10 @@ func TestParseListReachableLoadBalancerIncludesExternalAndInternalURLs(t *testin
 			k8sKeyUID:       "svc-lb-reachable",
 		},
 		k8sKeySpec: map[string]interface{}{
-			k8sKeyType:  "LoadBalancer",
-			"clusterIP": testClusterIP,
-			"ports": []interface{}{
-				map[string]interface{}{k8sKeyName: "http", "port": port, "protocol": "TCP"},
+			k8sKeyType:      "LoadBalancer",
+			k8sKeyClusterIP: testClusterIP,
+			k8sKeyPorts: []interface{}{
+				map[string]interface{}{k8sKeyName: k8sPortNameHTTP, k8sKeyPort: port, k8sKeyProtocol: k8sKeyProtocolTCP},
 			},
 		},
 		k8sKeyStatus: map[string]interface{}{
@@ -359,5 +391,37 @@ func TestK8SServiceProcessSlowLoadBalancerProbeIsBounded(t *testing.T) {
 	want := []string{"http://10.96.0.10:80"}
 	if !slices.Equal(urls, want) {
 		t.Fatalf("capabilities.urls = %v, want %v", urls, want)
+	}
+}
+
+func TestLoadBalancerHostRejectsPendingSentinels(t *testing.T) {
+	tests := []struct {
+		name    string
+		ingress v1.LoadBalancerIngress
+		wantOK  bool
+		want    string
+	}{
+		{name: "pending IP", ingress: v1.LoadBalancerIngress{IP: pendingIngressSentinel}, wantOK: false},
+		{name: "pending Hostname", ingress: v1.LoadBalancerIngress{Hostname: pendingIngressSentinel}, wantOK: false},
+		{name: "pending Hostname mixed case", ingress: v1.LoadBalancerIngress{Hostname: "<Pending>"}, wantOK: false},
+		{name: "clusterIP echoed as ingress IP", ingress: v1.LoadBalancerIngress{IP: testClusterIP}, wantOK: false},
+		{name: "valid hostname", ingress: v1.LoadBalancerIngress{Hostname: "lb.example.com"}, wantOK: true, want: "lb.example.com"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &v1.Service{
+				Spec: v1.ServiceSpec{ClusterIP: testClusterIP},
+				Status: v1.ServiceStatus{
+					LoadBalancer: v1.LoadBalancerStatus{
+						Ingress: []v1.LoadBalancerIngress{tc.ingress},
+					},
+				},
+			}
+			got, ok := loadBalancerHost(svc)
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("loadBalancerHost(%+v) = (%q, %v), want (%q, %v)", tc.ingress, got, ok, tc.want, tc.wantOK)
+			}
+		})
 	}
 }

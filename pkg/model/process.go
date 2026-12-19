@@ -18,7 +18,10 @@ import (
 // defaultServiceProbeTimeout bounds external LoadBalancer reachability checks
 // so unreachable addresses do not stall the informer or request-listener hot
 // paths for MeshKit's 5s default TcpCheck timeout per service.
-const defaultServiceProbeTimeout = 300 * time.Millisecond
+const (
+	defaultServiceProbeTimeout = 300 * time.Millisecond
+	pendingIngressSentinel     = "<pending>"
+)
 
 type K8SService struct {
 	probeTimeout time.Duration
@@ -41,6 +44,9 @@ func (s *K8SService) Process(data []byte, k8sresource *KubernetesResource, evtyp
 }
 
 func (s *K8SService) extractServiceURLs(ctx context.Context, svc *v1.Service) []string {
+	// Match MeshKit's GetEndpoint behavior with an empty PortSelector: iterate
+	// through all ports so the final port wins, while skipping non-positive
+	// entries so a trailing invalid port cannot drop an earlier valid one.
 	var clusterPort int32
 	for _, port := range svc.Spec.Ports {
 		if port.Port > 0 {
@@ -69,13 +75,13 @@ func loadBalancerHost(svc *v1.Service) (string, bool) {
 	ing := svc.Status.LoadBalancer.Ingress[0]
 	ip := strings.TrimSpace(ing.IP)
 	if ip != "" {
-		if ip == "<pending>" || ip == strings.TrimSpace(svc.Spec.ClusterIP) {
+		if strings.EqualFold(ip, pendingIngressSentinel) || ip == strings.TrimSpace(svc.Spec.ClusterIP) {
 			return "", false
 		}
 		return ip, true
 	}
 	host := strings.TrimSpace(ing.Hostname)
-	if host == "" {
+	if host == "" || strings.EqualFold(host, pendingIngressSentinel) {
 		return "", false
 	}
 	return host, true

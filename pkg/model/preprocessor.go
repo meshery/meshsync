@@ -17,11 +17,8 @@ func GetProcessorInstance(kind string) ProcessFunc {
 // colliding Kind names (for example serving.knative.dev/v1 Service) from being
 // processed as core v1 objects.
 func GetProcessorInstanceForResource(apiVersion, kind string) ProcessFunc {
-	switch kind {
-	case "Service":
-		if apiVersion == "" || apiVersion == "v1" {
-			return &K8SService{}
-		}
+	if kind == "Service" && (apiVersion == "" || apiVersion == "v1") {
+		return &K8SService{}
 	}
 	return nil
 }
