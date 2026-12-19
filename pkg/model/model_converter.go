@@ -206,7 +206,7 @@ func ParseList(
 		Kind:       object.GetKind(),
 	}
 
-	processorInstance := GetProcessorInstance(result.Kind)
+	processorInstance := GetProcessorInstanceForResource(result.APIVersion, result.Kind)
 	redactSecrets := result.Kind == secretKind && redactSecretsEnabled()
 	if metaMap, ok := object.Object["metadata"].(map[string]interface{}); ok && metaMap != nil {
 		creationTS, _ := metaMap["creationTimestamp"].(string)
