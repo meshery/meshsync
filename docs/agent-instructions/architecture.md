@@ -98,7 +98,7 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 ## Model (`pkg/model`)
 
 - `model.KubernetesResource` (plus `KubernetesResourceObjectMeta`, `KubernetesResourceSpec`, `KubernetesResourceStatus`, `KubernetesKeyValue`) is MeshSync's canonical wire/DB shape - a local Go/GORM struct, not generated from `github.com/meshery/schemas`. See [naming conventions](naming-conventions.md) for the casing implications.
-- `model_converter.go` / `preprocessor.go` convert a raw `unstructured.Unstructured` informer object into this model; `exec.go` / `log.go` / `process.go` handle exec-stream and log-stream requests routed in over the broker (see `meshsync/exec.go`, `meshsync/logstream.go`).
+- `model_converter.go` / `preprocessor.go` convert a raw `unstructured.Unstructured` informer object into this model; `ParseList` invokes `SetID` (with deterministic UUIDv5 `UniqueID` values for labels and annotations) so `KubernetesResource.ID` and `DiscoveredResource.ID` are populated on the wire without breaking content-hash deduplication. `exec.go` / `log.go` / `process.go` handle exec-stream and log-stream requests routed in over the broker (see `meshsync/exec.go`, `meshsync/logstream.go`).
 
 ## Channels (`internal/channels`)
 

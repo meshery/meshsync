@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -12,22 +13,23 @@ import (
 )
 
 const (
-	k8sKeyAPIVersion = "apiVersion"
-	k8sKeyKind       = "kind"
-	k8sKeyMetadata   = "metadata"
-	k8sKeyName       = "name"
-	k8sKeyNamespace  = "namespace"
-	k8sKeyUID        = "uid"
-	k8sKeyLabels     = "labels"
-	k8sKeyType       = "type"
-	k8sKeyData       = "data"
-	k8sKeySpec       = "spec"
-	k8sKeyStatus     = "status"
-	k8sKeyStringData = "stringData"
-	k8sKeyBinaryData = "binaryData"
-	k8sKeyManager    = "manager"
-	k8sKeyOperation  = "operation"
-	k8sKeyApp        = "app"
+	k8sKeyAPIVersion  = "apiVersion"
+	k8sKeyKind        = "kind"
+	k8sKeyMetadata    = "metadata"
+	k8sKeyName        = "name"
+	k8sKeyNamespace   = "namespace"
+	k8sKeyUID         = "uid"
+	k8sKeyLabels      = "labels"
+	k8sKeyAnnotations = "annotations"
+	k8sKeyType        = "type"
+	k8sKeyData        = "data"
+	k8sKeySpec        = "spec"
+	k8sKeyStatus      = "status"
+	k8sKeyStringData  = "stringData"
+	k8sKeyBinaryData  = "binaryData"
+	k8sKeyManager     = "manager"
+	k8sKeyOperation   = "operation"
+	k8sKeyApp         = "app"
 
 	testDefaultNamespace     = "default"
 	testConfigMapKind        = "ConfigMap"
@@ -562,6 +564,105 @@ func TestParseList_InvalidUUIDLabelString(t *testing.T) {
 
 	if result.PatternResource != nil {
 		t.Errorf("PatternResource = %s, expected nil for invalid UUID label", result.PatternResource.String())
+	}
+}
+
+// TestParseList_PopulatesDeterministicIDs verifies that ParseList calls SetID
+// so published resources carry a stable non-empty ID across sub-structs and
+// produce byte-identical JSON across repeated conversions (preserving
+// ContentDeduplicatorWriter stability).
+func TestParseList_PopulatesDeterministicIDs(t *testing.T) {
+	const (
+		clusterID     = "cluster-1"
+		resourceName  = "api"
+		annotationKey = "note"
+	)
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: testWidgetAPIVersion,
+		k8sKeyKind:       testWidgetKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      resourceName,
+			k8sKeyNamespace: testDefaultNamespace,
+			k8sKeyLabels: map[string]interface{}{
+				k8sKeyApp: testAppLabel,
+			},
+			k8sKeyAnnotations: map[string]interface{}{
+				annotationKey: "note-value",
+			},
+		},
+		k8sKeySpec:   map[string]interface{}{"enabled": true},
+		k8sKeyStatus: map[string]interface{}{"ready": true},
+	})
+
+	wantID := base64.StdEncoding.EncodeToString([]byte(
+		clusterID + "." + testWidgetKind + "." + testWidgetAPIVersion + "." + testDefaultNamespace + "." + resourceName,
+	))
+
+	first := ParseList(obj, broker.Add, clusterID)
+	second := ParseList(obj, broker.Update, clusterID)
+
+	assertResourceIDs(t, first, wantID)
+	assertParseListJSONIdentical(t, first, second)
+}
+
+func assertResourceIDs(t *testing.T, res KubernetesResource, wantID string) {
+	t.Helper()
+	if res.ID != wantID || res.KubernetesResourceMeta.ID != wantID {
+		t.Fatalf("got IDs (%q, %q), want %q", res.ID, res.KubernetesResourceMeta.ID, wantID)
+	}
+	if res.Spec.ID != wantID || res.Status.ID != wantID {
+		t.Fatalf("got spec/status IDs (%q, %q), want %q", res.Spec.ID, res.Status.ID, wantID)
+	}
+	labelUID := assertSingleKeyValueID(t, "label", res.KubernetesResourceMeta.Labels, wantID)
+	annotationUID := assertSingleKeyValueID(t, "annotation", res.KubernetesResourceMeta.Annotations, wantID)
+	if labelUID == annotationUID {
+		t.Fatal("label and annotation UniqueID must differ")
+	}
+}
+
+func assertSingleKeyValueID(t *testing.T, kind string, kvs []*KubernetesKeyValue, wantID string) string {
+	t.Helper()
+	if len(kvs) != 1 {
+		t.Fatalf("expected 1 %s entry, got %d", kind, len(kvs))
+	}
+	if kvs[0].ID != wantID || kvs[0].UniqueID == "" {
+		t.Fatalf("unexpected %s IDs: %+v", kind, kvs[0])
+	}
+	return kvs[0].UniqueID
+}
+
+func assertParseListJSONIdentical(t *testing.T, first, second KubernetesResource) {
+	t.Helper()
+	firstJSON, err := json.Marshal(first)
+	if err != nil {
+		t.Fatalf("marshal first: %v", err)
+	}
+	secondJSON, err := json.Marshal(second)
+	if err != nil {
+		t.Fatalf("marshal second: %v", err)
+	}
+	if string(firstJSON) != string(secondJSON) {
+		t.Fatalf("repeated ParseList JSON differed:\nfirst:  %s\nsecond: %s", firstJSON, secondJSON)
+	}
+}
+
+func TestParseList_MissingMetadataLeavesIDEmpty(t *testing.T) {
+	result := ParseList(newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: testWidgetAPIVersion,
+		k8sKeyKind:       testWidgetKind,
+	}), broker.Add, "cluster-1")
+
+	if result.ID != "" {
+		t.Fatalf("result.ID = %q, want empty when metadata is missing", result.ID)
+	}
+}
+
+func TestAssignKeyValueIDs_SkipsNilEntries(t *testing.T) {
+	kv := &KubernetesKeyValue{Kind: KindLabel, Key: k8sKeyApp, Value: testAppLabel}
+	assignKeyValueIDs("res-id", []*KubernetesKeyValue{nil, kv})
+
+	if kv.ID != "res-id" || kv.UniqueID == "" {
+		t.Fatalf("unexpected key/value after assignKeyValueIDs: %+v", kv)
 	}
 }
 
