@@ -297,3 +297,100 @@ func TestStartDiscovery_DisableQueueBypassesQueuingWriter(t *testing.T) {
 		return seen.Load() == 1
 	}, time.Second, 5*time.Millisecond)
 }
+
+func waitClosed(t *testing.T, ch <-chan struct{}, timeout time.Duration, msg string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(timeout):
+		t.Fatal(msg)
+	}
+}
+
+func newDiscoveredTestResource(clusterID, name string) model.DiscoveredResource {
+	return model.NewKubernetesDiscoveredResource(model.KubernetesResource{
+		APIVersion:             "v1",
+		Kind:                   queueTestKind,
+		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{Namespace: queueTestNamespace, Name: name},
+	}, clusterID)
+}
+
+func TestPrepareRunEmit_ActiveEmitUsesNewQueueWhilePreviousDrains(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	q1Blocked := make(chan struct{})
+	releaseQ1 := make(chan struct{})
+	q2Started := make(chan struct{})
+	releaseQ2 := make(chan struct{})
+	q2Delivered := make(chan struct{})
+
+	emit := func(res model.DiscoveredResource, _ broker.EventType, _ internalconfig.PipelineConfig) error {
+		if res.Kubernetes == nil || res.Kubernetes.KubernetesResourceMeta == nil {
+			return nil
+		}
+		switch res.Kubernetes.KubernetesResourceMeta.Name {
+		case "first-run":
+			close(q1Blocked)
+			<-releaseQ1
+		case "second-run":
+			close(q2Started)
+			<-releaseQ2
+			close(q2Delivered)
+		}
+		return nil
+	}
+
+	client := newQueueTestClient()
+	h, _, _ := newQueueWiringTestHandler(t, client, emit)
+	h.QueueConfig = output.QueueConfig{
+		WorkerCount:  1,
+		QueueSize:    16,
+		DrainTimeout: 2 * time.Second,
+	}
+	defer h.drainCurrentQueue()
+
+	cfg := internalconfig.PipelineConfig{Name: queueTestPipelineName, PublishTo: queueTestSubject}
+
+	// Start Run 1's queue and block its worker inside downstream emit so Q1.Shutdown(true) stalls.
+	emit1 := h.prepareRunEmit()
+	h.lifecycleMu.Lock()
+	q1 := h.currentQueue
+	h.lifecycleMu.Unlock()
+	require.NotNil(t, q1)
+
+	require.NoError(t, emit1(newDiscoveredTestResource(h.clusterID, "first-run"), broker.Add, cfg))
+	<-q1Blocked
+
+	// Rotate to Run 2 in the background: prepareRunEmit must install Q2 BEFORE draining Q1.
+	rotateDone := make(chan struct{})
+	go func() {
+		defer close(rotateDone)
+		h.prepareRunEmit()
+	}()
+
+	require.Eventually(t, func() bool {
+		h.lifecycleMu.Lock()
+		cur := h.currentQueue
+		h.lifecycleMu.Unlock()
+		return cur != nil && cur != q1
+	}, time.Second, time.Millisecond)
+
+	// While Q1 is still blocked draining, activeEmit() must return Q2's queued EmitFunc (non-blocking)
+	// rather than falling back to the raw synchronous h.emit (which would block on releaseQ2).
+	active := h.activeEmit()
+	require.NoError(t, active(newDiscoveredTestResource(h.clusterID, "second-run"), broker.Add, cfg))
+	waitClosed(t, q2Started, time.Second, "expected Q2 worker to pick up event emitted via activeEmit() during Q1 drain")
+
+	// Confirm prepareRunEmit is still waiting on Q1's drain, then release both queues cleanly.
+	select {
+	case <-rotateDone:
+		t.Fatal("prepareRunEmit returned before previous queue finished draining")
+	default:
+	}
+
+	close(releaseQ1)
+	waitClosed(t, rotateDone, 2*time.Second, "prepareRunEmit did not finish after Q1 unblocked")
+
+	close(releaseQ2)
+	waitClosed(t, q2Delivered, time.Second, "timed out waiting for Q2 event delivery")
+}

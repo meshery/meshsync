@@ -44,37 +44,33 @@ func (w *emitFuncWriter) Write(
 
 func (h *Handler) prepareRunEmit() discovery.EmitFunc {
 	h.lifecycleMu.Lock()
-	prev := h.currentQueue
-	h.currentQueue = nil
-	h.currentEmit = nil
 	baseEmit := h.emit
 	disableQueue := h.DisableQueue
 	queueCfg := h.QueueConfig
+	clusterID := h.clusterID
+	h.lifecycleMu.Unlock()
+
+	var nextQueue *output.QueuingWriter
+	nextEmit := baseEmit
+	if baseEmit != nil && !disableQueue {
+		nextQueue = output.NewQueuingWriter(
+			&emitFuncWriter{emit: baseEmit, clusterID: clusterID},
+			h.Log,
+			queueCfg,
+		)
+		nextEmit = discovery.WriterEmitFunc(nextQueue)
+	}
+
+	h.lifecycleMu.Lock()
+	prev := h.currentQueue
+	h.currentQueue = nextQueue
+	h.currentEmit = nextEmit
 	h.lifecycleMu.Unlock()
 
 	if prev != nil {
 		prev.Shutdown(true)
 	}
-
-	if baseEmit == nil || disableQueue {
-		h.lifecycleMu.Lock()
-		h.currentEmit = baseEmit
-		h.lifecycleMu.Unlock()
-		return baseEmit
-	}
-
-	qw := output.NewQueuingWriter(
-		&emitFuncWriter{emit: baseEmit, clusterID: h.clusterID},
-		h.Log,
-		queueCfg,
-	)
-	queuedEmit := discovery.WriterEmitFunc(qw)
-
-	h.lifecycleMu.Lock()
-	h.currentQueue = qw
-	h.currentEmit = queuedEmit
-	h.lifecycleMu.Unlock()
-	return queuedEmit
+	return nextEmit
 }
 
 func (h *Handler) activeEmit() discovery.EmitFunc {
