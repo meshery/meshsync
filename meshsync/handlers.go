@@ -14,6 +14,7 @@ import (
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -565,7 +566,7 @@ func (h *Handler) listStoreObjectsWithStop(stopCh <-chan struct{}) ([]model.Kube
 			return nil, false
 		}
 		resource, ok := obj.(*unstructured.Unstructured)
-		if !ok {
+		if !ok || resource == nil {
 			continue
 		}
 		if !h.outputFiltration.NamespaceSet.Allows(resource.GetNamespace()) {
@@ -681,7 +682,14 @@ func (h *Handler) watchCRDsIteration() error {
 				h.logDebugf("meshsync::Handler::watchCRDsIteration crdWatcher.ResultChan() was closed")
 				return nil
 			}
-			h.handleCRDEvent(event)
+			switch {
+			case isCRDMutationEvent(event.Type):
+				h.handleCRDEvent(event)
+			case event.Type == watch.Error:
+				return ErrWatchCRDs(apierrors.FromObject(event.Object))
+			default:
+				// BOOKMARK carries no CRD spec state.
+			}
 		}
 	}
 }
@@ -701,7 +709,14 @@ func (h *Handler) createCRDWatcher(
 	).Watch(ctx, metav1.ListOptions{})
 }
 
+func isCRDMutationEvent(t watch.EventType) bool {
+	return t == watch.Added || t == watch.Modified || t == watch.Deleted
+}
+
 func (h *Handler) handleCRDEvent(event watch.Event) {
+	if !isCRDMutationEvent(event.Type) {
+		return
+	}
 	if event.Object == nil {
 		h.logDebugf("Handler::WatchCRDs::processEvent event.Object is nil, skipping")
 		return
