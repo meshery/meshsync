@@ -31,6 +31,11 @@ const redactedSecretPlaceholder = "[REDACTED]"
 // secretKind is the Kubernetes Kind for which Secret redaction applies.
 const secretKind = "Secret"
 
+// lastAppliedConfigAnnotation is the annotation kubectl apply writes with the
+// full manifest it applied. For a Secret that manifest includes data,
+// stringData and binaryData, so it has to be redacted along with them.
+const lastAppliedConfigAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
+
 // redactSecretsEnabled reports whether Secret redaction has been opted into via
 // the MESHSYNC_REDACT_SECRETS environment variable. It mirrors the truthy
 // parsing used elsewhere in MeshSync (see DEBUG handling in main.go).
@@ -159,6 +164,34 @@ func int64FromMap(m map[string]interface{}, key string) *int64 {
 	}
 }
 
+// redactLastAppliedConfiguration redacts the Secret values inside a stored
+// last-applied-configuration manifest with redactSecretData, keeping the keys
+// and the rest of the manifest. A value that is not a JSON object cannot be
+// checked, so it is replaced whole with redactedSecretPlaceholder.
+func redactLastAppliedConfiguration(value string) string {
+	var manifest map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(value), &manifest); err != nil || manifest == nil {
+		return redactedSecretPlaceholder
+	}
+	for _, field := range []string{"data", "stringData", "binaryData"} {
+		raw, ok := manifest[field]
+		if !ok {
+			continue
+		}
+		var kv map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &kv); err != nil || kv == nil {
+			manifest[field] = json.RawMessage(`"` + redactedSecretPlaceholder + `"`)
+			continue
+		}
+		manifest[field] = json.RawMessage(redactSecretData(raw))
+	}
+	out, err := json.Marshal(manifest)
+	if err != nil {
+		return redactedSecretPlaceholder
+	}
+	return string(out)
+}
+
 // TODO fix cyclop error
 // Error: pkg/model/model_converter.go:16:1: calculated cyclomatic complexity for function ParseList is 13, max is 10 (cyclop)
 //
@@ -173,7 +206,8 @@ func ParseList(
 		Kind:       object.GetKind(),
 	}
 
-	processorInstance := GetProcessorInstance(result.Kind)
+	processorInstance := GetProcessorInstanceForResource(result.APIVersion, result.Kind)
+	redactSecrets := result.Kind == secretKind && redactSecretsEnabled()
 	if metaMap, ok := object.Object["metadata"].(map[string]interface{}); ok && metaMap != nil {
 		creationTS, _ := metaMap["creationTimestamp"].(string)
 		deletionTS, _ := metaMap["deletionTimestamp"].(string)
@@ -182,6 +216,15 @@ func ParseList(
 		clusterName, _ := metaMap["clusterName"].(string)
 		labels, patternResource := extractKeyValues(metaMap["labels"], KindLabel)
 		annotations, _ := extractKeyValues(metaMap["annotations"], KindAnnotation)
+		if redactSecrets {
+			// kubectl stores a copy of the applied manifest in this annotation.
+			for _, annotation := range annotations {
+				if annotation.Key == lastAppliedConfigAnnotation {
+					annotation.Value = redactLastAppliedConfiguration(annotation.Value)
+					break
+				}
+			}
+		}
 
 		meta := &KubernetesResourceObjectMeta{
 			Name:                       object.GetName(),
@@ -219,7 +262,6 @@ func ParseList(
 		result.Immutable = marshalField(immutable)
 	}
 
-	redactSecrets := result.Kind == secretKind && redactSecretsEnabled()
 	if objData, ok := object.Object["data"]; ok {
 		result.Data = marshalOpaqueField(objData, redactSecrets)
 	}
@@ -238,12 +280,28 @@ func ParseList(
 		data, _ := object.MarshalJSON()
 		_ = processorInstance.Process(data, &result, eventType)
 	}
+	SetID(&result)
 
 	return result
 }
 
 func IsObject(obj KubernetesResource) bool {
 	return obj.KubernetesResourceMeta != nil
+}
+
+func assignKeyValueIDs(id string, kvs []*KubernetesKeyValue) {
+	for _, kv := range kvs {
+		if kv == nil {
+			continue
+		}
+		kv.ID = id
+		// Use a deterministic UUIDv5 keyed by (id, kind, key) so repeated
+		// ParseList calls stay byte-identical for content-hash deduplication
+		// and a key keeps a stable identity when its value changes. Content
+		// dedup hashes the full JSON (including Value), so value updates still
+		// publish.
+		kv.UniqueID = uuid.NewSHA1(uuid.NameSpaceOID, []byte(id+"\x00"+kv.Kind+"\x00"+kv.Key)).String()
+	}
 }
 
 func SetID(obj *KubernetesResource) {
@@ -254,19 +312,8 @@ func SetID(obj *KubernetesResource) {
 		obj.ID = id
 		obj.KubernetesResourceMeta.ID = id
 
-		if len(obj.KubernetesResourceMeta.Labels) > 0 {
-			for _, label := range obj.KubernetesResourceMeta.Labels {
-				label.ID = id
-				label.UniqueID = uuid.New().String()
-			}
-		}
-
-		if len(obj.KubernetesResourceMeta.Annotations) > 0 {
-			for _, annotation := range obj.KubernetesResourceMeta.Annotations {
-				annotation.ID = id
-				annotation.UniqueID = uuid.New().String()
-			}
-		}
+		assignKeyValueIDs(id, obj.KubernetesResourceMeta.Labels)
+		assignKeyValueIDs(id, obj.KubernetesResourceMeta.Annotations)
 
 		if obj.Spec != nil {
 			obj.Spec.ID = id

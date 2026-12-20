@@ -40,6 +40,7 @@ type DetectedInfra struct {
 	Name              string   `json:"name" yaml:"name"`
 	MatchedCRDs       []string `json:"matchedCRDs,omitempty" yaml:"matchedCRDs,omitempty"`
 	MatchedLabels     bool     `json:"matchedLabels,omitempty" yaml:"matchedLabels,omitempty"`
+	MatchedLabelPairs []string `json:"matchedLabelPairs,omitempty" yaml:"matchedLabelPairs,omitempty"`
 	Tier3ResourceKey  string   `json:"tier3ResourceKey,omitempty" yaml:"tier3ResourceKey,omitempty"`
 	DelegateToAdapter bool     `json:"delegateToAdapter,omitempty" yaml:"delegateToAdapter,omitempty"`
 }
@@ -68,10 +69,15 @@ func Detect(stores map[string]cache.Store, signatures []InfraSignature) []Detect
 		if len(matchedCRDs) == 0 && !matchedLabels {
 			continue
 		}
+		var matchedLabelPairs []string
+		if matchedLabels {
+			matchedLabelPairs = sortedLabelPairs(sig.IndicatorLabels)
+		}
 		detected = append(detected, DetectedInfra{
 			Name:              name,
 			MatchedCRDs:       matchedCRDs,
 			MatchedLabels:     matchedLabels,
+			MatchedLabelPairs: matchedLabelPairs,
 			Tier3ResourceKey:  sig.Tier3ResourceKey,
 			DelegateToAdapter: sig.DelegateToAdapter,
 		})
@@ -194,4 +200,16 @@ func labelsMatch(labels, selector map[string]string) bool {
 		}
 	}
 	return true
+}
+
+func sortedLabelPairs(selector map[string]string) []string {
+	if len(selector) == 0 {
+		return nil
+	}
+	pairs := make([]string, 0, len(selector))
+	for k, v := range selector {
+		pairs = append(pairs, k+"="+v)
+	}
+	sort.Strings(pairs)
+	return pairs
 }

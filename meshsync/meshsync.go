@@ -34,13 +34,16 @@ type Handler struct {
 	// read-only after construction. Dynamic exec/log-stream sessions live in
 	// sessions (guarded by sessionsMu), not here, so the two never race.
 	channelPool           map[string]channels.GenericChannel
-	sessions              map[string]channels.StructChannel
+	sessions              map[string]channels.StopChannel
 	sessionsMu            sync.Mutex
 	sessionsWg            sync.WaitGroup
+	snapshotOnce          sync.Once
+	snapshotSem           chan struct{}
 	streamChannelPoolOnce sync.Once
 	poolTickerInterval    time.Duration
 	stores                map[string]cache.Store
 	storesMu              sync.RWMutex
+	tier3Stores           map[string]map[string]cache.Store
 	// emit receives every discovered resource. New sets it to the given
 	// output.Writer (via discovery.WriterEmitFunc); the Kubernetes Discoverer
 	// replaces it with its own EmitFunc before Run starts.
@@ -72,9 +75,10 @@ type Handler struct {
 	stopped           bool
 
 	// Tier-3 conditional pipeline tracking (guarded by tier3Mu)
-	tier3Mu       sync.Mutex
-	tier3Managers map[string]*tier3Pipeline
-	tier3Wg       sync.WaitGroup
+	tier3Mu        sync.Mutex
+	tier3Managers  map[string]*tier3Pipeline
+	tier3Delegated map[string]infra.DetectedInfra
+	tier3Wg        sync.WaitGroup
 	// Optional test/extension hooks; nil uses defaults in tier3.go.
 	tier3Signatures []infra.InfraSignature
 	tier3Starter    func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})
@@ -133,8 +137,9 @@ func New(
 		kubeClient:       kubeClient,
 		clusterID:        clusterID,
 		channelPool:      pool,
-		sessions:         make(map[string]channels.StructChannel),
+		sessions:         make(map[string]channels.StopChannel),
 		tier3Managers:    make(map[string]*tier3Pipeline),
+		tier3Delegated:   make(map[string]infra.DetectedInfra),
 		outputFiltration: outputFiltration,
 	}, nil
 }

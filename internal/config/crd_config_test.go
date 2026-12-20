@@ -2,14 +2,19 @@ package config
 
 // test for empty blacklist/whitelist
 import (
+	"context"
 	"reflect"
 	"testing"
 
 	"github.com/meshery/meshkit/broker"
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	"golang.org/x/exp/slices"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 )
 
 var (
@@ -378,4 +383,82 @@ func TestDefaultPipelinesNameResources(t *testing.T) {
 			}
 		}
 	}
+}
+
+func TestGetMeshsyncCRDNilClient(t *testing.T) {
+	var typedNil *dynamicfake.FakeDynamicClient
+	for _, tc := range []struct {
+		name    string
+		client  *dynamicfake.FakeDynamicClient
+		untyped bool
+	}{
+		{name: "untyped nil", untyped: true},
+		{name: "typed nil", client: typedNil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			var crd interface{}
+			if tc.untyped {
+				crd, err = GetMeshsyncCRD(nil)
+			} else {
+				crd, err = GetMeshsyncCRD(tc.client)
+			}
+			if crd != (*unstructured.Unstructured)(nil) {
+				t.Fatalf("expected nil CRD, got %v", crd)
+			}
+			if got := meshkiterrors.GetCode(err); got != ErrNilDynamicClientCode {
+				t.Fatalf("error code = %q, want %q (err=%v)", got, ErrNilDynamicClientCode, err)
+			}
+		})
+	}
+
+	t.Run("GetMeshsyncCRDConfigs nil client", func(t *testing.T) {
+		cfg, err := GetMeshsyncCRDConfigs(nil)
+		if cfg != nil {
+			t.Fatalf("expected nil config, got %v", cfg)
+		}
+		if got := meshkiterrors.GetCode(err); got != ErrInitConfigCode {
+			t.Fatalf("error code = %q, want %q (err=%v)", got, ErrInitConfigCode, err)
+		}
+	})
+}
+
+func TestWatchMeshsyncCRNilClientAndContext(t *testing.T) {
+	var typedNil *dynamicfake.FakeDynamicClient
+	for _, tc := range []struct {
+		name    string
+		client  *dynamicfake.FakeDynamicClient
+		untyped bool
+	}{
+		{name: "untyped nil", untyped: true},
+		{name: "typed nil", client: typedNil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			var w interface{}
+			if tc.untyped {
+				w, err = WatchMeshsyncCR(context.Background(), nil)
+			} else {
+				w, err = WatchMeshsyncCR(context.Background(), tc.client)
+			}
+			if w != nil {
+				t.Fatalf("expected nil watcher, got %v", w)
+			}
+			if got := meshkiterrors.GetCode(err); got != ErrNilDynamicClientCode {
+				t.Fatalf("error code = %q, want %q (err=%v)", got, ErrNilDynamicClientCode, err)
+			}
+		})
+	}
+
+	t.Run("nil context falls back to background", func(t *testing.T) {
+		client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+		w, err := WatchMeshsyncCR(nil, client) //nolint:staticcheck // intentionally testing nil ctx guard
+		if err != nil {
+			t.Fatalf("unexpected error with nil ctx and valid client: %v", err)
+		}
+		if w == nil {
+			t.Fatal("expected non-nil watcher")
+		}
+		w.Stop()
+	})
 }

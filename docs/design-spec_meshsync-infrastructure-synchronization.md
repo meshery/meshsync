@@ -228,6 +228,8 @@ Using a Builder pattern.
 
 ## Tiered Discovery {#tiered-discovery}
 
+> **Implementation Status:** Core Tier-3 infrastructure detection (`internal/infra`), conditional in-process Tier-3 pipeline lifecycle (`meshsync/tier3.go`), and adapter-delegated `broker.InfraDetected` publishing on `meshery.meshsync.infra-detected` are implemented and gated on `DiscoveryConfig` (`tier-config` in the MeshSync CR). Per-kind shallow/metadata-only informers remain tracked in `#681`.
+
 Kubernetes clusters may grow very large with thousands of objects on them. The process of identifying which objects are of  interest and which are not of interest can be intense.  Discovery tiers (for speed and scalability of MeshSync) successively refine the fingerprinting of infrasturcture and their changes.
 
 **Discovery Phase 1:** kubectl get crds | grep “istio” || kubectl get deployments \--all-namespaces | grep “linkerd” ...  
@@ -373,6 +375,8 @@ Stage \- 2 (Namespace specific discovery):
 - Stream to NATS with resource ids
 
   Stage \- 3 (Mesh discovery):
+
+> **Implementation Status:** Implemented in `internal/infra/detector.go` (pure store-based `Detect` over synced CRD definitions and Namespace labels) and `meshsync/tier3.go` (`runInfraDetectionAndTier3` starting scoped in-process Tier-3 pipelines or publishing `broker.InfraDetected` events to `meshery.meshsync.infra-detected` for adapter subscribers).
 
 - Every step will correspond to specific cloud native infrastructure discovery  
 - Each step will spin its own pipeline only if the cloud native infrastructure exists in the cluster  
@@ -932,6 +936,8 @@ Using a Builder pattern.
 
 ## Tiered Discovery {#tiered-discovery}
 
+> **Implementation Status:** Core Tier-3 infrastructure detection (`internal/infra`), conditional in-process Tier-3 pipeline lifecycle (`meshsync/tier3.go`), and adapter-delegated `broker.InfraDetected` publishing on `meshery.meshsync.infra-detected` are implemented and gated on `DiscoveryConfig` (`tier-config` in the MeshSync CR). Per-kind shallow/metadata-only informers remain tracked in `#681`.
+
 Kubernetes clusters may grow very large with thousands of objects on them. The process of identifying which objects are of  interest and which are not of interest can be intense.  Discovery tiers (for speed and scalability of MeshSync) successively refine the fingerprinting of infrasturcture and their changes.
 
 **Discovery Phase 1:** kubectl get crds | grep “istio” || kubectl get deployments \--all-namespaces | grep “linkerd” ...  
@@ -1077,6 +1083,8 @@ Stage \- 2 (Namespace specific discovery):
 - Stream to NATS with resource ids
 
   Stage \- 3 (Mesh discovery):
+
+> **Implementation Status:** Implemented in `internal/infra/detector.go` (pure store-based `Detect` over synced CRD definitions and Namespace labels) and `meshsync/tier3.go` (`runInfraDetectionAndTier3` starting scoped in-process Tier-3 pipelines or publishing `broker.InfraDetected` events to `meshery.meshsync.infra-detected` for adapter subscribers).
 
 - Every step will correspond to specific cloud native infrastructure discovery  
 - Each step will spin its own pipeline only if the cloud native infrastructure exists in the cluster  

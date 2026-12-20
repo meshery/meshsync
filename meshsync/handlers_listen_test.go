@@ -1,6 +1,9 @@
 package meshsync
 
 import (
+	"fmt"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,6 +17,8 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/tools/cache"
 )
+
+const meshsyncMetaEntity = "meshsync-meta"
 
 type requestChannelCaptureBroker struct {
 	broker.Handler
@@ -135,7 +140,7 @@ func TestHandleRequestNilLogAndNilBrokerDoNotPanic(t *testing.T) {
 	pod := &unstructured.Unstructured{
 		Object: map[string]interface{}{
 			k8sKeyAPIVersion: "v1",
-			k8sKeyKind:       "Pod",
+			k8sKeyKind:       testPodKind,
 			k8sKeyMetadata: map[string]interface{}{
 				k8sKeyName: "nil-broker-pod",
 			},
@@ -147,19 +152,19 @@ func TestHandleRequestNilLogAndNilBrokerDoNotPanic(t *testing.T) {
 	}
 
 	h := &Handler{
-		stores: map[string]cache.Store{"pods.v1.": store},
+		stores: map[string]cache.Store{testPodsPipeline: store},
 	}
 
 	h.handleRequest(nil, nil)
 	h.handleRequest(&broker.Message{
 		Request: &broker.RequestObject{
-			Entity:  "informer-store",
-			Payload: map[string]string{"Reply": "reply.subject"},
+			Entity:  informerStoreEntity,
+			Payload: map[string]string{informerStoreReplyKey: "reply.subject"},
 		},
 	}, nil)
 	h.handleRequest(&broker.Message{
 		Request: &broker.RequestObject{
-			Entity: "meshsync-meta",
+			Entity: meshsyncMetaEntity,
 		},
 	}, nil)
 	h.handleRequest(&broker.Message{
@@ -177,4 +182,439 @@ func TestHandleRequestNilLogAndNilBrokerDoNotPanic(t *testing.T) {
 			Entity: broker.ExecRequestEntity,
 		},
 	}, nil)
+}
+
+func TestHandleResyncRequest_NonBlocking(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	t.Run("coalesces when Run has not drained ReSync and stop is nil", func(t *testing.T) {
+		resyncCh := channels.NewReSyncChannel()
+		h := &Handler{
+			Log: newTestLogger(t),
+			channelPool: map[string]channels.GenericChannel{
+				channels.ReSync: resyncCh,
+			},
+		}
+
+		// Two consecutive resync requests with no active Run() consumer must
+		// coalesce into a single buffered token without blocking.
+		h.handleResyncRequest()
+		h.handleResyncRequest()
+
+		if len(resyncCh) != 1 {
+			t.Fatalf("len(resyncCh) = %d, want 1", len(resyncCh))
+		}
+	})
+
+	t.Run("drops resync when stop channel is closed", func(t *testing.T) {
+		stopCh := channels.NewStopChannel()
+		stopCh.Stop()
+		resyncCh := channels.NewReSyncChannel()
+
+		h := &Handler{
+			Log: newTestLogger(t),
+			channelPool: map[string]channels.GenericChannel{
+				channels.Stop:   stopCh,
+				channels.ReSync: resyncCh,
+			},
+		}
+
+		h.handleResyncRequest()
+		if len(resyncCh) != 0 {
+			t.Fatalf("len(resyncCh) = %d, want 0 after stop", len(resyncCh))
+		}
+	})
+}
+
+func TestListenToRequests_DoesNotStallOnSaturatedReSync(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	cfg, err := configprovider.NewInMem(configprovider.Options{})
+	if err != nil {
+		t.Fatalf("NewInMem() error = %v", err)
+	}
+	if err := cfg.SetObject(config.ListenersKey, config.Listeners); err != nil {
+		t.Fatalf("SetObject(ListenersKey) error = %v", err)
+	}
+
+	subscribed := make(chan chan *broker.Message, 1)
+	published := make(chan string, 1)
+	b := &listenSpyBroker{
+		requestChannelCaptureBroker: requestChannelCaptureBroker{
+			Handler:    channel.NewChannelBrokerHandler(),
+			subscribed: subscribed,
+		},
+		published: published,
+	}
+
+	stopCh := channels.NewStopChannel()
+	resyncCh := channels.NewReSyncChannel()
+	// Pre-fill ReSync as if Run() is mid-restartDiscovery.
+	resyncCh.ReSyncInformerWithStop(stopCh)
+
+	h := &Handler{
+		Config: cfg,
+		Log:    newTestLogger(t),
+		Broker: b,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop:   stopCh,
+			channels.ReSync: resyncCh,
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		h.ListenToRequests()
+		close(done)
+	}()
+
+	var reqCh chan *broker.Message
+	select {
+	case reqCh = <-subscribed:
+	case <-time.After(2 * time.Second):
+		stopCh.Stop()
+		<-done
+		t.Fatal("ListenToRequests did not subscribe")
+	}
+
+	reqCh <- &broker.Message{Request: &broker.RequestObject{Entity: broker.ReSyncDiscoveryEntity}}
+	reqCh <- &broker.Message{Request: &broker.RequestObject{Entity: meshsyncMetaEntity}}
+
+	select {
+	case subj := <-published:
+		if subj != meshsyncMetaEntity {
+			t.Fatalf("published subject = %q, want %q", subj, meshsyncMetaEntity)
+		}
+	case <-time.After(2 * time.Second):
+		stopCh.Stop()
+		<-done
+		t.Fatal("ListenToRequests stalled before handling subsequent request")
+	}
+
+	stopCh.Stop()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ListenToRequests did not exit after stop signal")
+	}
+}
+
+type listenSpyBroker struct {
+	requestChannelCaptureBroker
+	published chan string
+}
+
+func (b *listenSpyBroker) Publish(subject string, _ *broker.Message) error {
+	select {
+	case b.published <- subject:
+	default:
+	}
+	return nil
+}
+
+const (
+	informerStoreEntity       = "informer-store"
+	informerStoreReplyKey     = "Reply"
+	informerStoreReplySubject = "reply.informer-store"
+	testPodKind               = "Pod"
+)
+
+type blockingSnapshotBroker struct {
+	requestChannelCaptureBroker
+	snapshotEntered  chan struct{}
+	releaseSnapshot  chan struct{}
+	once             sync.Once
+	snapshotBatches  atomic.Int64
+	metaPublished    chan struct{}
+	metaPublishCount atomic.Int64
+}
+
+func (b *blockingSnapshotBroker) Publish(subject string, _ *broker.Message) error {
+	switch subject {
+	case informerStoreReplySubject:
+		b.snapshotBatches.Add(1)
+		b.once.Do(func() {
+			close(b.snapshotEntered)
+			<-b.releaseSnapshot
+		})
+	case meshsyncMetaEntity:
+		if b.metaPublishCount.Add(1) == 1 && b.metaPublished != nil {
+			close(b.metaPublished)
+		}
+	}
+	return nil
+}
+
+func newPodStore(t *testing.T, count int) cache.Store {
+	t.Helper()
+	store := cache.NewStore(cache.MetaNamespaceKeyFunc)
+	for i := 0; i < count; i++ {
+		pod := &unstructured.Unstructured{
+			Object: map[string]interface{}{
+				k8sKeyAPIVersion: "v1",
+				k8sKeyKind:       testPodKind,
+				k8sKeyMetadata: map[string]interface{}{
+					k8sKeyName: fmt.Sprintf("pod-%d", i),
+				},
+			},
+		}
+		pod.SetNamespace("default")
+		if err := store.Add(pod); err != nil {
+			t.Fatalf("store.Add(pod-%d): %v", i, err)
+		}
+	}
+	return store
+}
+
+func newInformerStoreMessage() *broker.Message {
+	return &broker.Message{
+		Request: &broker.RequestObject{
+			Entity:  informerStoreEntity,
+			Payload: map[string]string{informerStoreReplyKey: informerStoreReplySubject},
+		},
+	}
+}
+
+func startListenToRequestsWithStores(
+	t *testing.T,
+	b *blockingSnapshotBroker,
+	stores map[string]cache.Store,
+) (*Handler, chan *broker.Message, channels.StopChannel, chan struct{}) {
+	t.Helper()
+	cfg, err := configprovider.NewInMem(configprovider.Options{})
+	if err != nil {
+		t.Fatalf("NewInMem() error = %v", err)
+	}
+	if err := cfg.SetObject(config.ListenersKey, config.Listeners); err != nil {
+		t.Fatalf("SetObject(ListenersKey) error = %v", err)
+	}
+
+	stopCh := channels.NewStopChannel()
+	h := &Handler{
+		Config: cfg,
+		Log:    newTestLogger(t),
+		Broker: b,
+		stores: stores,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: stopCh,
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		h.ListenToRequests()
+		close(done)
+	}()
+
+	select {
+	case reqCh := <-b.subscribed:
+		return h, reqCh, stopCh, done
+	case <-time.After(2 * time.Second):
+		stopCh.Stop()
+		<-done
+		t.Fatal("ListenToRequests did not subscribe")
+		return nil, nil, nil, nil
+	}
+}
+
+func waitForSignal(t *testing.T, ch <-chan struct{}, cleanup func(), msg string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		if cleanup != nil {
+			cleanup()
+		}
+		t.Fatal(msg)
+	}
+}
+
+func TestListenToRequests_InformerStoreDoesNotBlockOtherRequests(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	b := &blockingSnapshotBroker{
+		requestChannelCaptureBroker: requestChannelCaptureBroker{
+			Handler:    channel.NewChannelBrokerHandler(),
+			subscribed: make(chan chan *broker.Message, 1),
+		},
+		snapshotEntered: make(chan struct{}),
+		releaseSnapshot: make(chan struct{}),
+		metaPublished:   make(chan struct{}),
+	}
+
+	h, reqCh, stopCh, done := startListenToRequestsWithStores(t, b, map[string]cache.Store{
+		testPodsPipeline: newPodStore(t, 6),
+	})
+	cleanup := func() {
+		close(b.releaseSnapshot)
+		stopCh.Stop()
+		<-done
+		h.sessionsWg.Wait()
+	}
+
+	reqCh <- newInformerStoreMessage()
+	waitForSignal(t, b.snapshotEntered, cleanup, "informer-store snapshot did not begin publishing")
+
+	// Send a second request while the first snapshot batch is blocked.
+	reqCh <- &broker.Message{Request: &broker.RequestObject{Entity: meshsyncMetaEntity}}
+	waitForSignal(t, b.metaPublished, cleanup, "ListenToRequests stalled behind in-flight informer-store publish")
+
+	close(b.releaseSnapshot)
+	stopCh.Stop()
+	waitForSignal(t, done, nil, "ListenToRequests did not exit after stop signal")
+	h.sessionsWg.Wait()
+}
+
+func TestListenToRequests_InformerStoreStopsOnStopSignal(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	b := &blockingSnapshotBroker{
+		snapshotEntered: make(chan struct{}),
+		releaseSnapshot: make(chan struct{}),
+	}
+	stopCh := channels.NewStopChannel()
+	h := &Handler{
+		Log:    newTestLogger(t),
+		Broker: b,
+		// 12 pods split into 3 batches (5, 5, 2).
+		stores: map[string]cache.Store{testPodsPipeline: newPodStore(t, 12)},
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: stopCh,
+		},
+	}
+
+	h.handleInformerStoreRequest(newInformerStoreMessage())
+	waitForSignal(t, b.snapshotEntered, func() {
+		close(b.releaseSnapshot)
+		h.sessionsWg.Wait()
+	}, "informer-store snapshot did not enter Publish")
+
+	// Close stop before releasing batch 1 so batches 2 and 3 must be skipped.
+	stopCh.Stop()
+	close(b.releaseSnapshot)
+	h.sessionsWg.Wait()
+
+	if got := b.snapshotBatches.Load(); got != 1 {
+		t.Fatalf("published %d batches after stop signal, want 1", got)
+	}
+}
+
+func TestListenToRequests_DropsConcurrentInformerStoreWhenBusy(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	b := &blockingSnapshotBroker{
+		requestChannelCaptureBroker: requestChannelCaptureBroker{
+			Handler:    channel.NewChannelBrokerHandler(),
+			subscribed: make(chan chan *broker.Message, 1),
+		},
+		snapshotEntered: make(chan struct{}),
+		releaseSnapshot: make(chan struct{}),
+		metaPublished:   make(chan struct{}),
+	}
+
+	// 6 pods produce 2 batches (5, 1) for a single accepted snapshot.
+	h, reqCh, stopCh, done := startListenToRequestsWithStores(t, b, map[string]cache.Store{
+		testPodsPipeline: newPodStore(t, 6),
+	})
+	cleanup := func() {
+		close(b.releaseSnapshot)
+		stopCh.Stop()
+		<-done
+		h.sessionsWg.Wait()
+	}
+
+	reqCh <- newInformerStoreMessage()
+	waitForSignal(t, b.snapshotEntered, cleanup, "first informer-store snapshot did not begin publishing")
+
+	// Second snapshot arriving while the first is in flight must be dropped
+	// without queueing a goroutine, while metadata requests still run.
+	reqCh <- newInformerStoreMessage()
+	reqCh <- &broker.Message{Request: &broker.RequestObject{Entity: meshsyncMetaEntity}}
+	waitForSignal(t, b.metaPublished, cleanup, "metadata request did not run after dropped snapshot")
+
+	close(b.releaseSnapshot)
+	h.sessionsWg.Wait()
+
+	if got := b.snapshotBatches.Load(); got != 2 {
+		t.Fatalf("published %d batches across overlapping requests, want 2 (second request dropped)", got)
+	}
+
+	// Once the first snapshot finishes, the slot is released for future requests.
+	h.handleInformerStoreRequest(newInformerStoreMessage())
+	h.sessionsWg.Wait()
+	if got := b.snapshotBatches.Load(); got != 4 {
+		t.Fatalf("published %d batches after sequential follow-up request, want 4", got)
+	}
+
+	stopCh.Stop()
+	waitForSignal(t, done, nil, "ListenToRequests did not exit after stop signal")
+}
+
+func TestHandleInformerStoreRequest_SkipsWhenStopped(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	t.Run("stop signal already closed", func(t *testing.T) {
+		b := &blockingSnapshotBroker{
+			snapshotEntered: make(chan struct{}),
+			releaseSnapshot: make(chan struct{}),
+		}
+		stopCh := channels.NewStopChannel()
+		stopCh.Stop()
+		h := &Handler{
+			Log:    newTestLogger(t),
+			Broker: b,
+			stores: map[string]cache.Store{testPodsPipeline: newPodStore(t, 2)},
+			channelPool: map[string]channels.GenericChannel{
+				channels.Stop: stopCh,
+			},
+		}
+
+		h.handleInformerStoreRequest(newInformerStoreMessage())
+		h.sessionsWg.Wait()
+
+		if got := b.snapshotBatches.Load(); got != 0 {
+			t.Fatalf("published %d batches with closed stop signal, want 0", got)
+		}
+	})
+
+	t.Run("handler already stopped", func(t *testing.T) {
+		b := &blockingSnapshotBroker{
+			snapshotEntered: make(chan struct{}),
+			releaseSnapshot: make(chan struct{}),
+		}
+		stopCh := channels.NewStopChannel()
+		h := &Handler{
+			Log:     newTestLogger(t),
+			Broker:  b,
+			stopped: true,
+			stores:  map[string]cache.Store{testPodsPipeline: newPodStore(t, 2)},
+			channelPool: map[string]channels.GenericChannel{
+				channels.Stop: stopCh,
+			},
+		}
+
+		h.handleInformerStoreRequest(newInformerStoreMessage())
+		h.sessionsWg.Wait()
+
+		if got := b.snapshotBatches.Load(); got != 0 {
+			t.Fatalf("published %d batches after handler stopped, want 0", got)
+		}
+	})
+}
+
+func TestListStoreObjectsWithStop_AbortsOnClosedStop(t *testing.T) {
+	stopCh := make(chan struct{})
+	close(stopCh)
+
+	h := &Handler{
+		stores: map[string]cache.Store{testPodsPipeline: newPodStore(t, 3)},
+	}
+
+	objs, ok := h.listStoreObjectsWithStop(stopCh)
+	if ok {
+		t.Fatalf("listStoreObjectsWithStop returned ok=true with closed stopCh (len=%d)", len(objs))
+	}
+	if len(objs) != 0 {
+		t.Fatalf("len(objs) = %d, want 0", len(objs))
+	}
 }

@@ -57,7 +57,10 @@ func TestStartDiscoveryNilLogWithEmptyPipelinesDoesNotPanic(t *testing.T) {
 	}
 }
 
-const k8sKeyMetadata = "metadata"
+const (
+	k8sKeyMetadata  = "metadata"
+	k8sKeyNamespace = "namespace"
+)
 
 func TestStartDiscoveryNilLogWithNonEmptyPipelineAndPodEventDoesNotPanic(t *testing.T) {
 	h := newWatchListTestHandler(t, &config.MeshsyncConfig{
@@ -78,8 +81,8 @@ func TestStartDiscoveryNilLogWithNonEmptyPipelineAndPodEventDoesNotPanic(t *test
 			k8sKeyAPIVersion: "v1",
 			k8sKeyKind:       "Pod",
 			k8sKeyMetadata: map[string]interface{}{
-				k8sKeyName:  "nil-log-pod",
-				"namespace": testLogNamespace,
+				k8sKeyName:      "nil-log-pod",
+				k8sKeyNamespace: testLogNamespace,
 			},
 		},
 	}
