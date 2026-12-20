@@ -295,8 +295,11 @@ func assignKeyValueIDs(id string, kvs []*KubernetesKeyValue) {
 			continue
 		}
 		kv.ID = id
-		// Use a deterministic UUIDv5 so repeated ParseList calls for the same
-		// resource stay byte-identical for content-hash deduplication.
+		// Use a deterministic UUIDv5 keyed by (id, kind, key) so repeated
+		// ParseList calls stay byte-identical for content-hash deduplication
+		// and a key keeps a stable identity when its value changes. Content
+		// dedup hashes the full JSON (including Value), so value updates still
+		// publish.
 		kv.UniqueID = uuid.NewSHA1(uuid.NameSpaceOID, []byte(id+"\x00"+kv.Kind+"\x00"+kv.Key)).String()
 	}
 }

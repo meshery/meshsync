@@ -279,7 +279,7 @@ func crdEvent(eventType watch.EventType, group, plural, version string) watch.Ev
 		Object: &unstructured.Unstructured{Object: map[string]interface{}{
 			k8sKeyAPIVersion: "apiextensions.k8s.io/v1",
 			k8sKeyKind:       "CustomResourceDefinition",
-			"metadata":       map[string]interface{}{k8sKeyName: plural + "." + group},
+			k8sKeyMetadata:   map[string]interface{}{k8sKeyName: plural + "." + group},
 			"spec": map[string]interface{}{
 				"group":    group,
 				"names":    map[string]interface{}{"plural": plural},

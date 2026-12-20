@@ -666,6 +666,57 @@ func TestAssignKeyValueIDs_SkipsNilEntries(t *testing.T) {
 	}
 }
 
+// TestParseList_KeyValueUniqueIDStableAcrossValueChange pins identity-of-key
+// semantics: changing a label or annotation value keeps the same UniqueID,
+// while the serialized JSON still changes so content-hash deduplication
+// forwards the update.
+func TestParseList_KeyValueUniqueIDStableAcrossValueChange(t *testing.T) {
+	const (
+		clusterID     = "cluster-1"
+		resourceName  = "api"
+		annotationKey = "note"
+	)
+	build := func(labelVal, annotationVal string) KubernetesResource {
+		return ParseList(newUnstructured(map[string]interface{}{
+			k8sKeyAPIVersion: testWidgetAPIVersion,
+			k8sKeyKind:       testWidgetKind,
+			k8sKeyMetadata: map[string]interface{}{
+				k8sKeyName:        resourceName,
+				k8sKeyNamespace:   testDefaultNamespace,
+				k8sKeyLabels:      map[string]interface{}{k8sKeyApp: labelVal},
+				k8sKeyAnnotations: map[string]interface{}{annotationKey: annotationVal},
+			},
+		}), broker.Update, clusterID)
+	}
+
+	before := build("v1", "old-note")
+	after := build("v2", "new-note")
+
+	if before.ID != after.ID {
+		t.Fatalf("resource ID changed across value update: %q vs %q", before.ID, after.ID)
+	}
+	if before.KubernetesResourceMeta.Labels[0].UniqueID != after.KubernetesResourceMeta.Labels[0].UniqueID {
+		t.Fatalf("label UniqueID changed across value update: %q vs %q",
+			before.KubernetesResourceMeta.Labels[0].UniqueID, after.KubernetesResourceMeta.Labels[0].UniqueID)
+	}
+	if before.KubernetesResourceMeta.Annotations[0].UniqueID != after.KubernetesResourceMeta.Annotations[0].UniqueID {
+		t.Fatalf("annotation UniqueID changed across value update: %q vs %q",
+			before.KubernetesResourceMeta.Annotations[0].UniqueID, after.KubernetesResourceMeta.Annotations[0].UniqueID)
+	}
+
+	beforeJSON, err := json.Marshal(before)
+	if err != nil {
+		t.Fatalf("marshal before: %v", err)
+	}
+	afterJSON, err := json.Marshal(after)
+	if err != nil {
+		t.Fatalf("marshal after: %v", err)
+	}
+	if string(beforeJSON) == string(afterJSON) {
+		t.Fatal("serialized JSON did not change after label/annotation value update")
+	}
+}
+
 // assertJSONEqual compares a JSON string against an expected key/value map,
 // tolerating key-ordering differences that json.Marshal does not guarantee.
 func assertJSONEqual(t *testing.T, got string, want map[string]string) {
