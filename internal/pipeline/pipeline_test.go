@@ -229,6 +229,23 @@ func TestPipelineRun_EmptyAndCancel(t *testing.T) {
 	}
 }
 
+func watchEqualRVResync(t *testing.T, informer cache.SharedIndexInformer) <-chan struct{} {
+	t.Helper()
+	observed := make(chan struct{})
+	var once sync.Once
+	_, err := informer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+		UpdateFunc: func(oldObj, newObj any) {
+			oldU, ok1 := oldObj.(*unstructured.Unstructured)
+			newU, ok2 := newObj.(*unstructured.Unstructured)
+			if ok1 && ok2 && oldU.GetResourceVersion() == newU.GetResourceVersion() {
+				once.Do(func() { close(observed) })
+			}
+		},
+	})
+	require.NoError(t, err)
+	return observed
+}
+
 // TestInformerResyncVsFreshDiscoveryRecovery proves the FD2 Open Question 5
 // recovery contract directly against client-go's DynamicSharedInformerFactory:
 //
@@ -266,7 +283,7 @@ func TestInformerResyncVsFreshDiscoveryRecovery(t *testing.T) {
 		},
 	}
 
-	// Subtest 1: Periodic informer resync (non-zero resync period) on the same factory
+	// Subtest 1: Periodic informer resync (client-go minimumResyncPeriod is 1s) on the same factory
 	// fires UpdateFunc with unchanged resourceVersion, which is suppressed and never re-fires AddFunc.
 	t.Run("periodic informer resync does not re-fire AddFunc", func(t *testing.T) {
 		var mu sync.Mutex
@@ -278,7 +295,12 @@ func TestInformerResyncVsFreshDiscoveryRecovery(t *testing.T) {
 			return nil
 		}
 
-		factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 20*time.Millisecond, metav1.NamespaceAll, nil)
+		// client-go clamps non-zero resync periods to minimumResyncPeriod (1s).
+		// Attach an independent listener to prove an equal-RV resync UpdateFunc actually fired
+		// before asserting that the pipeline suppressed it and emitted only the initial Add.
+		factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, time.Second, metav1.NamespaceAll, nil)
+		resyncObserved := watchEqualRVResync(t, factory.ForResource(gadgetGVR).Informer())
+
 		stopCh := make(chan struct{})
 		defer func() {
 			close(stopCh)
@@ -296,8 +318,11 @@ func TestInformerResyncVsFreshDiscoveryRecovery(t *testing.T) {
 			return len(events) == 1
 		}, time.Second, 5*time.Millisecond)
 
-		// Wait across multiple 20ms periodic resync ticks; UpdateFunc must suppress every equal-RV resync.
-		time.Sleep(100 * time.Millisecond)
+		select {
+		case <-resyncObserved:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for client-go periodic informer resync to fire")
+		}
 
 		mu.Lock()
 		got := append([]broker.EventType(nil), events...)

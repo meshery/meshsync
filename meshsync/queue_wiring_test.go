@@ -151,7 +151,7 @@ func TestStartDiscovery_WiresQueuingWriterAndDecouplesSlowDownstream(t *testing.
 		t.Fatal("expected initial Add to reach downstream worker")
 	}
 
-	// Drive rapid updates while the worker is blocked: updates must coalesce onto the latest RV.
+	// Drive rapid updates while the worker is blocked on the initial Add.
 	for _, rv := range []string{"2", "3", "4"} {
 		_, err := client.Resource(queueTestGVR).Namespace(queueTestNamespace).Update(
 			context.Background(),
@@ -161,23 +161,15 @@ func TestStartDiscovery_WiresQueuingWriterAndDecouplesSlowDownstream(t *testing.
 		require.NoError(t, err)
 	}
 
-	require.Eventually(t, func() bool {
-		// Wait until informer has observed rv="4" in its store before releasing downstream.
-		h.storesMu.RLock()
-		store := h.stores[queueTestPipelineName]
-		h.storesMu.RUnlock()
-		if store == nil {
-			return false
-		}
-		item, exists, err := store.GetByKey(queueTestNamespace + "/web-0")
-		if err != nil || !exists {
-			return false
-		}
-		u, ok := item.(*unstructured.Unstructured)
-		return ok && u.GetResourceVersion() == "4"
-	}, time.Second, 5*time.Millisecond)
-
 	close(releaseDownstream)
+
+	// Wait until rv="4" has actually flowed through QueuingWriter to the downstream writer
+	// before stopping informers (checking only the informer store races listener distribution).
+	require.Eventually(t, func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(delivered) > 0 && delivered[len(delivered)-1] == "4"
+	}, 2*time.Second, 5*time.Millisecond)
 
 	// Closing stopCh + ShutdownInformer must stop informers and synchronously drain queued writes.
 	close(stopCh)

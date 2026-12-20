@@ -43,6 +43,10 @@ type Options struct {
 	// ListenToRequests starts the broker request listeners (broker output
 	// mode only).
 	ListenToRequests bool
+	// DisableQueue bypasses output.QueuingWriter so discovery writes directly
+	// to the downstream writer. Used for file-mode snapshots, which have no
+	// broker ReSync recovery path and must remain lossless.
+	DisableQueue bool
 }
 
 // Discoverer discovers a Kubernetes cluster through meshsync.Handler.
@@ -74,6 +78,7 @@ func New(opts Options) (*Discoverer, error) {
 		return nil, err
 	}
 	h.BlackList = opts.BlackList
+	h.DisableQueue = opts.DisableQueue
 	h.SetWatchList(opts.WatchList)
 
 	return &Discoverer{
