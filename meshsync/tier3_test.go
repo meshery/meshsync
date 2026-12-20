@@ -1116,3 +1116,63 @@ func TestTier3_RestartedPipelineSeesObjectsCreatedAfterRestart(t *testing.T) {
 	createVS("ratings-vs")
 	waitForObjects(3, "the restarted pipeline sees an object created after the restart")
 }
+
+// newTier3Informer builds a factory of its own only when the Handler has a
+// dynamic client; otherwise it falls back to the primary factory, which the
+// run must not shut down.
+func TestTier3_NewTier3InformerFallsBackWithoutDynamicClient(t *testing.T) {
+	primary := dynamicinformer.NewFilteredDynamicSharedInformerFactory(
+		dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()), 0, "", nil)
+
+	cases := map[string]struct {
+		kubeClient *mesherykube.Client
+		wantOwned  bool
+	}{
+		"no kube client":      {kubeClient: nil, wantOwned: false},
+		"no dynamic client":   {kubeClient: &mesherykube.Client{}, wantOwned: false},
+		"with dynamic client": {kubeClient: &mesherykube.Client{DynamicKubeClient: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())}, wantOwned: true},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			h, _ := newTier3TestHandler(t)
+			h.kubeClient = tc.kubeClient
+
+			inf, owned := h.newTier3Informer(infra.InfraIstio, primary)
+
+			assert.Equal(t, tc.wantOwned, owned)
+			if tc.wantOwned {
+				assert.NotSame(t, primary, inf)
+				inf.Shutdown()
+			} else {
+				assert.Same(t, primary, inf)
+			}
+		})
+	}
+}
+
+// A Tier-3 run whose pipeline fails must return right away, even while its stop
+// channel is still open, instead of holding its goroutine and tier3Wg.
+func TestTier3_FailedPipelineReturnsWithoutWaitingForStop(t *testing.T) {
+	h, _ := newTier3SnapshotTestHandler(t)
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	// A name that is not resource.version.group fails the pipeline's register step.
+	scoped := map[string]config.PipelineConfigs{
+		config.LocalResourceKey: {
+			{Name: "virtualservices", Events: config.DefaultEvents, Tier: config.Tier3},
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.runTier3Pipeline(infra.InfraIstio, scoped, stopCh)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(testWaitTimeout):
+		t.Fatal("runTier3Pipeline did not return after its pipeline failed")
+	}
+	assert.Empty(t, h.listStoreObjects())
+}

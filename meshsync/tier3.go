@@ -398,28 +398,31 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 		return
 	}
 	inf, owned := h.newTier3Informer(name, inf)
-	if owned {
-		// Keep the goroutine, and so tier3Wg, alive until the informers it
-		// started have exited, as they did when they ran on the primary factory.
-		defer func() {
-			<-stopCh
-			inf.Shutdown()
-		}()
-	}
 
 	h.logDebugf("Starting Tier-3 pipeline for %q", name)
 	pl := pipeline.New(h.Log, inf, h.emit, pipelineConfigs, stopCh, h.clusterID, h.outputFiltration)
 	result := pl.Run()
-	if result == nil {
-		h.logError(ErrNewPipeline(ErrNilPipelineResult()))
-		return
-	}
-	if result.Error != nil {
-		h.logError(ErrNewPipeline(result.Error))
+	if result == nil || result.Error != nil {
+		if result == nil {
+			h.logError(ErrNewPipeline(ErrNilPipelineResult()))
+		} else {
+			h.logError(ErrNewPipeline(result.Error))
+		}
+		if owned {
+			// Run fails only before its last stage starts the informers, so
+			// this returns at once and does not hold the goroutine.
+			inf.Shutdown()
+		}
 		return
 	}
 
 	h.registerTier3Stores(name, result, stopCh)
+	if owned {
+		// Keep the goroutine, and so tier3Wg, alive until the informers this
+		// run started have exited, as they did on the primary factory.
+		<-stopCh
+		inf.Shutdown()
+	}
 }
 
 // newTier3Informer gives one Tier-3 pipeline run an informer factory of its own.
