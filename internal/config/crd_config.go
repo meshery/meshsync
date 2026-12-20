@@ -6,6 +6,7 @@ import (
 	stderrors "errors"
 	"io"
 	stdlog "log"
+	"reflect"
 	"strings"
 
 	"github.com/meshery/meshkit/errors"
@@ -97,7 +98,23 @@ func isEmptyWatchListData(data map[string]string) bool {
 	return strings.TrimSpace(data["whitelist"]) == "" && strings.TrimSpace(data["blacklist"]) == ""
 }
 
+func isNilDynamicClient(dyClient dynamic.Interface) bool {
+	if dyClient == nil {
+		return true
+	}
+	v := reflect.ValueOf(dyClient)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
 func GetMeshsyncCRD(dyClient dynamic.Interface) (*unstructured.Unstructured, error) {
+	if isNilDynamicClient(dyClient) {
+		return nil, ErrNilDynamicClient()
+	}
 	// initialize the group version resource to access the custom resource
 	gvr := schema.GroupVersionResource{Version: version, Group: group, Resource: resource}
 	return dyClient.Resource(gvr).Namespace(namespace).Get(context.TODO(), crName, metav1.GetOptions{})
@@ -107,6 +124,12 @@ func GetMeshsyncCRD(dyClient dynamic.Interface) (*unstructured.Unstructured, err
 // resourceVersion set, the API server first replays the current object as an
 // ADDED event, so a fresh watch never starts from a stale (410 Gone) version.
 func WatchMeshsyncCR(ctx context.Context, dyClient dynamic.Interface) (watch.Interface, error) {
+	if isNilDynamicClient(dyClient) {
+		return nil, ErrNilDynamicClient()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	gvr := schema.GroupVersionResource{Version: version, Group: group, Resource: resource}
 	return dyClient.Resource(gvr).Namespace(namespace).Watch(ctx, metav1.ListOptions{
 		FieldSelector: fields.OneTermEqualSelector("metadata.name", crName).String(),
