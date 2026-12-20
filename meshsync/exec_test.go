@@ -1311,6 +1311,12 @@ func TestSessionContextCancelsOnStopSession(t *testing.T) {
 	ctx, cancel := h.sessionContext(sessionCh)
 	defer cancel()
 
+	select {
+	case <-ctx.Done():
+		t.Fatal("session context canceled before execCleanup")
+	default:
+	}
+
 	// Stopping the session via execCleanup must cancel the session context
 	// without closing the global handler stop channel.
 	execCleanup(h, id)
