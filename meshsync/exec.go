@@ -279,7 +279,7 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 	}
 	sizeQueue := newTerminalSizeQueueAdapter(t.MonitorSize(t.GetSize()))
 
-	ctx, cancel := h.stopContext()
+	ctx, cancel := h.sessionContext(sessionCh)
 	defer cancel()
 
 	go h.runExecTTY(ctx, id, req, t, sizeQueue, terminate, &childWg)
@@ -437,19 +437,7 @@ func (h *Handler) unsubscribeSessionInput(subject string) {
 }
 
 func execCleanup(h *Handler, id string) {
-	structChan, ok := h.getSession(id)
-	if !ok {
-		return
-	}
-
-	// Non-blocking: the session's loop terminates and stops receiving on this
-	// channel from several paths, so a plain send could deadlock the caller once
-	// the session has already ended. Dropping the signal is safe because the
-	// session tears itself down independently.
-	select {
-	case structChan <- struct{}{}:
-	default:
-	}
+	h.stopSession(id)
 }
 
 func generateID() string {
