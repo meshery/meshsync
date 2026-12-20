@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
+	"reflect"
 	"slices"
 	"time"
 
@@ -387,20 +388,16 @@ func stopChannelClosed(stopCh <-chan struct{}) bool {
 	}
 }
 
-// acquireSnapshotSlot serializes informer-store snapshots so bursts of
-// requests do not clone and serialize every store simultaneously, while still
-// aborting promptly if stopCh closes while waiting.
-func (h *Handler) acquireSnapshotSlot(stopCh <-chan struct{}) (func(), bool) {
-	if stopChannelClosed(stopCh) {
-		return nil, false
-	}
+// tryAcquireSnapshotSlot enforces at most one in-flight informer-store
+// snapshot without queueing extra goroutines behind a busy publish.
+func (h *Handler) tryAcquireSnapshotSlot() (func(), bool) {
 	h.snapshotOnce.Do(func() {
 		h.snapshotSem = make(chan struct{}, 1)
 	})
 	select {
 	case h.snapshotSem <- struct{}{}:
 		return func() { <-h.snapshotSem }, true
-	case <-stopCh:
+	default:
 		return nil, false
 	}
 }
@@ -431,21 +428,22 @@ func (h *Handler) handleInformerStoreRequest(request *broker.Message) {
 		return
 	}
 
+	release, ok := h.tryAcquireSnapshotSlot()
+	if !ok {
+		h.logWarnf("Dropping informer-store request for %q: snapshot already in flight", payload.Reply)
+		return
+	}
+
 	if !h.trackSession(func() {
+		defer release()
 		h.publishInformerStore(payload.Reply, stopCh)
 	}) {
+		release()
 		h.logDebugf("Dropping informer-store request: handler already stopped")
 	}
 }
 
 func (h *Handler) publishInformerStore(reply string, stopCh <-chan struct{}) {
-	release, ok := h.acquireSnapshotSlot(stopCh)
-	if !ok {
-		h.logDebugf("Aborting informer-store snapshot publish: stop signal received")
-		return
-	}
-	defer release()
-
 	parsedObjects, ok := h.listStoreObjectsWithStop(stopCh)
 	if !ok {
 		h.logDebugf("Aborting informer-store snapshot publish: stop signal received")
@@ -460,6 +458,10 @@ func (h *Handler) publishInformerStore(reply string, stopCh <-chan struct{}) {
 			h.logDebugf("Aborting informer-store snapshot publish: stop signal received")
 			return
 		}
+		// broker.Handler.Publish takes no context: MeshKit's NATS Publish writes
+		// into the client outbound buffer without waiting for the server, and
+		// ChannelBrokerHandler.Publish bounds waits via PublishToChannelDelay.
+		// A custom blocking Publish cannot be interrupted mid-call by stopCh.
 		if err := h.Broker.Publish(reply, &broker.Message{Object: batch}); err != nil {
 			h.logError(err)
 		}
@@ -513,6 +515,36 @@ func (h *Handler) publishMeshSyncMeta() {
 	}
 }
 
+func appendUniqueStore(stores []cache.Store, seen map[cache.Store]struct{}, store cache.Store) []cache.Store {
+	if store == nil {
+		return stores
+	}
+	if reflect.TypeOf(store).Comparable() {
+		if _, exists := seen[store]; exists {
+			return stores
+		}
+		seen[store] = struct{}{}
+	}
+	return append(stores, store)
+}
+
+func (h *Handler) collectSnapshotStores() []cache.Store {
+	h.storesMu.RLock()
+	defer h.storesMu.RUnlock()
+
+	stores := make([]cache.Store, 0, len(h.stores))
+	seenStores := make(map[cache.Store]struct{}, len(h.stores))
+	for _, v := range h.stores {
+		stores = appendUniqueStore(stores, seenStores, v)
+	}
+	for _, infraStores := range h.tier3Stores {
+		for _, v := range infraStores {
+			stores = appendUniqueStore(stores, seenStores, v)
+		}
+	}
+	return stores
+}
+
 func (h *Handler) listStoreObjects() []model.KubernetesResource {
 	parsedObjects, _ := h.listStoreObjectsWithStop(nil)
 	return parsedObjects
@@ -520,19 +552,14 @@ func (h *Handler) listStoreObjects() []model.KubernetesResource {
 
 func (h *Handler) listStoreObjectsWithStop(stopCh <-chan struct{}) ([]model.KubernetesResource, bool) {
 	objects := make([]interface{}, 0)
-	h.storesMu.RLock()
-	stores := make([]cache.Store, 0, len(h.stores))
-	for _, v := range h.stores {
-		stores = append(stores, v)
-	}
-	h.storesMu.RUnlock()
-	for _, v := range stores {
+	for _, v := range h.collectSnapshotStores() {
 		if stopChannelClosed(stopCh) {
 			return nil, false
 		}
 		objects = append(objects, v.List()...)
 	}
-	parsedObjects := make([]model.KubernetesResource, 0, len(objects))
+	parsedObjects := make([]model.KubernetesResource, 0)
+	seenUIDs := make(map[string]struct{})
 	for _, obj := range objects {
 		if stopChannelClosed(stopCh) {
 			return nil, false
@@ -543,6 +570,12 @@ func (h *Handler) listStoreObjectsWithStop(stopCh <-chan struct{}) ([]model.Kube
 		}
 		if !h.outputFiltration.NamespaceSet.Allows(resource.GetNamespace()) {
 			continue
+		}
+		if uid := string(resource.GetUID()); uid != "" {
+			if _, exists := seenUIDs[uid]; exists {
+				continue
+			}
+			seenUIDs[uid] = struct{}{}
 		}
 		parsedObjects = append(
 			parsedObjects,

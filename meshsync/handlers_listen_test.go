@@ -499,6 +499,57 @@ func TestListenToRequests_InformerStoreStopsOnStopSignal(t *testing.T) {
 	}
 }
 
+func TestListenToRequests_DropsConcurrentInformerStoreWhenBusy(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	b := &blockingSnapshotBroker{
+		requestChannelCaptureBroker: requestChannelCaptureBroker{
+			Handler:    channel.NewChannelBrokerHandler(),
+			subscribed: make(chan chan *broker.Message, 1),
+		},
+		snapshotEntered: make(chan struct{}),
+		releaseSnapshot: make(chan struct{}),
+		metaPublished:   make(chan struct{}),
+	}
+
+	// 6 pods produce 2 batches (5, 1) for a single accepted snapshot.
+	h, reqCh, stopCh, done := startListenToRequestsWithStores(t, b, map[string]cache.Store{
+		testPodsPipeline: newPodStore(t, 6),
+	})
+	cleanup := func() {
+		close(b.releaseSnapshot)
+		stopCh.Stop()
+		<-done
+		h.sessionsWg.Wait()
+	}
+
+	reqCh <- newInformerStoreMessage()
+	waitForSignal(t, b.snapshotEntered, cleanup, "first informer-store snapshot did not begin publishing")
+
+	// Second snapshot arriving while the first is in flight must be dropped
+	// without queueing a goroutine, while metadata requests still run.
+	reqCh <- newInformerStoreMessage()
+	reqCh <- &broker.Message{Request: &broker.RequestObject{Entity: meshsyncMetaEntity}}
+	waitForSignal(t, b.metaPublished, cleanup, "metadata request did not run after dropped snapshot")
+
+	close(b.releaseSnapshot)
+	h.sessionsWg.Wait()
+
+	if got := b.snapshotBatches.Load(); got != 2 {
+		t.Fatalf("published %d batches across overlapping requests, want 2 (second request dropped)", got)
+	}
+
+	// Once the first snapshot finishes, the slot is released for future requests.
+	h.handleInformerStoreRequest(newInformerStoreMessage())
+	h.sessionsWg.Wait()
+	if got := b.snapshotBatches.Load(); got != 4 {
+		t.Fatalf("published %d batches after sequential follow-up request, want 4", got)
+	}
+
+	stopCh.Stop()
+	waitForSignal(t, done, nil, "ListenToRequests did not exit after stop signal")
+}
+
 func TestHandleInformerStoreRequest_SkipsWhenStopped(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 

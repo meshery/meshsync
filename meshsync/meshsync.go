@@ -43,6 +43,7 @@ type Handler struct {
 	poolTickerInterval    time.Duration
 	stores                map[string]cache.Store
 	storesMu              sync.RWMutex
+	tier3Stores           map[string]map[string]cache.Store
 	// emit receives every discovered resource. New sets it to the given
 	// output.Writer (via discovery.WriterEmitFunc); the Kubernetes Discoverer
 	// replaces it with its own EmitFunc before Run starts.
