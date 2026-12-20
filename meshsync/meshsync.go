@@ -34,7 +34,7 @@ type Handler struct {
 	// read-only after construction. Dynamic exec/log-stream sessions live in
 	// sessions (guarded by sessionsMu), not here, so the two never race.
 	channelPool           map[string]channels.GenericChannel
-	sessions              map[string]channels.StructChannel
+	sessions              map[string]channels.StopChannel
 	sessionsMu            sync.Mutex
 	sessionsWg            sync.WaitGroup
 	snapshotOnce          sync.Once
@@ -137,7 +137,7 @@ func New(
 		kubeClient:       kubeClient,
 		clusterID:        clusterID,
 		channelPool:      pool,
-		sessions:         make(map[string]channels.StructChannel),
+		sessions:         make(map[string]channels.StopChannel),
 		tier3Managers:    make(map[string]*tier3Pipeline),
 		tier3Delegated:   make(map[string]infra.DetectedInfra),
 		outputFiltration: outputFiltration,
