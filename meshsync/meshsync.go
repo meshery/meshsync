@@ -69,8 +69,12 @@ type Handler struct {
 	DebounceDuration  time.Duration
 	InformerUpdater   func() error
 	DiscoveryStarter  func(pipelineCh chan struct{})
+	QueueConfig       output.QueueConfig
+	DisableQueue      bool
 	lifecycleMu       sync.Mutex
 	currentPipelineCh chan struct{}
+	currentQueue      *output.QueuingWriter
+	currentEmit       discovery.EmitFunc
 	discoveryWg       sync.WaitGroup
 	stopped           bool
 
