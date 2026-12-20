@@ -46,6 +46,7 @@ const (
 	testIstioGroup     = "networking.istio.io"
 	testIstioVSPlural  = "virtualservices"
 	testIstioVSVersion = "v1beta1"
+	testIstioVSList    = "VirtualServiceList"
 	testPromGroup      = "monitoring.coreos.com"
 	testPromPlural     = "prometheuses"
 	testPromVersion    = "v1"
@@ -422,7 +423,7 @@ func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {
 	}
 	scheme := runtime.NewScheme()
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
-		vsGVR: "VirtualServiceList",
+		vsGVR: testIstioVSList,
 	})
 	inf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynClient, 0, "", nil)
 
@@ -845,7 +846,7 @@ func newTier3SnapshotTestHandler(t *testing.T, objects ...runtime.Object) (*Hand
 	}
 	scheme := runtime.NewScheme()
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
-		vsGVR: "VirtualServiceList",
+		vsGVR: testIstioVSList,
 	}, objects...)
 	inf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynClient, 0, "", nil)
 
@@ -1084,7 +1085,7 @@ func TestTier3_RegisterStoresWarnsOnInvalidOrEmptyResultData(t *testing.T) {
 func TestTier3_RestartedPipelineSeesObjectsCreatedAfterRestart(t *testing.T) {
 	vsGVR := schema.GroupVersionResource{Group: testIstioGroup, Version: testIstioVSVersion, Resource: testIstioVSPlural}
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
-		vsGVR: "VirtualServiceList",
+		vsGVR: testIstioVSList,
 	}, newTestVirtualService("reviews-vs", "default"))
 	createVS := func(name string) {
 		t.Helper()
