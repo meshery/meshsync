@@ -24,6 +24,7 @@ import (
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/internal/pipeline"
+	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -396,6 +397,15 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 		h.logWarnf("Tier-3 pipeline for %q skipped: informer is nil", name)
 		return
 	}
+	inf, owned := h.newTier3Informer(name, inf)
+	if owned {
+		// Keep the goroutine, and so tier3Wg, alive until the informers it
+		// started have exited, as they did when they ran on the primary factory.
+		defer func() {
+			<-stopCh
+			inf.Shutdown()
+		}()
+	}
 
 	h.logDebugf("Starting Tier-3 pipeline for %q", name)
 	pl := pipeline.New(h.Log, inf, h.emit, pipelineConfigs, stopCh, h.clusterID, h.outputFiltration)
@@ -410,6 +420,28 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 	}
 
 	h.registerTier3Stores(name, result, stopCh)
+}
+
+// newTier3Informer gives one Tier-3 pipeline run an informer factory of its own.
+//
+// A shared informer factory never restarts an informer it has already stopped:
+// Start skips every resource it started before, and AddEventHandler refuses a
+// stopped informer. A pipeline stopped with its stopCh (infra gone, or its
+// scoped config changed) and started again on the primary factory therefore
+// listed the old objects once and then never saw another event. With a factory
+// per run the new pipeline starts fresh informers. The primary factory is the
+// fallback when the Handler has no dynamic client to build one from. The bool
+// reports whether the factory is the run's own, and so the caller's to shut down.
+func (h *Handler) newTier3Informer(name string, primary dynamicinformer.DynamicSharedInformerFactory) (dynamicinformer.DynamicSharedInformerFactory, bool) {
+	if h.kubeClient == nil || h.kubeClient.DynamicKubeClient == nil {
+		return primary, false
+	}
+	listOptionsFunc, err := GetListOptionsFunc(h.Config)
+	if err != nil {
+		h.logWarnf("Tier-3 pipeline for %q uses the primary informer factory: %v", name, err)
+		return primary, false
+	}
+	return GetDynamicInformer(h.Config, h.kubeClient.DynamicKubeClient, listOptionsFunc), true
 }
 
 func (h *Handler) registerTier3Stores(name string, result *pipeline.Result, stopCh chan struct{}) {

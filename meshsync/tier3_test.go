@@ -24,6 +24,7 @@ import (
 	"github.com/meshery/meshkit/config/provider"
 	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/logger"
+	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
 	"github.com/meshery/meshsync/internal/infra"
@@ -31,6 +32,7 @@ import (
 	"github.com/meshery/meshsync/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -850,6 +852,7 @@ func newTier3SnapshotTestHandler(t *testing.T, objects ...runtime.Object) (*Hand
 	h, _ := newTier3TestHandler(t)
 	h.Log = log
 	h.informer = inf
+	h.kubeClient = &mesherykube.Client{DynamicKubeClient: dynClient}
 	h.tier3Starter = nil
 	h.SetEmitFunc(discovery.EmitFunc(func(_ model.DiscoveredResource, _ broker.EventType, _ config.PipelineConfig) error {
 		return nil
@@ -1073,4 +1076,43 @@ func TestTier3_RegisterStoresWarnsOnInvalidOrEmptyResultData(t *testing.T) {
 	assert.Contains(t, warnings[1], "custom-infra")
 	assert.Contains(t, warnings[1], "empty store map")
 	assert.Empty(t, h.listStoreObjects())
+}
+
+// A Tier-3 pipeline that is stopped and started again (its infra went away and
+// came back, or its scoped config changed) must watch live: an object created
+// after the restart has to reach the store.
+func TestTier3_RestartedPipelineSeesObjectsCreatedAfterRestart(t *testing.T) {
+	vsGVR := schema.GroupVersionResource{Group: testIstioGroup, Version: testIstioVSVersion, Resource: testIstioVSPlural}
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		vsGVR: "VirtualServiceList",
+	}, newTestVirtualService("reviews-vs", "default"))
+	createVS := func(name string) {
+		t.Helper()
+		_, err := dynClient.Resource(vsGVR).Namespace("default").Create(t.Context(), newTestVirtualService(name, "default"), metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+
+	h, crdStores := newTier3SnapshotTestHandler(t)
+	waitForObjects := func(n int, msg string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			return len(h.listStoreObjects()) == n
+		}, testWaitTimeout, 20*time.Millisecond, msg)
+	}
+	h.informer = dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynClient, 0, "", nil)
+	h.kubeClient = &mesherykube.Client{DynamicKubeClient: dynClient}
+	cfg := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
+
+	h.runInfraDetectionAndTier3(cfg, crdStores)
+	waitForObjects(1, "the first pipeline lists the existing object")
+	createVS("details-vs")
+	waitForObjects(2, "the first pipeline sees a new object")
+
+	h.runInfraDetectionAndTier3(cfg, map[string]cache.Store{})
+	assert.Empty(t, h.listStoreObjects())
+	h.runInfraDetectionAndTier3(cfg, crdStores)
+	waitForObjects(2, "the restarted pipeline lists both objects")
+
+	createVS("ratings-vs")
+	waitForObjects(3, "the restarted pipeline sees an object created after the restart")
 }
