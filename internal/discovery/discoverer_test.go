@@ -87,3 +87,50 @@ func TestWriterEmitFuncRejectsNonKubernetesResource(t *testing.T) {
 	assert.Equal(t, ErrUnsupportedResourceCode, meshkiterrors.GetCode(err))
 	assert.Empty(t, w.written)
 }
+
+func TestWriterEmitFuncNilWriter(t *testing.T) {
+	kr := model.KubernetesResource{ID: "id-1", Kind: "Pod", ClusterID: "cluster-1"}
+	res := model.NewKubernetesDiscoveredResource(kr, "cluster-1")
+
+	t.Run("untyped nil", func(t *testing.T) {
+		var err error
+		require.NotPanics(t, func() {
+			err = WriterEmitFunc(nil)(res, broker.Add, config.PipelineConfig{})
+		})
+		require.Error(t, err)
+		assert.Equal(t, ErrNilWriterCode, meshkiterrors.GetCode(err))
+	})
+
+	t.Run("typed nil", func(t *testing.T) {
+		var typedNil *recordingWriter
+		var err error
+		require.NotPanics(t, func() {
+			err = WriterEmitFunc(typedNil)(res, broker.Add, config.PipelineConfig{})
+		})
+		require.Error(t, err)
+		assert.Equal(t, ErrNilWriterCode, meshkiterrors.GetCode(err))
+	})
+}
+
+func TestNilRegistryDoesNotPanic(t *testing.T) {
+	var r *Registry
+
+	require.NotPanics(t, func() {
+		r.Register("nil-stub", func() (Discoverer, error) { return &stubDiscoverer{platform: "nil-stub"}, nil })
+	})
+	assert.Nil(t, r.Platforms())
+
+	d, err := r.Build("nil-stub")
+	assert.Nil(t, d)
+	require.Error(t, err)
+	assert.Equal(t, ErrUnknownPlatformCode, meshkiterrors.GetCode(err))
+}
+
+func TestErrBuildDiscovererNilErrorDoesNotPanic(t *testing.T) {
+	var err error
+	require.NotPanics(t, func() {
+		err = ErrBuildDiscoverer("kubernetes", nil)
+	})
+	require.Error(t, err)
+	assert.Equal(t, ErrBuildDiscovererCode, meshkiterrors.GetCode(err))
+}

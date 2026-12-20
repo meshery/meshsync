@@ -10,6 +10,7 @@ package discovery
 
 import (
 	"context"
+	"reflect"
 	"sync"
 
 	"github.com/meshery/meshkit/broker"
@@ -57,8 +58,24 @@ type EmitFunc func(res model.DiscoveredResource, evtype broker.EventType, cfg co
 // the broker messages and snapshot files it produces are unchanged. Resources
 // without a Kubernetes payload are rejected until the output writers accept the
 // platform-agnostic envelope.
+func isNilWriter(w output.Writer) bool {
+	if w == nil {
+		return true
+	}
+	v := reflect.ValueOf(w)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
 func WriterEmitFunc(w output.Writer) EmitFunc {
 	return func(res model.DiscoveredResource, evtype broker.EventType, cfg config.PipelineConfig) error {
+		if isNilWriter(w) {
+			return ErrNilWriter()
+		}
 		if res.Kubernetes == nil {
 			return ErrUnsupportedResource(res.Platform, res.Kind)
 		}
@@ -86,6 +103,9 @@ func NewRegistry() *Registry {
 
 // Register adds the factory for a platform, replacing any earlier one.
 func (r *Registry) Register(platform string, factory Factory) {
+	if r == nil {
+		return
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if r.factories == nil {
@@ -96,6 +116,9 @@ func (r *Registry) Register(platform string, factory Factory) {
 
 // Platforms returns the registered platform names.
 func (r *Registry) Platforms() []string {
+	if r == nil {
+		return nil
+	}
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	platforms := make([]string, 0, len(r.factories))
@@ -107,6 +130,9 @@ func (r *Registry) Platforms() []string {
 
 // Build constructs a new Discoverer for the given platform.
 func (r *Registry) Build(platform string) (Discoverer, error) {
+	if r == nil {
+		return nil, ErrUnknownPlatform(platform)
+	}
 	r.mu.RLock()
 	factory, ok := r.factories[platform]
 	r.mu.RUnlock()
