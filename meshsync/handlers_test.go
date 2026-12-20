@@ -1054,6 +1054,62 @@ func TestRunLifecycleAndChannelsNilLogDoNotPanic(t *testing.T) {
 	assertRunResyncAndStop(t, h, stopCh, resyncCh, restarted)
 }
 
+func TestRestartDiscovery_AbortsWhenUpdateInformerFails(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	var starts atomic.Int32
+	started := make(chan struct{}, 2)
+	updateErr := ErrNilClient()
+	h := &Handler{
+		Log: newTestLogger(t),
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: channels.NewStopChannel(),
+		},
+		InformerUpdater: func() error {
+			return updateErr
+		},
+		DiscoveryStarter: func(ch chan struct{}) {
+			starts.Add(1)
+			started <- struct{}{}
+			<-ch
+		},
+	}
+	defer func() {
+		h.lifecycleMu.Lock()
+		h.stopped = true
+		h.stopCurrentDiscoveryLocked()
+		h.lifecycleMu.Unlock()
+		h.discoveryWg.Wait()
+	}()
+
+	// Simulate an active discovery run that restartDiscovery drains first.
+	h.lifecycleMu.Lock()
+	h.startAndTrackDiscoveryLocked()
+	h.lifecycleMu.Unlock()
+	<-started
+
+	if stopped := h.restartDiscovery(nil); stopped {
+		t.Fatal("restartDiscovery() returned stopped=true on updateInformer error")
+	}
+	if got := starts.Load(); got != 1 {
+		t.Fatalf("DiscoveryStarter called %d times after failed UpdateInformer, want 1", got)
+	}
+
+	// A later resync where UpdateInformer succeeds must resume discovery.
+	updateErr = nil
+	if stopped := h.restartDiscovery(nil); stopped {
+		t.Fatal("restartDiscovery() returned stopped=true after UpdateInformer recovered")
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DiscoveryStarter did not resume after UpdateInformer recovered")
+	}
+	if got := starts.Load(); got != 2 {
+		t.Fatalf("DiscoveryStarter called %d times after recovery, want 2", got)
+	}
+}
+
 func TestWatchIteration_StopsWhenStopChannelCloses(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 

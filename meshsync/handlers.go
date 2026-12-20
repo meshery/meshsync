@@ -199,9 +199,13 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 		}
 	}
 
-	// Update informer before starting new discovery
+	// Update informer before starting new discovery. If replacement fails, the
+	// previous informer factory may already be stopped, so drain the queue and
+	// leave discovery paused rather than restarting on a dead factory.
 	if err := h.updateInformer(); err != nil {
 		h.logError(ErrNewInformer(err))
+		h.drainCurrentQueue()
+		return false
 	}
 	// Drain the previous discovery run's output queue now that its informers
 	// have been shut down, before starting a fresh discovery run and queue.
