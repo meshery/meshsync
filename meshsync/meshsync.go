@@ -37,6 +37,8 @@ type Handler struct {
 	sessions              map[string]channels.StructChannel
 	sessionsMu            sync.Mutex
 	sessionsWg            sync.WaitGroup
+	snapshotOnce          sync.Once
+	snapshotSem           chan struct{}
 	streamChannelPoolOnce sync.Once
 	poolTickerInterval    time.Duration
 	stores                map[string]cache.Store

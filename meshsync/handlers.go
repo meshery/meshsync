@@ -375,6 +375,33 @@ func (h *Handler) handleLogRequest(
 	}
 }
 
+// stopChannelClosed reports whether stopCh has already been closed.
+func stopChannelClosed(stopCh <-chan struct{}) bool {
+	if stopCh == nil {
+		return false
+	}
+	select {
+	case <-stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// tryAcquireSnapshotSlot enforces at most one in-flight informer-store
+// snapshot without queueing extra goroutines behind a busy publish.
+func (h *Handler) tryAcquireSnapshotSlot() (func(), bool) {
+	h.snapshotOnce.Do(func() {
+		h.snapshotSem = make(chan struct{}, 1)
+	})
+	select {
+	case h.snapshotSem <- struct{}{}:
+		return func() { <-h.snapshotSem }, true
+	default:
+		return nil, false
+	}
+}
+
 // TODO: Add this to the broker pkg
 func (h *Handler) handleInformerStoreRequest(request *broker.Message) {
 	if h.Broker == nil {
@@ -395,11 +422,47 @@ func (h *Handler) handleInformerStoreRequest(request *broker.Message) {
 		return
 	}
 
-	objects := splitIntoMultipleSlices(h.listStoreObjects(), 5) //  performance of NATS is bound to degrade if huge messages are sent
-	h.logDebugf("Publishing the data from informer stores to the subject: %s", payload.Reply)
+	stopCh := h.stopSignal()
+	if stopChannelClosed(stopCh) {
+		h.logDebugf("Dropping informer-store request: stop signal received")
+		return
+	}
+
+	release, ok := h.tryAcquireSnapshotSlot()
+	if !ok {
+		h.logWarnf("Dropping informer-store request for %q: snapshot already in flight", payload.Reply)
+		return
+	}
+
+	if !h.trackSession(func() {
+		defer release()
+		h.publishInformerStore(payload.Reply, stopCh)
+	}) {
+		release()
+		h.logDebugf("Dropping informer-store request: handler already stopped")
+	}
+}
+
+func (h *Handler) publishInformerStore(reply string, stopCh <-chan struct{}) {
+	parsedObjects, ok := h.listStoreObjectsWithStop(stopCh)
+	if !ok {
+		h.logDebugf("Aborting informer-store snapshot publish: stop signal received")
+		return
+	}
+
+	objects := splitIntoMultipleSlices(parsedObjects, 5) //  performance of NATS is bound to degrade if huge messages are sent
+	h.logDebugf("Publishing the data from informer stores to the subject: %s", reply)
 
 	for _, batch := range objects {
-		if err := h.Broker.Publish(payload.Reply, &broker.Message{Object: batch}); err != nil {
+		if stopChannelClosed(stopCh) {
+			h.logDebugf("Aborting informer-store snapshot publish: stop signal received")
+			return
+		}
+		// broker.Handler.Publish takes no context: MeshKit's NATS Publish writes
+		// into the client outbound buffer without waiting for the server, and
+		// ChannelBrokerHandler.Publish bounds waits via PublishToChannelDelay.
+		// A custom blocking Publish cannot be interrupted mid-call by stopCh.
+		if err := h.Broker.Publish(reply, &broker.Message{Object: batch}); err != nil {
 			h.logError(err)
 		}
 	}
@@ -483,13 +546,24 @@ func (h *Handler) collectSnapshotStores() []cache.Store {
 }
 
 func (h *Handler) listStoreObjects() []model.KubernetesResource {
+	parsedObjects, _ := h.listStoreObjectsWithStop(nil)
+	return parsedObjects
+}
+
+func (h *Handler) listStoreObjectsWithStop(stopCh <-chan struct{}) ([]model.KubernetesResource, bool) {
 	objects := make([]interface{}, 0)
 	for _, v := range h.collectSnapshotStores() {
+		if stopChannelClosed(stopCh) {
+			return nil, false
+		}
 		objects = append(objects, v.List()...)
 	}
 	parsedObjects := make([]model.KubernetesResource, 0)
 	seenUIDs := make(map[string]struct{})
 	for _, obj := range objects {
+		if stopChannelClosed(stopCh) {
+			return nil, false
+		}
 		resource, ok := obj.(*unstructured.Unstructured)
 		if !ok {
 			continue
@@ -512,7 +586,7 @@ func (h *Handler) listStoreObjects() []model.KubernetesResource {
 			),
 		)
 	}
-	return parsedObjects
+	return parsedObjects, true
 }
 
 const (
