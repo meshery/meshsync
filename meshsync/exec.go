@@ -310,6 +310,8 @@ func (h *Handler) runExecTTY(
 ) {
 	defer childWg.Done()
 	defer terminate()
+	streamCtx, cancelStream := context.WithCancel(ctx)
+	defer cancelStream()
 
 	fn := func() error {
 		request := h.kubeClient.KubeClient.CoreV1().RESTClient().Post().
@@ -326,12 +328,12 @@ func (h *Handler) runExecTTY(
 			TTY:       true,
 		}, scheme.ParameterCodec)
 
-		exec, postErr := newSessionAwareSPDYExecutor(&h.kubeClient.RestConfig, "POST", request.URL())
+		exec, postErr := newSessionAwareSPDYExecutor(streamCtx, &h.kubeClient.RestConfig, "POST", request.URL())
 		if postErr != nil {
 			return postErr
 		}
 
-		return exec.StreamWithContext(ctx, remotecommand.StreamOptions{
+		return exec.StreamWithContext(streamCtx, remotecommand.StreamOptions{
 			Stdin:             tty.In,
 			Stdout:            tty.Out,
 			Stderr:            tty.Out,

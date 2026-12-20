@@ -1102,13 +1102,15 @@ func TestExecSessionStopCancelsStalledSPDYUpgrade(t *testing.T) {
 	upgradeCanceled := make(chan struct{})
 	release := make(chan struct{})
 	var releaseOnce sync.Once
+	var upgradeStartedOnce sync.Once
+	var upgradeCanceledOnce sync.Once
 	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
 
 	h := newExecTestHarness(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
-		close(upgradeStarted)
+		upgradeStartedOnce.Do(func() { close(upgradeStarted) })
 		select {
 		case <-r.Context().Done():
-			close(upgradeCanceled)
+			upgradeCanceledOnce.Do(func() { close(upgradeCanceled) })
 		case <-release:
 		}
 	}))
