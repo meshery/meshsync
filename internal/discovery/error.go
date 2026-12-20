@@ -9,6 +9,7 @@ const (
 	ErrUnsupportedResourceCode  = "1018"
 	ErrDiscoverNotSupportedCode = "1019"
 	ErrUnknownPlatformCode      = "1020"
+	ErrNilWriterCode            = "1038"
 )
 
 func ErrUnknownPlatform(platform string) error {
@@ -22,12 +23,26 @@ func ErrUnknownPlatform(platform string) error {
 }
 
 func ErrBuildDiscoverer(platform string, err error) error {
+	details := []string{"Building the discoverer for platform " + platform + " failed"}
+	if err != nil {
+		details = append(details, err.Error())
+	}
 	return errors.New(
 		ErrBuildDiscovererCode, errors.Alert,
 		[]string{"Unable to build the discoverer"},
-		[]string{"Building the discoverer for platform " + platform + " failed", err.Error()},
+		details,
 		[]string{"The platform client could not be initialized"},
 		[]string{"Check that the platform is reachable and its credentials are valid"},
+	)
+}
+
+func ErrNilWriter() error {
+	return errors.New(
+		ErrNilWriterCode, errors.Alert,
+		[]string{"Output writer is nil"},
+		[]string{"WriterEmitFunc was invoked with a nil output.Writer"},
+		[]string{"The discovery emit adapter was initialized with a nil or typed-nil output writer"},
+		[]string{"Pass a non-nil output.Writer to WriterEmitFunc"},
 	)
 }
 

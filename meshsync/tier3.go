@@ -42,6 +42,30 @@ func (p *tier3Pipeline) stop() {
 	})
 }
 
+// setTier3Stores saves synced Tier-3 informer stores for infraName under storesMu (keep lock order tier3Mu --> storesMu)
+func (h *Handler) setTier3Stores(infraName string, stores map[string]cache.Store) {
+	h.storesMu.Lock()
+	defer h.storesMu.Unlock()
+	if h.tier3Stores == nil {
+		h.tier3Stores = make(map[string]map[string]cache.Store)
+	}
+	h.tier3Stores[infraName] = stores
+}
+
+// deleteTier3Stores removes Tier-3 informer stores for infraName under storesMu (keep lock order tier3Mu --> storesMu)
+func (h *Handler) deleteTier3Stores(infraName string) {
+	h.storesMu.Lock()
+	defer h.storesMu.Unlock()
+	delete(h.tier3Stores, infraName)
+}
+
+// clearTier3Stores removes Tier-3 informer stores under storesMu during teardown (keep lock order tier3Mu --> storesMu)
+func (h *Handler) clearTier3Stores() {
+	h.storesMu.Lock()
+	defer h.storesMu.Unlock()
+	h.tier3Stores = nil
+}
+
 // loadDiscoveryConfig returns the active DiscoveryConfig if tier-config was
 // provided in the MeshSync CR (or stored under config.DiscoveryKey), or nil
 // when running in legacy whitelist/blacklist mode.
@@ -245,6 +269,7 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 			h.logDebugf("Stopping Tier-3 pipeline for %q (undetected or disabled)", name)
 			mgr.stop()
 			delete(h.tier3Managers, name)
+			h.deleteTier3Stores(name)
 		}
 	}
 
@@ -260,6 +285,7 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 			h.logDebugf("Restarting Tier-3 pipeline for %q (scoped config changed)", name)
 			mgr.stop()
 			delete(h.tier3Managers, name)
+			h.deleteTier3Stores(name)
 		}
 		if len(scoped) == 0 {
 			h.logDebugf("Skipping Tier-3 pipeline for %q: no scoped pipeline configs for key %q", name, d.Tier3ResourceKey)
@@ -380,7 +406,38 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 	}
 	if result.Error != nil {
 		h.logError(ErrNewPipeline(result.Error))
+		return
 	}
+
+	h.registerTier3Stores(name, result, stopCh)
+}
+
+func (h *Handler) registerTier3Stores(name string, result *pipeline.Result, stopCh chan struct{}) {
+	stores, ok := result.Data.(map[string]cache.Store)
+	if !ok {
+		h.logWarnf("Tier-3 pipeline for %q returned unexpected result data type %T (expected map[string]cache.Store); snapshot stores not registered", name, result.Data)
+		return
+	}
+	if len(stores) == 0 {
+		h.logWarnf("Tier-3 pipeline for %q returned empty store map; snapshot stores not registered", name)
+		return
+	}
+
+	h.tier3Mu.Lock()
+	defer h.tier3Mu.Unlock()
+
+	select {
+	case <-stopCh:
+		return
+	default:
+	}
+
+	activeMgr, ok := h.tier3Managers[name]
+	if !ok || activeMgr == nil || activeMgr.stopCh != stopCh {
+		return
+	}
+
+	h.setTier3Stores(name, stores)
 }
 
 // ShutdownTier3Pipelines stops every running Tier-3 pipeline, clears the active
@@ -395,6 +452,7 @@ func (h *Handler) ShutdownTier3Pipelines() {
 		mgr.stop()
 		delete(h.tier3Managers, name)
 	}
+	h.clearTier3Stores()
 	h.tier3Mu.Unlock()
 
 	h.tier3Wg.Wait()
