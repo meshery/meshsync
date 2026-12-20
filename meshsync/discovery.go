@@ -108,6 +108,17 @@ func (h *Handler) loadPipelineConfigs() (map[string]config.PipelineConfigs, erro
 	return pipelineConfigs, nil
 }
 
+func (h *Handler) abortIfPipelineCanceled(pipelineCh <-chan struct{}, drainQueue bool) bool {
+	if !stopChannelClosed(pipelineCh) {
+		return false
+	}
+	if drainQueue {
+		h.drainCurrentQueue()
+	}
+	h.logDebugf("startDiscovery: pipeline canceled before completing sync, keeping previous stores")
+	return true
+}
+
 func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	pipelineConfigs, err := h.loadPipelineConfigs()
 	if err != nil {
@@ -123,10 +134,21 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 		return
 	}
 
+	if h.abortIfPipelineCanceled(pipelineCh, false) {
+		return
+	}
+
 	emit := h.prepareRunEmit()
 	h.logDebugf("Pipeline started")
 	pl := pipeline.New(h.Log, inf, emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration)
 	result := pl.Run()
+	if h.abortIfPipelineCanceled(pipelineCh, true) {
+		return
+	}
+	h.applyDiscoveryResult(result)
+}
+
+func (h *Handler) applyDiscoveryResult(result *pipeline.Result) {
 	if result == nil {
 		h.drainCurrentQueue()
 		h.logError(ErrNewPipeline(ErrNilPipelineResult()))
