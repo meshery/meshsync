@@ -257,15 +257,7 @@
         "name": "meshsync",
         "type": "controller"
       },
-      "numericCode": "1017",
-      "severity": "alert",
-      "shortDescription": "Unable to build the discoverer",
-      "probableCause": [
-        "The platform client could not be initialized"
-      ],
-      "suggestedRemediation": [
-        "Check that the platform is reachable and its credentials are valid"
-      ]
+      "numericCode": "1017"
     },
     {
       "code": "meshsync-1018",
@@ -608,6 +600,24 @@
       ],
       "suggestedRemediation": [
         "Populate at least one stage and step before calling Pipeline.Run"
+      ]
+    },
+    {
+      "code": "meshsync-1038",
+      "moniker": "ErrNilWriterCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1038",
+      "severity": "alert",
+      "shortDescription": "Output writer is nil",
+      "longDescription": "WriterEmitFunc was invoked with a nil output.Writer",
+      "probableCause": [
+        "The discovery emit adapter was initialized with a nil or typed-nil output writer"
+      ],
+      "suggestedRemediation": [
+        "Pass a non-nil output.Writer to WriterEmitFunc"
       ]
     }
   ],
