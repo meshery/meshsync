@@ -326,7 +326,7 @@ func (h *Handler) runExecTTY(
 			TTY:       true,
 		}, scheme.ParameterCodec)
 
-		exec, postErr := remotecommand.NewSPDYExecutor(&h.kubeClient.RestConfig, "POST", request.URL())
+		exec, postErr := newSessionAwareSPDYExecutor(&h.kubeClient.RestConfig, "POST", request.URL())
 		if postErr != nil {
 			return postErr
 		}
