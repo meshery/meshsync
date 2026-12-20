@@ -58,6 +58,18 @@ type EmitFunc func(res model.DiscoveredResource, evtype broker.EventType, cfg co
 // the broker messages and snapshot files it produces are unchanged. Resources
 // without a Kubernetes payload are rejected until the output writers accept the
 // platform-agnostic envelope.
+func WriterEmitFunc(w output.Writer) EmitFunc {
+	return func(res model.DiscoveredResource, evtype broker.EventType, cfg config.PipelineConfig) error {
+		if isNilWriter(w) {
+			return ErrNilWriter()
+		}
+		if res.Kubernetes == nil {
+			return ErrUnsupportedResource(res.Platform, res.Kind)
+		}
+		return w.Write(*res.Kubernetes, evtype, cfg)
+	}
+}
+
 func isNilWriter(w output.Writer) bool {
 	if w == nil {
 		return true
@@ -68,18 +80,6 @@ func isNilWriter(w output.Writer) bool {
 		return v.IsNil()
 	default:
 		return false
-	}
-}
-
-func WriterEmitFunc(w output.Writer) EmitFunc {
-	return func(res model.DiscoveredResource, evtype broker.EventType, cfg config.PipelineConfig) error {
-		if isNilWriter(w) {
-			return ErrNilWriter()
-		}
-		if res.Kubernetes == nil {
-			return ErrUnsupportedResource(res.Platform, res.Kind)
-		}
-		return w.Write(*res.Kubernetes, evtype, cfg)
 	}
 }
 
