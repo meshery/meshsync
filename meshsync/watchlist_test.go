@@ -41,7 +41,7 @@ func meshsyncCRObject(whitelist, blacklist, status string) *unstructured.Unstruc
 	obj := map[string]interface{}{
 		k8sKeyAPIVersion: "meshery.io/v1alpha1",
 		k8sKeyKind:       "MeshSync",
-		"metadata":       map[string]interface{}{k8sKeyName: "meshery-meshsync", "namespace": "meshery"},
+		k8sKeyMetadata:   map[string]interface{}{k8sKeyName: "meshery-meshsync", k8sKeyNamespace: "meshery"},
 		"spec": map[string]interface{}{
 			"watch-list": map[string]interface{}{
 				"data": map[string]interface{}{
