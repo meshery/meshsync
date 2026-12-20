@@ -1,6 +1,7 @@
 package meshsync
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"sync/atomic"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/broker/channel"
+	meshkitconfig "github.com/meshery/meshkit/config"
 	configprovider "github.com/meshery/meshkit/config/provider"
 	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshsync/internal/channels"
@@ -616,5 +618,168 @@ func TestListStoreObjectsWithStop_AbortsOnClosedStop(t *testing.T) {
 	}
 	if len(objs) != 0 {
 		t.Fatalf("len(objs) = %d, want 0", len(objs))
+	}
+}
+
+type flakySubscribeBroker struct {
+	broker.Handler
+	mu            sync.Mutex
+	failRemaining int
+	attempts      int
+	subscribed    chan chan *broker.Message
+	unsubscribed  chan string
+	published     chan string
+}
+
+func (b *flakySubscribeBroker) SubscribeWithChannel(subject, _ string, msgch chan *broker.Message) error {
+	b.mu.Lock()
+	b.attempts++
+	fail := b.failRemaining > 0
+	if fail {
+		b.failRemaining--
+	}
+	b.mu.Unlock()
+	if fail {
+		return errors.New("temporary subscribe failure")
+	}
+	if b.subscribed != nil {
+		b.subscribed <- msgch
+	}
+	return nil
+}
+
+func (b *flakySubscribeBroker) Unsubscribe(subject string) error {
+	if b.unsubscribed != nil {
+		b.unsubscribed <- subject
+	}
+	return nil
+}
+
+func (b *flakySubscribeBroker) Publish(subject string, _ *broker.Message) error {
+	if b.published != nil {
+		b.published <- subject
+	}
+	return nil
+}
+
+func setFastRequestBackoff(t *testing.T) {
+	t.Helper()
+	prevBase, prevMax := requestSubscribeBaseBackoff, requestSubscribeMaxBackoff
+	requestSubscribeBaseBackoff = 5 * time.Millisecond
+	requestSubscribeMaxBackoff = 10 * time.Millisecond
+	t.Cleanup(func() {
+		requestSubscribeBaseBackoff = prevBase
+		requestSubscribeMaxBackoff = prevMax
+	})
+}
+
+func newListenerTestConfig(t *testing.T) meshkitconfig.Handler {
+	t.Helper()
+	cfg, err := configprovider.NewInMem(configprovider.Options{})
+	if err != nil {
+		t.Fatalf("NewInMem() error = %v", err)
+	}
+	if err := cfg.SetObject(config.ListenersKey, config.Listeners); err != nil {
+		t.Fatalf("SetObject(ListenersKey) error = %v", err)
+	}
+	return cfg
+}
+
+func TestListenToRequests_RetriesTransientSubscribeFailure(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	setFastRequestBackoff(t)
+
+	b := &flakySubscribeBroker{
+		failRemaining: 2,
+		subscribed:    make(chan chan *broker.Message, 1),
+		unsubscribed:  make(chan string, 1),
+		published:     make(chan string, 1),
+	}
+	stopCh := channels.NewStopChannel()
+	h := &Handler{
+		Config:      newListenerTestConfig(t),
+		Log:         newTestLogger(t),
+		Broker:      b,
+		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		h.ListenToRequests()
+		close(done)
+	}()
+
+	var reqCh chan *broker.Message
+	select {
+	case reqCh = <-b.subscribed:
+	case <-time.After(2 * time.Second):
+		stopCh.Stop()
+		<-done
+		t.Fatal("ListenToRequests never recovered from transient subscribe failure")
+	}
+
+	reqCh <- &broker.Message{Request: &broker.RequestObject{Entity: meshsyncMetaEntity}}
+	select {
+	case subj := <-b.published:
+		if subj != meshsyncMetaEntity {
+			t.Fatalf("published subject = %q, want %q", subj, meshsyncMetaEntity)
+		}
+	case <-time.After(2 * time.Second):
+		stopCh.Stop()
+		<-done
+		t.Fatal("ListenToRequests did not serve request after retry")
+	}
+
+	stopCh.Stop()
+	waitForSignal(t, done, nil, "ListenToRequests did not exit after stop")
+
+	select {
+	case <-b.unsubscribed:
+	default:
+		t.Fatal("expected Unsubscribe to be called after successful subscribe")
+	}
+
+	b.mu.Lock()
+	attempts := b.attempts
+	b.mu.Unlock()
+	if attempts != 3 {
+		t.Fatalf("subscribe attempts = %d, want 3", attempts)
+	}
+}
+
+func TestListenToRequests_StopsDuringSubscribeBackoff(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	prevBase, prevMax := requestSubscribeBaseBackoff, requestSubscribeMaxBackoff
+	requestSubscribeBaseBackoff = 5 * time.Second
+	requestSubscribeMaxBackoff = 5 * time.Second
+	t.Cleanup(func() {
+		requestSubscribeBaseBackoff = prevBase
+		requestSubscribeMaxBackoff = prevMax
+	})
+
+	b := &flakySubscribeBroker{
+		failRemaining: 100,
+		unsubscribed:  make(chan string, 1),
+	}
+	stopCh := channels.NewStopChannel()
+	h := &Handler{
+		Log:         newTestLogger(t),
+		Broker:      b,
+		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		h.ListenToRequests()
+		close(done)
+	}()
+
+	stopCh.Stop()
+	waitForSignal(t, done, nil, "ListenToRequests did not exit promptly during subscribe backoff")
+
+	select {
+	case subj := <-b.unsubscribed:
+		t.Fatalf("unexpected Unsubscribe(%q) without successful subscribe", subj)
+	default:
 	}
 }

@@ -257,17 +257,18 @@ func (h *Handler) ShutdownInformer() {
 // Unsubscribe takes effect (matching execInputChannelBuffer in exec.go).
 const requestChannelBuffer = 256
 
+var (
+	requestSubscribeBaseBackoff = 500 * time.Millisecond
+	requestSubscribeMaxBackoff  = 30 * time.Second
+)
+
 func (h *Handler) ListenToRequests() {
-	listenerConfigs, err := h.loadListenerConfigs()
-	if err != nil {
-		h.logError(err)
+	reqChan, subject, listenerConfigs, ok := h.subscribeRequestLoop()
+	if !ok {
+		h.logDebugf("Stopping ListenToRequests")
+		return
 	}
-	reqChan, subject, err := h.initRequestListener(listenerConfigs)
-	if err != nil {
-		h.logError(ErrSubscribeRequest(err))
-	} else {
-		defer h.unsubscribeRequestListener(subject)
-	}
+	defer h.unsubscribeRequestListener(subject)
 
 loop:
 	for {
@@ -283,6 +284,56 @@ loop:
 		}
 	}
 	h.logDebugf("Stopping ListenToRequests")
+}
+
+// subscribeRequestLoop retries loading listener config and subscribing to the
+// request subject with bounded exponential backoff so a transient failure
+// never silently black-holes control requests until restart.
+func (h *Handler) subscribeRequestLoop() (chan *broker.Message, string, map[string]config.ListenerConfig, bool) {
+	stopCh := h.stopSignal()
+	delay := requestSubscribeBaseBackoff
+	for {
+		listenerConfigs, err := h.loadListenerConfigs()
+		if err != nil {
+			h.logError(err)
+		}
+		reqChan, subject, subErr := h.initRequestListener(listenerConfigs)
+		if subErr == nil {
+			return reqChan, subject, listenerConfigs, true
+		}
+		h.logError(ErrSubscribeRequest(subErr))
+		if h.Broker == nil {
+			// No broker will appear later; wait for stop without retry churn.
+			<-stopCh
+			return nil, "", nil, false
+		}
+		if !waitRequestBackoff(stopCh, jitteredDelay(delay)) {
+			return nil, "", nil, false
+		}
+		delay = min(delay*2, requestSubscribeMaxBackoff)
+	}
+}
+
+func jitteredDelay(d time.Duration) time.Duration {
+	if d <= 1 {
+		return d
+	}
+	half := d / 2
+	return half + time.Duration(rand.Int64N(int64(half)+1))
+}
+
+func waitRequestBackoff(stopCh <-chan struct{}, d time.Duration) bool {
+	if stopChannelClosed(stopCh) {
+		return false
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-stopCh:
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 // loadListenerConfigs reads the broker listener configuration. ListenersKey is
