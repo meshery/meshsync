@@ -1293,3 +1293,43 @@ func TestPumpExecInputBlockedWriteUnblocksOnTeardown(t *testing.T) {
 		t.Fatal("pumpExecInput did not exit promptly after blocked Write unblocked")
 	}
 }
+
+func TestSessionContextCancelsOnStopSession(t *testing.T) {
+	stopCh := channels.NewStopChannel()
+	defer stopCh.Stop()
+
+	h := &Handler{
+		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+	}
+
+	const id = "exec.ns.pod.ctr.req-ctx"
+	sessionCh, created := h.addSession(id)
+	if !created {
+		t.Fatal("expected session to be created")
+	}
+
+	ctx, cancel := h.sessionContext(sessionCh)
+	defer cancel()
+
+	select {
+	case <-ctx.Done():
+		t.Fatal("session context canceled before execCleanup")
+	default:
+	}
+
+	// Stopping the session via execCleanup must cancel the session context
+	// without closing the global handler stop channel.
+	execCleanup(h, id)
+
+	select {
+	case <-ctx.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected execCleanup to cancel sessionContext")
+	}
+
+	select {
+	case <-stopCh:
+		t.Fatal("global stopCh should remain open")
+	default:
+	}
+}

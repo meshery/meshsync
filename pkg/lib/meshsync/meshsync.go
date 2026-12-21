@@ -271,6 +271,10 @@ func runWithPlatformRegistry(
 				// in that case if  OutputMode is not OutputModeBroker
 				// there is no nats at all, so we do not subscribe to any topic
 				ListenToRequests: options.OutputMode == config.OutputModeBroker,
+				// File snapshots have no broker ReSync listener and may also write
+				// an -extended all-events log, so bypass the dropping queue to keep
+				// snapshot output lossless.
+				DisableQueue: options.OutputMode == config.OutputModeFile,
 			})
 		})
 	}

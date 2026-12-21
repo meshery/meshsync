@@ -36,6 +36,7 @@ var (
 	ErrNilBrokerCode         = "1024"
 	ErrNilConfigCode         = "1030"
 	ErrNilPipelineResultCode = "1031"
+	ErrWatchCRDsCode         = "1040"
 
 	ErrInvalidRequest = errors.New(ErrInvalidRequestCode, errors.Alert, []string{"Request is invalid"}, []string{}, []string{"Stale request on the broker"}, []string{"Make sure the request format is correctly configured"})
 )
@@ -86,6 +87,14 @@ func ErrReloadWatchList(err error) error {
 
 func ErrWatchMeshsyncCR(err error) error {
 	return errors.New(ErrWatchMeshsyncCRCode, errors.Alert, []string{"Error watching the MeshSync custom resource"}, []string{err.Error()}, []string{"The watch expired or the Kubernetes API server returned an error"}, []string{"No action is usually needed: MeshSync re-establishes the watch and rereads the custom resource"})
+}
+
+func ErrWatchCRDs(err error) error {
+	var details []string
+	if err != nil {
+		details = []string{err.Error()}
+	}
+	return errors.New(ErrWatchCRDsCode, errors.Alert, []string{"Error watching CustomResourceDefinitions"}, details, []string{"The watch expired or the Kubernetes API server returned an error"}, []string{"No action is usually needed: MeshSync re-establishes the CRD watch with backoff"})
 }
 
 func ErrNilClient() error {

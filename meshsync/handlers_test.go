@@ -279,7 +279,7 @@ func crdEvent(eventType watch.EventType, group, plural, version string) watch.Ev
 		Object: &unstructured.Unstructured{Object: map[string]interface{}{
 			k8sKeyAPIVersion: "apiextensions.k8s.io/v1",
 			k8sKeyKind:       "CustomResourceDefinition",
-			"metadata":       map[string]interface{}{k8sKeyName: plural + "." + group},
+			k8sKeyMetadata:   map[string]interface{}{k8sKeyName: plural + "." + group},
 			"spec": map[string]interface{}{
 				"group":    group,
 				"names":    map[string]interface{}{"plural": plural},
@@ -1113,4 +1113,173 @@ func TestWatchIteration_StopsWhenStopChannelCloses(t *testing.T) {
 
 	runCase(t, "watchCRDsIteration", func(h *Handler) error { return h.watchCRDsIteration() })
 	runCase(t, "watchMeshsyncCRIteration", func(h *Handler) error { return h.watchMeshsyncCRIteration() })
+}
+
+func TestWatchCRDsIterationHandlesErrorAndBookmark(t *testing.T) {
+	t.Run("watch.Error returns ErrWatchCRDsCode and stops watcher", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			obj  *metav1.Status
+		}{
+			{
+				name: "status error",
+				obj: &metav1.Status{
+					Status:  metav1.StatusFailure,
+					Reason:  metav1.StatusReasonExpired,
+					Message: "too old resource version",
+					Code:    410,
+				},
+			},
+			{
+				name: "nil object",
+				obj:  nil,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fakeWatcher := watch.NewFake()
+				client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+				client.PrependWatchReactor("customresourcedefinitions", func(k8stesting.Action) (bool, watch.Interface, error) {
+					return true, fakeWatcher, nil
+				})
+
+				stopCh := channels.NewStopChannel()
+				defer stopCh.Stop()
+
+				h := &Handler{
+					kubeClient:  &mesherykube.Client{DynamicKubeClient: client},
+					channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+				}
+
+				done := make(chan error, 1)
+				go func() {
+					done <- h.watchCRDsIteration()
+				}()
+
+				if tc.obj != nil {
+					fakeWatcher.Error(tc.obj)
+				} else {
+					fakeWatcher.Action(watch.Error, nil)
+				}
+
+				select {
+				case err := <-done:
+					if got := meshkiterrors.GetCode(err); got != ErrWatchCRDsCode {
+						t.Fatalf("error code = %q, want %q (err=%v)", got, ErrWatchCRDsCode, err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("watchCRDsIteration did not return on watch.Error")
+				}
+
+				if !fakeWatcher.IsStopped() {
+					t.Fatal("expected watcher to be stopped on watch.Error")
+				}
+			})
+		}
+	})
+
+	t.Run("watch.Bookmark is ignored without parsing or error", func(t *testing.T) {
+		fakeWatcher := watch.NewFake()
+		client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+		client.PrependWatchReactor("customresourcedefinitions", func(k8stesting.Action) (bool, watch.Interface, error) {
+			return true, fakeWatcher, nil
+		})
+
+		stopCh := channels.NewStopChannel()
+		h := &Handler{
+			kubeClient:  &mesherykube.Client{DynamicKubeClient: client},
+			channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- h.watchCRDsIteration()
+		}()
+
+		fakeWatcher.Action(watch.Bookmark, &unstructured.Unstructured{})
+		stopCh.Stop()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("watchCRDsIteration returned error = %v, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("watchCRDsIteration did not exit after stop signal")
+		}
+	})
+}
+
+func TestRunWatchLoopBacksOffAfterErrWatchCRDs(t *testing.T) {
+	stopCh := channels.NewStopChannel()
+	h := &Handler{
+		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+	}
+
+	attempts := make(chan time.Time, 4)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.runWatchLoop("TestWatchCRDsBackoff", func() error {
+			attempts <- time.Now()
+			return ErrWatchCRDs(nil)
+		})
+	}()
+
+	var first time.Time
+	select {
+	case first = <-attempts:
+	case <-time.After(2 * time.Second):
+		stopCh.Stop()
+		t.Fatal("timed out waiting for first watch attempt")
+	}
+
+	var second time.Time
+	select {
+	case second = <-attempts:
+	case <-time.After(watchBaseDelay + time.Second):
+		stopCh.Stop()
+		t.Fatal("timed out waiting for backed-off retry after ErrWatchCRDs")
+	}
+	if delta := second.Sub(first); delta < watchBaseDelay/2 {
+		stopCh.Stop()
+		t.Fatalf("retry delay = %s, want >= %s", delta, watchBaseDelay/2)
+	}
+
+	stopCh.Stop()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runWatchLoop did not stop after stop signal")
+	}
+}
+
+func TestListStoreObjectsWithStopSkipsTypedNil(t *testing.T) {
+	valid := &unstructured.Unstructured{}
+	valid.SetNamespace("default")
+	valid.SetName("pod-1")
+	valid.SetUID("uid-1")
+
+	var typedNil *unstructured.Unstructured
+	typedNilStore := &staticListStore{items: []interface{}{typedNil, valid}}
+
+	h := &Handler{
+		stores: map[string]cache.Store{"pods.v1.": typedNilStore},
+	}
+
+	got, ok := h.listStoreObjectsWithStop(nil)
+	if !ok {
+		t.Fatal("expected listStoreObjectsWithStop to succeed")
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d objects, want 1", len(got))
+	}
+}
+
+type staticListStore struct {
+	cache.Store
+	items []interface{}
+}
+
+func (s *staticListStore) List() []interface{} {
+	return s.items
 }
