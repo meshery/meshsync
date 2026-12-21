@@ -1209,18 +1209,65 @@ func TestWatchCRDsIterationHandlesErrorAndBookmark(t *testing.T) {
 	})
 }
 
+func TestRunWatchLoopBacksOffAfterErrWatchCRDs(t *testing.T) {
+	stopCh := channels.NewStopChannel()
+	h := &Handler{
+		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+	}
+
+	attempts := make(chan time.Time, 4)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.runWatchLoop("TestWatchCRDsBackoff", func() error {
+			attempts <- time.Now()
+			return ErrWatchCRDs(nil)
+		})
+	}()
+
+	var first time.Time
+	select {
+	case first = <-attempts:
+	case <-time.After(2 * time.Second):
+		stopCh.Stop()
+		t.Fatal("timed out waiting for first watch attempt")
+	}
+
+	// Ensure a second attempt does not fire immediately (jitter(watchBaseDelay) >= watchBaseDelay/2).
+	select {
+	case second := <-attempts:
+		stopCh.Stop()
+		t.Fatalf("watch retried too quickly after ErrWatchCRDs: delta=%s, want >= %s", second.Sub(first), watchBaseDelay/2)
+	case <-time.After(watchBaseDelay / 4):
+	}
+
+	var second time.Time
+	select {
+	case second = <-attempts:
+	case <-time.After(watchBaseDelay + time.Second):
+		stopCh.Stop()
+		t.Fatal("timed out waiting for backed-off retry after ErrWatchCRDs")
+	}
+	if delta := second.Sub(first); delta < watchBaseDelay/2 {
+		stopCh.Stop()
+		t.Fatalf("retry delay = %s, want >= %s", delta, watchBaseDelay/2)
+	}
+
+	stopCh.Stop()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runWatchLoop did not stop after stop signal")
+	}
+}
+
 func TestListStoreObjectsWithStopSkipsTypedNil(t *testing.T) {
-	store := cache.NewStore(cache.MetaNamespaceKeyFunc)
 	valid := &unstructured.Unstructured{}
 	valid.SetNamespace("default")
 	valid.SetName("pod-1")
 	valid.SetUID("uid-1")
-	if err := store.Add(valid); err != nil {
-		t.Fatalf("store.Add(valid): %v", err)
-	}
 
 	var typedNil *unstructured.Unstructured
-	// Wrap a fake store alongside the valid store to deliver a typed-nil entry.
 	typedNilStore := &staticListStore{items: []interface{}{typedNil, valid}}
 
 	h := &Handler{
