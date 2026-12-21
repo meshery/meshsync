@@ -619,6 +619,33 @@
       "suggestedRemediation": [
         "Pass a non-nil output.Writer to WriterEmitFunc"
       ]
+    },
+    {
+      "code": "meshsync-1039",
+      "moniker": "ErrNilDynamicClientCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1039",
+      "severity": "alert",
+      "shortDescription": "Dynamic Kubernetes client is nil",
+      "longDescription": "MeshSync config was invoked with a nil dynamic.Interface client",
+      "probableCause": [
+        "The dynamic Kubernetes client was not initialized before reading or watching the MeshSync custom resource"
+      ],
+      "suggestedRemediation": [
+        "Initialize a non-nil dynamic.Interface client before calling GetMeshsyncCRD or WatchMeshsyncCR"
+      ]
+    },
+    {
+      "code": "meshsync-1040",
+      "moniker": "ErrWatchCRDsCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1040"
     }
   ],
   "schemaVersion": 2

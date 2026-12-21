@@ -398,7 +398,7 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 	}
 
 	h.logDebugf("Starting Tier-3 pipeline for %q", name)
-	pl := pipeline.New(h.Log, inf, h.emit, pipelineConfigs, stopCh, h.clusterID, h.outputFiltration)
+	pl := pipeline.New(h.Log, inf, h.activeEmit(), pipelineConfigs, stopCh, h.clusterID, h.outputFiltration)
 	result := pl.Run()
 	if result == nil {
 		h.logError(ErrNewPipeline(ErrNilPipelineResult()))

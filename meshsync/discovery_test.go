@@ -101,7 +101,10 @@ func TestStartDiscoveryNilLogWithNonEmptyPipelineAndPodEventDoesNotPanic(t *test
 	})
 
 	pipelineCh := make(chan struct{})
-	defer close(pipelineCh)
+	defer func() {
+		close(pipelineCh)
+		h.ShutdownInformer()
+	}()
 	h.startDiscovery(pipelineCh)
 
 	select {
