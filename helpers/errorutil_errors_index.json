@@ -646,6 +646,24 @@
         "type": "controller"
       },
       "numericCode": "1040"
+    },
+    {
+      "code": "meshsync-1041",
+      "moniker": "ErrNilEmitFuncCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1041",
+      "severity": "alert",
+      "shortDescription": "Emit function is nil",
+      "longDescription": "emitFuncWriter was invoked with a nil receiver or nil emit function",
+      "probableCause": [
+        "Discovery emit adapter was not initialized with a non-nil EmitFunc"
+      ],
+      "suggestedRemediation": [
+        "Supply a non-nil discovery.EmitFunc before writing"
+      ]
     }
   ],
   "schemaVersion": 2
