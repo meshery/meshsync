@@ -37,6 +37,7 @@ var (
 	ErrNilConfigCode         = "1030"
 	ErrNilPipelineResultCode = "1031"
 	ErrWatchCRDsCode         = "1040"
+	ErrNilEmitFuncCode       = "1041"
 
 	ErrInvalidRequest = errors.New(ErrInvalidRequestCode, errors.Alert, []string{"Request is invalid"}, []string{}, []string{"Stale request on the broker"}, []string{"Make sure the request format is correctly configured"})
 )
@@ -111,4 +112,8 @@ func ErrNilConfig() error {
 
 func ErrNilPipelineResult() error {
 	return errors.New(ErrNilPipelineResultCode, errors.Alert, []string{"Pipeline returned nil result"}, []string{"Discovery pipeline Run() returned a nil result"}, []string{"Discovery pipeline exited without producing a result"}, []string{"Check the discovery pipeline configuration and informer state"})
+}
+
+func ErrNilEmitFunc() error {
+	return errors.New(ErrNilEmitFuncCode, errors.Alert, []string{"Emit function is nil"}, []string{"emitFuncWriter was invoked with a nil receiver or nil emit function"}, []string{"Discovery emit adapter was not initialized with a non-nil EmitFunc"}, []string{"Supply a non-nil discovery.EmitFunc before writing"})
 }

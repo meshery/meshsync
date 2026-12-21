@@ -123,6 +123,10 @@ func (h *Handler) Run() {
 
 		h.ShutdownInformer()
 
+		// Drain and shut down the active QueuingWriter after all informers have
+		// stopped emitting, so workers flush pending events and exit before Run returns.
+		h.drainCurrentQueue()
+
 		h.logDebugf("Run: Waiting for active session goroutines to complete...")
 		h.sessionsWg.Wait()
 		h.logDebugf("Run: Active session goroutines completed.")
