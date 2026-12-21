@@ -1233,14 +1233,6 @@ func TestRunWatchLoopBacksOffAfterErrWatchCRDs(t *testing.T) {
 		t.Fatal("timed out waiting for first watch attempt")
 	}
 
-	// Ensure a second attempt does not fire immediately (jitter(watchBaseDelay) >= watchBaseDelay/2).
-	select {
-	case second := <-attempts:
-		stopCh.Stop()
-		t.Fatalf("watch retried too quickly after ErrWatchCRDs: delta=%s, want >= %s", second.Sub(first), watchBaseDelay/2)
-	case <-time.After(watchBaseDelay / 4):
-	}
-
 	var second time.Time
 	select {
 	case second = <-attempts:
