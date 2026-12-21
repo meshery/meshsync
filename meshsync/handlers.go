@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/meshery/meshkit/broker"
@@ -14,6 +15,7 @@ import (
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -199,9 +201,13 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 		}
 	}
 
-	// Update informer before starting new discovery
+	// Update informer before starting new discovery. If replacement fails, the
+	// previous informer factory may already be stopped, so drain the queue and
+	// leave discovery paused rather than restarting on a dead factory.
 	if err := h.updateInformer(); err != nil {
 		h.logError(ErrNewInformer(err))
+		h.drainCurrentQueue()
+		return false
 	}
 	// Drain the previous discovery run's output queue now that its informers
 	// have been shut down, before starting a fresh discovery run and queue.
@@ -263,17 +269,19 @@ func (h *Handler) ShutdownInformer() {
 // Unsubscribe takes effect (matching execInputChannelBuffer in exec.go).
 const requestChannelBuffer = 256
 
+var (
+	requestSubscribeBaseBackoff = 500 * time.Millisecond
+	requestSubscribeMaxBackoff  = 30 * time.Second
+	onRequestBackoffWait        func()
+)
+
 func (h *Handler) ListenToRequests() {
-	listenerConfigs, err := h.loadListenerConfigs()
-	if err != nil {
-		h.logError(err)
+	reqChan, subject, listenerConfigs, ok := h.subscribeRequestLoop()
+	if !ok {
+		h.logDebugf("Stopping ListenToRequests")
+		return
 	}
-	reqChan, subject, err := h.initRequestListener(listenerConfigs)
-	if err != nil {
-		h.logError(ErrSubscribeRequest(err))
-	} else {
-		defer h.unsubscribeRequestListener(subject)
-	}
+	defer h.unsubscribeRequestListener(subject)
 
 loop:
 	for {
@@ -289,6 +297,83 @@ loop:
 		}
 	}
 	h.logDebugf("Stopping ListenToRequests")
+}
+
+// subscribeRequestLoop retries loading listener config and subscribing to the
+// request subject with bounded exponential backoff so a transient failure
+// never silently black-holes control requests until restart. Repeated identical
+// errors are downgraded to debug after the first error log to avoid flooding
+// logs on permanent failures.
+func (h *Handler) subscribeRequestLoop() (chan *broker.Message, string, map[string]config.ListenerConfig, bool) {
+	stopCh := h.stopSignal()
+	if h.Broker == nil {
+		// No broker will appear later; log once and wait for stop without retry churn.
+		if _, err := h.loadListenerConfigs(); err != nil {
+			h.logError(err)
+		}
+		h.logError(ErrSubscribeRequest(ErrNilBroker()))
+		<-stopCh
+		return nil, "", nil, false
+	}
+
+	delay := requestSubscribeBaseBackoff
+	lastErr := ""
+	for {
+		reqChan, subject, listenerConfigs, err := h.attemptRequestSubscribe()
+		if err == nil {
+			return reqChan, subject, listenerConfigs, true
+		}
+		if msg := err.Error(); msg != lastErr {
+			h.logError(err)
+			lastErr = msg
+		} else {
+			h.logDebugf("Retrying request-stream subscribe after error: %s", msg)
+		}
+		if !waitRequestBackoff(stopCh, jitteredDelay(delay)) {
+			return nil, "", nil, false
+		}
+		delay = min(delay*2, requestSubscribeMaxBackoff)
+	}
+}
+
+func (h *Handler) attemptRequestSubscribe() (chan *broker.Message, string, map[string]config.ListenerConfig, error) {
+	listenerConfigs, err := h.loadListenerConfigs()
+	if err != nil {
+		return nil, "", nil, err
+	}
+	if strings.TrimSpace(listenerConfigs[config.RequestStream].SubscribeTo) == "" {
+		return nil, "", nil, ErrSubscribeRequest(ErrInvalidRequest)
+	}
+	reqChan, subject, subErr := h.initRequestListener(listenerConfigs)
+	if subErr != nil {
+		return nil, "", nil, ErrSubscribeRequest(subErr)
+	}
+	return reqChan, subject, listenerConfigs, nil
+}
+
+func jitteredDelay(d time.Duration) time.Duration {
+	if d <= 1 {
+		return d
+	}
+	half := d / 2
+	return half + time.Duration(rand.Int64N(int64(half)+1))
+}
+
+func waitRequestBackoff(stopCh <-chan struct{}, d time.Duration) bool {
+	if stopChannelClosed(stopCh) {
+		return false
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	if onRequestBackoffWait != nil {
+		onRequestBackoffWait()
+	}
+	select {
+	case <-stopCh:
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 // loadListenerConfigs reads the broker listener configuration. ListenersKey is
@@ -571,7 +656,7 @@ func (h *Handler) listStoreObjectsWithStop(stopCh <-chan struct{}) ([]model.Kube
 			return nil, false
 		}
 		resource, ok := obj.(*unstructured.Unstructured)
-		if !ok {
+		if !ok || resource == nil {
 			continue
 		}
 		if !h.outputFiltration.NamespaceSet.Allows(resource.GetNamespace()) {
@@ -687,7 +772,14 @@ func (h *Handler) watchCRDsIteration() error {
 				h.logDebugf("meshsync::Handler::watchCRDsIteration crdWatcher.ResultChan() was closed")
 				return nil
 			}
-			h.handleCRDEvent(event)
+			switch {
+			case isCRDMutationEvent(event.Type):
+				h.handleCRDEvent(event)
+			case event.Type == watch.Error:
+				return ErrWatchCRDs(apierrors.FromObject(event.Object))
+			default:
+				// BOOKMARK carries no CRD spec state.
+			}
 		}
 	}
 }
@@ -707,7 +799,14 @@ func (h *Handler) createCRDWatcher(
 	).Watch(ctx, metav1.ListOptions{})
 }
 
+func isCRDMutationEvent(t watch.EventType) bool {
+	return t == watch.Added || t == watch.Modified || t == watch.Deleted
+}
+
 func (h *Handler) handleCRDEvent(event watch.Event) {
+	if !isCRDMutationEvent(event.Type) {
+		return
+	}
 	if event.Object == nil {
 		h.logDebugf("Handler::WatchCRDs::processEvent event.Object is nil, skipping")
 		return
