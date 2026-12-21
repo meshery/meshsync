@@ -39,6 +39,9 @@ func (w *emitFuncWriter) Write(
 	evtype broker.EventType,
 	cfg config.PipelineConfig,
 ) error {
+	if w == nil || w.emit == nil {
+		return ErrNilEmitFunc()
+	}
 	return w.emit(model.NewKubernetesDiscoveredResource(obj, w.clusterID), evtype, cfg)
 }
 
