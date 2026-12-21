@@ -637,6 +637,15 @@
       "suggestedRemediation": [
         "Initialize a non-nil dynamic.Interface client before calling GetMeshsyncCRD or WatchMeshsyncCR"
       ]
+    },
+    {
+      "code": "meshsync-1040",
+      "moniker": "ErrWatchCRDsCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1040"
     }
   ],
   "schemaVersion": 2
