@@ -186,6 +186,7 @@ func TestRunDrainsAndClearsCurrentQueueOnShutdown(t *testing.T) {
 	select {
 	case <-started:
 	case <-time.After(3 * time.Second):
+		close(releaseFirst)
 		stopCh.Stop()
 		t.Fatal("timed out waiting for DiscoveryStarter")
 	}
