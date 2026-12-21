@@ -7,6 +7,7 @@ import (
 	"math/rand/v2"
 	"reflect"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/meshery/meshkit/broker"
@@ -267,6 +268,7 @@ const requestChannelBuffer = 256
 var (
 	requestSubscribeBaseBackoff = 500 * time.Millisecond
 	requestSubscribeMaxBackoff  = 30 * time.Second
+	onRequestBackoffWait        func()
 )
 
 func (h *Handler) ListenToRequests() {
@@ -295,30 +297,54 @@ loop:
 
 // subscribeRequestLoop retries loading listener config and subscribing to the
 // request subject with bounded exponential backoff so a transient failure
-// never silently black-holes control requests until restart.
+// never silently black-holes control requests until restart. Repeated identical
+// errors are downgraded to debug after the first error log to avoid flooding
+// logs on permanent failures.
 func (h *Handler) subscribeRequestLoop() (chan *broker.Message, string, map[string]config.ListenerConfig, bool) {
 	stopCh := h.stopSignal()
-	delay := requestSubscribeBaseBackoff
-	for {
-		listenerConfigs, err := h.loadListenerConfigs()
-		if err != nil {
+	if h.Broker == nil {
+		// No broker will appear later; log once and wait for stop without retry churn.
+		if _, err := h.loadListenerConfigs(); err != nil {
 			h.logError(err)
 		}
-		reqChan, subject, subErr := h.initRequestListener(listenerConfigs)
-		if subErr == nil {
+		h.logError(ErrSubscribeRequest(ErrNilBroker()))
+		<-stopCh
+		return nil, "", nil, false
+	}
+
+	delay := requestSubscribeBaseBackoff
+	lastErr := ""
+	for {
+		reqChan, subject, listenerConfigs, err := h.attemptRequestSubscribe()
+		if err == nil {
 			return reqChan, subject, listenerConfigs, true
 		}
-		h.logError(ErrSubscribeRequest(subErr))
-		if h.Broker == nil {
-			// No broker will appear later; wait for stop without retry churn.
-			<-stopCh
-			return nil, "", nil, false
+		if msg := err.Error(); msg != lastErr {
+			h.logError(err)
+			lastErr = msg
+		} else {
+			h.logDebugf("Retrying request-stream subscribe after error: %s", msg)
 		}
 		if !waitRequestBackoff(stopCh, jitteredDelay(delay)) {
 			return nil, "", nil, false
 		}
 		delay = min(delay*2, requestSubscribeMaxBackoff)
 	}
+}
+
+func (h *Handler) attemptRequestSubscribe() (chan *broker.Message, string, map[string]config.ListenerConfig, error) {
+	listenerConfigs, err := h.loadListenerConfigs()
+	if err != nil {
+		return nil, "", nil, err
+	}
+	if strings.TrimSpace(listenerConfigs[config.RequestStream].SubscribeTo) == "" {
+		return nil, "", nil, ErrSubscribeRequest(ErrInvalidRequest)
+	}
+	reqChan, subject, subErr := h.initRequestListener(listenerConfigs)
+	if subErr != nil {
+		return nil, "", nil, ErrSubscribeRequest(subErr)
+	}
+	return reqChan, subject, listenerConfigs, nil
 }
 
 func jitteredDelay(d time.Duration) time.Duration {
@@ -335,6 +361,9 @@ func waitRequestBackoff(stopCh <-chan struct{}, d time.Duration) bool {
 	}
 	timer := time.NewTimer(d)
 	defer timer.Stop()
+	if onRequestBackoffWait != nil {
+		onRequestBackoffWait()
+	}
 	select {
 	case <-stopCh:
 		return false

@@ -685,37 +685,15 @@ func newListenerTestConfig(t *testing.T) meshkitconfig.Handler {
 	return cfg
 }
 
-func TestListenToRequests_RetriesTransientSubscribeFailure(t *testing.T) {
-	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
-	setFastRequestBackoff(t)
-
-	b := &flakySubscribeBroker{
-		failRemaining: 2,
-		subscribed:    make(chan chan *broker.Message, 1),
-		unsubscribed:  make(chan string, 1),
-		published:     make(chan string, 1),
-	}
-	stopCh := channels.NewStopChannel()
-	h := &Handler{
-		Config:      newListenerTestConfig(t),
-		Log:         newTestLogger(t),
-		Broker:      b,
-		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
-	}
-
-	done := make(chan struct{})
-	go func() {
-		h.ListenToRequests()
-		close(done)
-	}()
-
+func awaitSubscribedAndMeta(t *testing.T, b *flakySubscribeBroker, stopCh channels.StopChannel, done <-chan struct{}) {
+	t.Helper()
 	var reqCh chan *broker.Message
 	select {
 	case reqCh = <-b.subscribed:
 	case <-time.After(2 * time.Second):
 		stopCh.Stop()
 		<-done
-		t.Fatal("ListenToRequests never recovered from transient subscribe failure")
+		t.Fatal("ListenToRequests did not subscribe")
 	}
 
 	reqCh <- &broker.Message{Request: &broker.RequestObject{Entity: meshsyncMetaEntity}}
@@ -727,9 +705,48 @@ func TestListenToRequests_RetriesTransientSubscribeFailure(t *testing.T) {
 	case <-time.After(2 * time.Second):
 		stopCh.Stop()
 		<-done
-		t.Fatal("ListenToRequests did not serve request after retry")
+		t.Fatal("ListenToRequests did not serve request after subscribe")
+	}
+}
+
+func waitForBackoffHook(t *testing.T) <-chan struct{} {
+	t.Helper()
+	backoffEntered := make(chan struct{})
+	var once sync.Once
+	prevHook := onRequestBackoffWait
+	onRequestBackoffWait = func() {
+		once.Do(func() { close(backoffEntered) })
+	}
+	t.Cleanup(func() { onRequestBackoffWait = prevHook })
+	return backoffEntered
+}
+
+func TestListenToRequests_RetriesTransientSubscribeFailure(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	setFastRequestBackoff(t)
+
+	b := &flakySubscribeBroker{
+		failRemaining: 2,
+		subscribed:    make(chan chan *broker.Message, 1),
+		unsubscribed:  make(chan string, 1),
+		published:     make(chan string, 1),
+	}
+	logSpy := &countingErrorLogger{Handler: newTestLogger(t)}
+	stopCh := channels.NewStopChannel()
+	h := &Handler{
+		Config:      newListenerTestConfig(t),
+		Log:         logSpy,
+		Broker:      b,
+		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
 	}
 
+	done := make(chan struct{})
+	go func() {
+		h.ListenToRequests()
+		close(done)
+	}()
+
+	awaitSubscribedAndMeta(t, b, stopCh, done)
 	stopCh.Stop()
 	waitForSignal(t, done, nil, "ListenToRequests did not exit after stop")
 
@@ -745,6 +762,64 @@ func TestListenToRequests_RetriesTransientSubscribeFailure(t *testing.T) {
 	if attempts != 3 {
 		t.Fatalf("subscribe attempts = %d, want 3", attempts)
 	}
+	logSpy.mu.Lock()
+	errCount := len(logSpy.codes)
+	logSpy.mu.Unlock()
+	if errCount != 1 {
+		t.Fatalf("repeated identical subscribe error logged %d times at error level, want 1", errCount)
+	}
+}
+
+func TestListenToRequests_RetriesMissingListenerConfig(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	setFastRequestBackoff(t)
+
+	cfg, err := configprovider.NewInMem(configprovider.Options{})
+	if err != nil {
+		t.Fatalf("NewInMem() error = %v", err)
+	}
+	backoffEntered := waitForBackoffHook(t)
+
+	b := &flakySubscribeBroker{
+		subscribed:   make(chan chan *broker.Message, 1),
+		unsubscribed: make(chan string, 1),
+		published:    make(chan string, 1),
+	}
+	stopCh := channels.NewStopChannel()
+	h := &Handler{
+		Config:      cfg,
+		Log:         newTestLogger(t),
+		Broker:      b,
+		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		h.ListenToRequests()
+		close(done)
+	}()
+
+	waitForSignal(t, backoffEntered, func() {
+		stopCh.Stop()
+		<-done
+	}, "ListenToRequests did not back off on missing listener config")
+
+	b.mu.Lock()
+	attemptsBefore := b.attempts
+	b.mu.Unlock()
+	if attemptsBefore != 0 {
+		t.Fatalf("SubscribeWithChannel called %d times with missing listener config, want 0", attemptsBefore)
+	}
+
+	if err := cfg.SetObject(config.ListenersKey, config.Listeners); err != nil {
+		stopCh.Stop()
+		<-done
+		t.Fatalf("SetObject(ListenersKey) error = %v", err)
+	}
+
+	awaitSubscribedAndMeta(t, b, stopCh, done)
+	stopCh.Stop()
+	waitForSignal(t, done, nil, "ListenToRequests did not exit after stop")
 }
 
 func TestListenToRequests_StopsDuringSubscribeBackoff(t *testing.T) {
@@ -757,12 +832,15 @@ func TestListenToRequests_StopsDuringSubscribeBackoff(t *testing.T) {
 		requestSubscribeMaxBackoff = prevMax
 	})
 
+	backoffEntered := waitForBackoffHook(t)
+
 	b := &flakySubscribeBroker{
 		failRemaining: 100,
 		unsubscribed:  make(chan string, 1),
 	}
 	stopCh := channels.NewStopChannel()
 	h := &Handler{
+		Config:      newListenerTestConfig(t),
 		Log:         newTestLogger(t),
 		Broker:      b,
 		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
@@ -773,6 +851,11 @@ func TestListenToRequests_StopsDuringSubscribeBackoff(t *testing.T) {
 		h.ListenToRequests()
 		close(done)
 	}()
+
+	waitForSignal(t, backoffEntered, func() {
+		stopCh.Stop()
+		<-done
+	}, "ListenToRequests did not enter active backoff timer wait")
 
 	stopCh.Stop()
 	waitForSignal(t, done, nil, "ListenToRequests did not exit promptly during subscribe backoff")
