@@ -732,6 +732,23 @@
       "suggestedRemediation": [
         "Check that kubectl can reach the cluster with the same kubeconfig"
       ]
+    },
+    {
+      "code": "meshsync-1046",
+      "moniker": "ErrUnexpectedSPDYUpgraderTypeCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1046",
+      "severity": "alert",
+      "shortDescription": "Error while opening a terminal session",
+      "probableCause": [
+        "The Kubernetes client returned an unsupported SPDY upgrader implementation"
+      ],
+      "suggestedRemediation": [
+        "Check client-go transport compatibility with MeshSync"
+      ]
     }
   ],
   "schemaVersion": 2
