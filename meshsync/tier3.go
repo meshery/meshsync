@@ -130,7 +130,7 @@ func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig
 
 	pipelineConfigs, err := h.loadPipelineConfigs()
 	if err != nil {
-		h.logError(err)
+		h.failDiscovery(err)
 		return
 	}
 
@@ -400,13 +400,14 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 	inf, owned := h.newTier3Informer(name, inf)
 
 	h.logDebugf("Starting Tier-3 pipeline for %q", name)
-	pl := pipeline.New(h.Log, inf, h.emit, pipelineConfigs, stopCh, h.clusterID, h.outputFiltration)
+	pipelineConfigs = h.Snapshot.Admit(pipelineConfigs, h.outputFiltration.ResourceSet)
+	pl := pipeline.New(h.Log, inf, h.activeEmit(), pipelineConfigs, stopCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot))
 	result := pl.Run()
 	if result == nil || result.Error != nil {
 		if result == nil {
-			h.logError(ErrNewPipeline(ErrNilPipelineResult()))
+			h.failDiscovery(ErrNewPipeline(ErrNilPipelineResult()))
 		} else {
-			h.logError(ErrNewPipeline(result.Error))
+			h.failDiscovery(ErrNewPipeline(result.Error))
 		}
 		if owned {
 			// Run fails only before its last stage starts the informers, so
@@ -433,10 +434,13 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 // scoped config changed) and started again on the primary factory therefore
 // listed the old objects once and then never saw another event. With a factory
 // per run the new pipeline starts fresh informers. The primary factory is the
-// fallback when the Handler has no dynamic client to build one from. The bool
-// reports whether the factory is the run's own, and so the caller's to shut down.
+// fallback when the Handler has no dynamic client to build one from. A one-shot
+// run uses it too: it never restarts a pipeline, and waitForSnapshotTier3 needs
+// the pipeline's goroutine to return instead of staying until stopCh closes. The
+// bool reports whether the factory is the run's own, and so the caller's to shut
+// down.
 func (h *Handler) newTier3Informer(name string, primary dynamicinformer.DynamicSharedInformerFactory) (dynamicinformer.DynamicSharedInformerFactory, bool) {
-	if h.kubeClient == nil || h.kubeClient.DynamicKubeClient == nil {
+	if h.Snapshot != nil || h.kubeClient == nil || h.kubeClient.DynamicKubeClient == nil {
 		return primary, false
 	}
 	listOptionsFunc, err := GetListOptionsFunc(h.Config)
@@ -445,6 +449,14 @@ func (h *Handler) newTier3Informer(name string, primary dynamicinformer.DynamicS
 		return primary, false
 	}
 	return GetDynamicInformer(h.Config, h.kubeClient.DynamicKubeClient, listOptionsFunc), true
+}
+
+// waitForSnapshotTier3 waits for the Tier-3 pipelines of a one-shot run. They
+// share the snapshot's deadline, so this never outlasts it.
+func (h *Handler) waitForSnapshotTier3() {
+	if h.Snapshot != nil {
+		h.tier3Wg.Wait()
+	}
 }
 
 func (h *Handler) registerTier3Stores(name string, result *pipeline.Result, stopCh chan struct{}) {

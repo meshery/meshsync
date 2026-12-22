@@ -62,6 +62,27 @@ func (h *Handler) stopContext() (context.Context, context.CancelFunc) {
 	return ctx, cancel
 }
 
+// sessionContext returns a context that is canceled when the handler's stop
+// signal closes, when sessionCh closes, or when the returned cancel function
+// is called. If sessionCh is nil, it behaves like stopContext.
+func (h *Handler) sessionContext(sessionCh <-chan struct{}) (context.Context, context.CancelFunc) {
+	if sessionCh == nil {
+		return h.stopContext()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	stopCh := h.stopSignal()
+	go func() {
+		select {
+		case <-stopCh:
+			cancel()
+		case <-sessionCh:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	return ctx, cancel
+}
+
 // trackSession runs fn in a goroutine tracked by sessionsWg unless the handler
 // has already stopped.
 func (h *Handler) trackSession(fn func()) bool {

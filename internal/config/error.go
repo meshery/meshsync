@@ -11,6 +11,8 @@ const (
 	ErrEmptyWatchListCode       = "1027"
 	ErrConflictingWatchListCode = "1028"
 	ErrInvalidTierConfigCode    = "1029"
+	ErrNilDynamicClientCode     = "1039"
+	ErrInvalidExitAfterSyncCode = "meshsync-1042"
 )
 
 func ErrInitConfig(err error) error {
@@ -76,5 +78,27 @@ func ErrInvalidTierConfig(err error) error {
 		[]string{err.Error()},
 		[]string{"The tier-config key in spec.watch-list contains malformed JSON or unsupported values"},
 		[]string{"Fix tier-config in the meshery-meshsync custom resource or remove it to use legacy whitelist/blacklist mode"},
+	)
+}
+
+func ErrNilDynamicClient() error {
+	return errors.New(
+		ErrNilDynamicClientCode,
+		errors.Alert,
+		[]string{"Dynamic Kubernetes client is nil"},
+		[]string{"MeshSync config was invoked with a nil dynamic.Interface client"},
+		[]string{"The dynamic Kubernetes client was not initialized before reading or watching the MeshSync custom resource"},
+		[]string{"Initialize a non-nil dynamic.Interface client before calling GetMeshsyncCRD or WatchMeshsyncCR"},
+	)
+}
+
+func ErrInvalidExitAfterSync(reason string) error {
+	return errors.New(
+		ErrInvalidExitAfterSyncCode,
+		errors.Alert,
+		[]string{"Invalid one-shot snapshot options"},
+		[]string{reason},
+		[]string{"Exit-after-sync was combined with an option it does not support"},
+		[]string{"Use exit-after-sync in file output mode, with a positive sync timeout and without a stop-after duration"},
 	)
 }

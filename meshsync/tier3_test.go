@@ -69,8 +69,8 @@ func newTestCRDStore(t *testing.T, crds ...struct {
 	for _, c := range crds {
 		u := &unstructured.Unstructured{
 			Object: map[string]any{
-				"apiVersion": "apiextensions.k8s.io/v1",
-				"kind":       "CustomResourceDefinition",
+				k8sKeyAPIVersion: "apiextensions.k8s.io/v1",
+				k8sKeyKind:       "CustomResourceDefinition",
 				k8sKeyMetadata: map[string]any{
 					k8sKeyName: c.plural + "." + c.group,
 				},
@@ -868,14 +868,16 @@ func newTier3SnapshotTestHandler(t *testing.T, objects ...runtime.Object) (*Hand
 	return h, crdStores
 }
 
+const testReviewsVSName = "reviews-vs"
+
 func newTestVirtualService(name, namespace string) *unstructured.Unstructured {
 	return &unstructured.Unstructured{
 		Object: map[string]any{
-			"apiVersion": "networking.istio.io/v1beta1",
-			"kind":       "VirtualService",
-			"metadata": map[string]any{
-				"name":      name,
-				"namespace": namespace,
+			k8sKeyAPIVersion: "networking.istio.io/v1beta1",
+			k8sKeyKind:       "VirtualService",
+			k8sKeyMetadata: map[string]any{
+				k8sKeyName:      name,
+				k8sKeyNamespace: namespace,
 			},
 		},
 	}
@@ -894,7 +896,7 @@ func snapshotNames(objs []model.KubernetesResource) []string {
 func TestTier3_SnapshotIncludesTier3AndHonorsNamespaceFilter(t *testing.T) {
 	h, crdStores := newTier3SnapshotTestHandler(
 		t,
-		newTestVirtualService("reviews-vs", "default"),
+		newTestVirtualService(testReviewsVSName, "default"),
 		newTestVirtualService("hidden-vs", "ignored-ns"),
 	)
 	h.outputFiltration = config.OutputFiltrationContainer{
@@ -906,11 +908,11 @@ func TestTier3_SnapshotIncludesTier3AndHonorsNamespaceFilter(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return len(h.listStoreObjects()) == 1
 	}, testWaitTimeout, 20*time.Millisecond)
-	assert.Equal(t, []string{"reviews-vs"}, snapshotNames(h.listStoreObjects()))
+	assert.Equal(t, []string{testReviewsVSName}, snapshotNames(h.listStoreObjects()))
 
 	// Primary store replacement must not wipe active Tier-3 stores.
 	h.setStores(map[string]cache.Store{})
-	assert.Equal(t, []string{"reviews-vs"}, snapshotNames(h.listStoreObjects()))
+	assert.Equal(t, []string{testReviewsVSName}, snapshotNames(h.listStoreObjects()))
 
 	// Duplicate keys across primary and Tier-3 stores must not double-count objects.
 	h.tier3Mu.Lock()
@@ -921,11 +923,11 @@ func TestTier3_SnapshotIncludesTier3AndHonorsNamespaceFilter(t *testing.T) {
 	require.NotNil(t, istioStore)
 
 	h.setStores(map[string]cache.Store{testIstioVSName: istioStore})
-	assert.Equal(t, []string{"reviews-vs"}, snapshotNames(h.listStoreObjects()))
+	assert.Equal(t, []string{testReviewsVSName}, snapshotNames(h.listStoreObjects()))
 }
 
 func TestTier3_SnapshotPrunesOnDisableShutdownAndIgnoresStaleGoroutines(t *testing.T) {
-	h, crdStores := newTier3SnapshotTestHandler(t, newTestVirtualService("reviews-vs", "default"))
+	h, crdStores := newTier3SnapshotTestHandler(t, newTestVirtualService(testReviewsVSName, "default"))
 	cfg := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
 
 	h.runInfraDetectionAndTier3(cfg, crdStores)
@@ -959,7 +961,7 @@ func TestTier3_SnapshotPrunesOnDisableShutdownAndIgnoresStaleGoroutines(t *testi
 }
 
 func TestTier3_SnapshotConcurrentReconcileAndShutdownNoRace(t *testing.T) {
-	h, crdStores := newTier3SnapshotTestHandler(t, newTestVirtualService("reviews-vs", "default"))
+	h, crdStores := newTier3SnapshotTestHandler(t, newTestVirtualService(testReviewsVSName, "default"))
 	cfg := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
 
 	var wg sync.WaitGroup
@@ -1119,24 +1121,29 @@ func TestTier3_RestartedPipelineSeesObjectsCreatedAfterRestart(t *testing.T) {
 }
 
 // newTier3Informer builds a factory of its own only when the Handler has a
-// dynamic client; otherwise it falls back to the primary factory, which the
-// run must not shut down.
-func TestTier3_NewTier3InformerFallsBackWithoutDynamicClient(t *testing.T) {
+// dynamic client and may restart the pipeline. Otherwise it returns the primary
+// factory, which the run must not shut down.
+func TestTier3_NewTier3InformerOwnsFactoryOnlyWhenRestartable(t *testing.T) {
 	primary := dynamicinformer.NewFilteredDynamicSharedInformerFactory(
 		dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()), 0, "", nil)
 
+	withDynamicClient := &mesherykube.Client{DynamicKubeClient: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())}
+
 	cases := map[string]struct {
 		kubeClient *mesherykube.Client
+		snapshot   *pipeline.Snapshot
 		wantOwned  bool
 	}{
 		"no kube client":      {kubeClient: nil, wantOwned: false},
 		"no dynamic client":   {kubeClient: &mesherykube.Client{}, wantOwned: false},
-		"with dynamic client": {kubeClient: &mesherykube.Client{DynamicKubeClient: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())}, wantOwned: true},
+		"with dynamic client": {kubeClient: withDynamicClient, wantOwned: true},
+		"one-shot run":        {kubeClient: withDynamicClient, snapshot: newTestSnapshot(), wantOwned: false},
 	}
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			h, _ := newTier3TestHandler(t)
 			h.kubeClient = tc.kubeClient
+			h.Snapshot = tc.snapshot
 
 			inf, owned := h.newTier3Informer(infra.InfraIstio, primary)
 

@@ -22,6 +22,7 @@ type RegisterInformer struct {
 	emit             discovery.EmitFunc
 	clusterID        string
 	outputFiltration internalconfig.OutputFiltrationContainer
+	snapshot         *Snapshot // nil unless this is a one-shot run
 }
 
 func newRegisterInformerStep(
@@ -103,6 +104,7 @@ type StartInformers struct {
 	informer dynamicinformer.DynamicSharedInformerFactory
 	log      logger.Handler
 	timeout  time.Duration
+	snapshot *Snapshot // nil unless this is a one-shot run
 }
 
 func newStartInformersStep(stopChan chan struct{}, log logger.Handler, informer dynamicinformer.DynamicSharedInformerFactory) *StartInformers {
@@ -121,6 +123,9 @@ func newStartInformersStep(stopChan chan struct{}, log logger.Handler, informer 
 // proceeds against unprimed caches and reports an empty or partial cluster
 // snapshot. WaitForCacheSync unblocks once every started informer has synced,
 // early if stopChan is closed (shutdown or resync), or once the timeout is over.
+//
+// A one-shot run waits for the event handlers too, on the snapshot's deadline
+// instead of this step's timeout.
 func (si *StartInformers) Exec(request *Request) *Result {
 	if si.informer == nil {
 		return &Result{
@@ -131,6 +136,24 @@ func (si *StartInformers) Exec(request *Request) *Result {
 
 	si.informer.Start(si.stopChan)
 
+	if si.snapshot != nil {
+		si.snapshot.waitForHandlers()
+	} else {
+		si.waitForCaches()
+	}
+
+	var data any
+	if request != nil {
+		data = request.Data
+	}
+
+	return &Result{
+		Error: nil,
+		Data:  data,
+	}
+}
+
+func (si *StartInformers) waitForCaches() {
 	ctx, cancel := context.WithTimeout(wait.ContextForChannel(si.stopChan), si.timeout)
 	defer cancel()
 
@@ -153,16 +176,6 @@ func (si *StartInformers) Exec(request *Request) *Result {
 		// resynced mid-sync, which is expected teardown rather than a hard failure,
 		// so it does not fail the pipeline step.
 		si.log.Debugf("informer caches not primed before discovery stopped: %v", unsynced)
-	}
-
-	var data any
-	if request != nil {
-		data = request.Data
-	}
-
-	return &Result{
-		Error: nil,
-		Data:  data,
 	}
 }
 

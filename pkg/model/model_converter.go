@@ -280,12 +280,28 @@ func ParseList(
 		data, _ := object.MarshalJSON()
 		_ = processorInstance.Process(data, &result, eventType)
 	}
+	SetID(&result)
 
 	return result
 }
 
 func IsObject(obj KubernetesResource) bool {
 	return obj.KubernetesResourceMeta != nil
+}
+
+func assignKeyValueIDs(id string, kvs []*KubernetesKeyValue) {
+	for _, kv := range kvs {
+		if kv == nil {
+			continue
+		}
+		kv.ID = id
+		// Use a deterministic UUIDv5 keyed by (id, kind, key) so repeated
+		// ParseList calls stay byte-identical for content-hash deduplication
+		// and a key keeps a stable identity when its value changes. Content
+		// dedup hashes the full JSON (including Value), so value updates still
+		// publish.
+		kv.UniqueID = uuid.NewSHA1(uuid.NameSpaceOID, []byte(id+"\x00"+kv.Kind+"\x00"+kv.Key)).String()
+	}
 }
 
 func SetID(obj *KubernetesResource) {
@@ -296,19 +312,8 @@ func SetID(obj *KubernetesResource) {
 		obj.ID = id
 		obj.KubernetesResourceMeta.ID = id
 
-		if len(obj.KubernetesResourceMeta.Labels) > 0 {
-			for _, label := range obj.KubernetesResourceMeta.Labels {
-				label.ID = id
-				label.UniqueID = uuid.New().String()
-			}
-		}
-
-		if len(obj.KubernetesResourceMeta.Annotations) > 0 {
-			for _, annotation := range obj.KubernetesResourceMeta.Annotations {
-				annotation.ID = id
-				annotation.UniqueID = uuid.New().String()
-			}
-		}
+		assignKeyValueIDs(id, obj.KubernetesResourceMeta.Labels)
+		assignKeyValueIDs(id, obj.KubernetesResourceMeta.Annotations)
 
 		if obj.Spec != nil {
 			obj.Spec.ID = id
