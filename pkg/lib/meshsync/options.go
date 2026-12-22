@@ -126,6 +126,8 @@ func WithBrokerHandler(value broker.Handler) OptionsSetter {
 	}
 }
 
+// WithContext sets the cancellation context for Run. A nil value is treated as
+// context.Background().
 func WithContext(value context.Context) OptionsSetter {
 	return func(o *Options) {
 		o.Context = value

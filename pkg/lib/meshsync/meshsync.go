@@ -326,9 +326,9 @@ func runWithPlatformRegistry(
 
 // waitForShutdown blocks until stopAfter elapses (when > -1), an OS signal
 // arrives on osCh, ctx is canceled, or watchDone closes (early Watch exit).
-// It reports true only when watchDone fired first.
-// Using time.NewTimer with defer Stop avoids leaking a timer or helper
-// goroutine when shutdown is triggered early.
+// A nil ctx is accepted and simply never fires. It reports true only when
+// watchDone fired first. Using time.NewTimer with defer Stop avoids leaking a
+// timer or helper goroutine when shutdown is triggered early.
 func waitForShutdown(
 	ctx context.Context,
 	osCh <-chan os.Signal,
