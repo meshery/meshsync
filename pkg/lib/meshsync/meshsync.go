@@ -45,6 +45,12 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 		)
 	}
 
+	reconcileInterval, err := resolveReconcileInterval(options)
+	if err != nil {
+		return err
+	}
+	options.ReconcileInterval = reconcileInterval
+
 	// Serve liveness/readiness endpoints as early as possible so that
 	// /healthz responds even while the broker is still unreachable; shut them
 	// down when Run exits so library callers don't leak the port/goroutine.
@@ -223,6 +229,7 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 	if err != nil {
 		return err
 	}
+	meshsyncHandler.ReconcileInterval = options.ReconcileInterval
 	if crdConfigs != nil {
 		meshsyncHandler.BlackList = crdConfigs.BlackList
 	}
@@ -269,6 +276,16 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 	log.Info("meshsync: shutting down")
 
 	return nil
+}
+
+func resolveReconcileInterval(options Options) (time.Duration, error) {
+	if options.reconcileIntervalSet {
+		return config.ParseReconcileInterval(options.ReconcileInterval.String())
+	}
+	if value, exists := os.LookupEnv(config.EnvReconcileInterval); exists {
+		return config.ParseReconcileInterval(value)
+	}
+	return 0, nil
 }
 
 // brokerContentDedupEnabled reports whether the operator opted into broker

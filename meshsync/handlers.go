@@ -18,6 +18,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/tools/cache"
 )
 
 func (h *Handler) getSystemChannels() (channels.StopChannel, channels.ReSyncChannel) {
@@ -45,22 +46,26 @@ func (h *Handler) startAndTrackDiscoveryLocked() {
 		return
 	}
 	pipelineCh := make(chan struct{})
+	discoveryCtx, cancel := context.WithCancel(context.Background())
 	h.currentPipelineCh = pipelineCh
+	h.currentDiscoveryCtx = discoveryCtx
+	h.currentDiscoveryCancel = cancel
 	h.discoveryWg.Add(1)
-	go func(ch chan struct{}) {
+	go func(ch chan struct{}, ctx context.Context, cancel context.CancelFunc) {
 		defer h.discoveryWg.Done()
+		defer cancel()
 		h.Log.Debugf("h.startDiscovery starting with channel %p", ch)
-		h.runDiscovery(ch)
+		h.runDiscovery(ch, ctx)
 		h.Log.Debugf("h.startDiscovery completed for channel %p", ch)
-	}(pipelineCh)
+	}(pipelineCh, discoveryCtx, cancel)
 }
 
-func (h *Handler) runDiscovery(pipelineCh chan struct{}) {
+func (h *Handler) runDiscovery(pipelineCh chan struct{}, ctx context.Context) {
 	if h.DiscoveryStarter != nil {
 		h.DiscoveryStarter(pipelineCh)
 		return
 	}
-	h.startDiscovery(pipelineCh)
+	h.startDiscovery(pipelineCh, ctx)
 }
 
 // Only the Run goroutine invokes stopCurrentDiscoveryLocked, ensuring single-owner
@@ -75,6 +80,9 @@ func (h *Handler) stopCurrentDiscoveryLocked() {
 			h.Log.Debugf("Closing previous pipelineCh (%p) to stop existing discovery.", h.currentPipelineCh)
 			close(h.currentPipelineCh)
 		}
+	}
+	if h.currentDiscoveryCancel != nil {
+		h.currentDiscoveryCancel()
 	}
 }
 
@@ -392,7 +400,14 @@ func (h *Handler) publishMeshSyncMeta() {
 
 func (h *Handler) listStoreObjects() []model.KubernetesResource {
 	objects := make([]interface{}, 0)
-	for _, v := range h.stores {
+	h.storesMu.RLock()
+	stores := make([]cache.Store, 0, len(h.stores))
+	for _, store := range h.stores {
+		stores = append(stores, store)
+	}
+	h.storesMu.RUnlock()
+
+	for _, v := range stores {
 		objects = append(objects, v.List()...)
 	}
 	parsedObjects := make([]model.KubernetesResource, 0)

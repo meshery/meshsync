@@ -25,11 +25,13 @@ var (
 
 // command line input params
 var (
-	outputMode        string
-	outputFileName    string
-	outputNamespaces  []string
-	outputResources   []string
-	stopAfterDuration time.Duration
+	outputMode           string
+	outputFileName       string
+	outputNamespaces     []string
+	outputResources      []string
+	stopAfterDuration    time.Duration
+	reconcileInterval    time.Duration
+	reconcileIntervalSet bool
 )
 
 func main() {
@@ -53,8 +55,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	if err := libmeshsync.Run(
-		log,
+	options := []libmeshsync.OptionsSetter{
 		libmeshsync.WithOutputMode(outputMode),
 		libmeshsync.WithOutputFileName(outputFileName),
 		libmeshsync.WithOnlyK8sNamespaces(outputNamespaces...),
@@ -63,7 +64,11 @@ func main() {
 		libmeshsync.WithVersion(version),
 		libmeshsync.WithPingEndpoint(pingEndpoint),
 		libmeshsync.WithMeshkitConfigProvider(provider),
-	); err != nil {
+	}
+	if reconcileIntervalSet {
+		options = append(options, libmeshsync.WithReconcileInterval(reconcileInterval))
+	}
+	if err := libmeshsync.Run(log, options...); err != nil {
 		log.Error(err)
 		os.Exit(1)
 	}
@@ -109,9 +114,20 @@ func parseFlags() {
 		-1,
 		"stop meshsync execution after specified duration, excepts value which is parsable by time.ParseDuration,  f.e. 8s",
 	)
+	flag.DurationVar(
+		&reconcileInterval,
+		"reconcileInterval",
+		0,
+		"periodic reconciliation interval (0 disables it; enabled values must be at least 5m)",
+	)
 
 	// Parse the command=line flags to get the output mode
 	flag.Parse()
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "reconcileInterval" {
+			reconcileIntervalSet = true
+		}
+	})
 
 	outputNamespacesString = strings.TrimSpace((outputNamespacesString))
 	if outputNamespacesString != "" {

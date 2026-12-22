@@ -15,6 +15,7 @@
 package meshsync
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/meshery/meshsync/internal/config"
@@ -22,7 +23,7 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
-func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
+func (h *Handler) startDiscovery(pipelineCh chan struct{}, ctx context.Context) {
 	pipelineConfigs := make(map[string]config.PipelineConfigs, 10)
 	err := h.Config.GetObject(config.ResourcesKey, &pipelineConfigs)
 	if err != nil {
@@ -42,6 +43,9 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	pl := pipeline.New(h.Log, inf, h.outputWriter, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration)
 	result := pl.Run()
 	if result.Error != nil {
+		if pipeline.IsExpectedCacheSyncInterruption(result) {
+			return
+		}
 		h.Log.Error(ErrNewPipeline(result.Error))
 		return
 	}
@@ -53,5 +57,54 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 		return
 	}
 
-	h.stores = data
+	targets, err := buildReconcileTargets(pipelineConfigs, data)
+	if err != nil {
+		h.Log.Error(err)
+		return
+	}
+
+	h.runReconciliationAfterInstall(pipelineCh, ctx, data, targets)
+}
+
+func (h *Handler) runReconciliationAfterInstall(
+	pipelineCh chan struct{},
+	ctx context.Context,
+	stores map[string]cache.Store,
+	targets []reconcileTarget,
+) {
+	if !h.installDiscoveryState(pipelineCh, stores, targets) {
+		return
+	}
+
+	cycle := h.reconciliationCycle
+	if cycle == nil {
+		cycle = func(context.Context) {}
+	}
+	runReconciliationLoop(ctx, h.ReconcileInterval, cycle)
+}
+
+// installDiscoveryState commits discovery results only while their generation
+// is still current and active. Lock order is lifecycleMu, then storesMu.
+func (h *Handler) installDiscoveryState(
+	pipelineCh chan struct{},
+	stores map[string]cache.Store,
+	targets []reconcileTarget,
+) bool {
+	h.lifecycleMu.Lock()
+	defer h.lifecycleMu.Unlock()
+
+	if h.stopped || pipelineCh == nil || h.currentPipelineCh != pipelineCh {
+		return false
+	}
+	select {
+	case <-pipelineCh:
+		return false
+	default:
+	}
+
+	h.storesMu.Lock()
+	h.stores = stores
+	h.reconcileTargets = targets
+	h.storesMu.Unlock()
+	return true
 }

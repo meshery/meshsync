@@ -1,8 +1,11 @@
 package pipeline
 
 import (
+	"context"
 	"fmt"
+	"strings"
 
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/logger"
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/output"
@@ -107,10 +110,19 @@ func (si *StartInformers) Exec(request *pipeline.Request) *pipeline.Result {
 		}
 	}
 	if len(unsynced) > 0 {
-		// A false sync result means stopChan closed before the cache primed - the
-		// discovery was stopped or resynced mid-sync, which is expected teardown
-		// rather than a hard failure, so it does not fail the pipeline step.
 		si.log.Debugf("informer caches not primed before discovery stopped: %v", unsynced)
+		keyVal := map[string]interface{}(nil)
+		select {
+		case <-si.stopChan:
+			keyVal = map[string]interface{}{
+				cacheSyncInterruptionKey: cacheSyncInterruption{},
+			}
+		default:
+		}
+		return &pipeline.Result{
+			Error:  ErrCacheSync(strings.Join(unsynced, ", "), context.Canceled),
+			KeyVal: keyVal,
+		}
 	} else {
 		si.log.Debug("informer caches synced")
 	}
@@ -119,6 +131,19 @@ func (si *StartInformers) Exec(request *pipeline.Request) *pipeline.Result {
 		Error: nil,
 		Data:  request.Data,
 	}
+}
+
+const cacheSyncInterruptionKey = "meshsync-cache-sync-interruption"
+
+type cacheSyncInterruption struct{}
+
+func IsExpectedCacheSyncInterruption(result *pipeline.Result) bool {
+	if result == nil || result.Error == nil ||
+		meshkiterrors.GetCode(result.Error) != ErrCacheSyncCode {
+		return false
+	}
+	_, ok := result.KeyVal[cacheSyncInterruptionKey].(cacheSyncInterruption)
+	return ok
 }
 
 // Cancel - step interface

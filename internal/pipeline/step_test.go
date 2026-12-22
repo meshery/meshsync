@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -89,9 +90,8 @@ func TestStartInformersExec_PrimesCache(t *testing.T) {
 	}
 }
 
-// TestStartInformersExec_ClosedStopChan verifies the teardown path: when
-// stopChan is already closed (shutdown or resync), WaitForCacheSync must unblock
-// so Exec returns promptly instead of hanging, and it must not surface an error.
+// TestStartInformersExec_ClosedStopChan verifies that an interrupted cache sync
+// unblocks promptly and does not report a successful pipeline step.
 func TestStartInformersExec_ClosedStopChan(t *testing.T) {
 	factory, _ := newSeededFactory(t, newWidget("w1"))
 	stopChan := make(chan struct{})
@@ -104,10 +104,28 @@ func TestStartInformersExec_ClosedStopChan(t *testing.T) {
 
 	select {
 	case res := <-done:
-		if res.Error != nil {
-			t.Fatalf("Exec returned error on closed stopChan: %v", res.Error)
+		if res.Error == nil {
+			t.Fatal("Exec reported success after cache synchronization was interrupted")
+		}
+		if res.Data != nil {
+			t.Fatalf("Exec returned data after interrupted cache synchronization: %#v", res.Data)
+		}
+		if !IsExpectedCacheSyncInterruption(res) {
+			t.Fatalf("interrupted cache synchronization was not classified as expected: %#v", res)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Exec blocked on a closed stopChan; WaitForCacheSync must unblock on stop")
+	}
+}
+
+func TestIsExpectedCacheSyncInterruptionRequiresStopMarker(t *testing.T) {
+	result := &pipeline.Result{
+		Error: ErrCacheSync(widgetGVR.String(), context.Canceled),
+	}
+	if IsExpectedCacheSyncInterruption(result) {
+		t.Fatal("cache-sync error without an observed stop was classified as expected")
+	}
+	if IsExpectedCacheSyncInterruption(nil) {
+		t.Fatal("nil result was classified as an expected interruption")
 	}
 }

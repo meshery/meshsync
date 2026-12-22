@@ -12,6 +12,7 @@ import (
 type Options struct {
 	OutputMode         string
 	StopAfterDuration  time.Duration
+	ReconcileInterval  time.Duration
 	KubeConfig         []byte
 	OutputFileName     string
 	OutputExtendedFile bool
@@ -23,10 +24,13 @@ type Options struct {
 	Version               string
 	PingEndpoint          string
 	MeshkitConfigProvider string
+
+	reconcileIntervalSet bool
 }
 
 var DefautOptions = Options{
 	StopAfterDuration:  -1,    // -1 turns it off
+	ReconcileInterval:  0,     // zero disables periodic reconciliation
 	KubeConfig:         nil,   // if nil, truies to detekt kube config by the means of github.com/meshery/meshkit/utils/kubernetes/client.go:DetectKubeConfig
 	OutputExtendedFile: false, // if true, then extended output file is generated in addition to general one
 	BrokerHandler:      nil,   // if nil, will instantiate broker connection itself
@@ -54,6 +58,13 @@ func WithOutputMode(value string) OptionsSetter {
 func WithStopAfterDuration(value time.Duration) OptionsSetter {
 	return func(o *Options) {
 		o.StopAfterDuration = value
+	}
+}
+
+func WithReconcileInterval(value time.Duration) OptionsSetter {
+	return func(o *Options) {
+		o.ReconcileInterval = value
+		o.reconcileIntervalSet = true
 	}
 }
 

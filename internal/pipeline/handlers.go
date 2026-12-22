@@ -4,7 +4,9 @@ import (
 	"fmt"
 
 	"github.com/meshery/meshkit/broker"
+	"github.com/meshery/meshkit/logger"
 	internalconfig "github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/output"
 	"github.com/meshery/meshsync/pkg/model"
 	"golang.org/x/exp/slices"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -82,54 +84,54 @@ func (ri *RegisterInformer) registerHandlers(s cache.SharedIndexInformer) {
 }
 
 func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype broker.EventType, config internalconfig.PipelineConfig) error {
+	return PublishItem(
+		ri.log,
+		ri.outputWriter,
+		ri.clusterID,
+		ri.outputFiltration,
+		config,
+		obj,
+		evtype,
+	)
+}
+
+// PublishItem converts and writes an object when its event and namespace are enabled.
+func PublishItem(
+	log logger.Handler,
+	outputWriter output.Writer,
+	clusterID string,
+	outputFiltration internalconfig.OutputFiltrationContainer,
+	config internalconfig.PipelineConfig,
+	obj *unstructured.Unstructured,
+	evtype broker.EventType,
+) error {
 	if obj == nil {
 		// skip nik resource
-		ri.log.Debug("RegisterInformer::publishItem: skipping nil resource for even type ", evtype)
+		log.Debug("RegisterInformer::publishItem: skipping nil resource for even type ", evtype)
 		return nil
 	}
 
 	// if the event is not supported skip
-	if !slices.Contains(ri.config.Events, string(evtype)) {
+	if !slices.Contains(config.Events, string(evtype)) {
 		return nil
 	}
-	k8sResource := model.ParseList(*obj, evtype, ri.clusterID)
+	k8sResource := model.ParseList(*obj, evtype, clusterID)
 
-	if ri.checkMustSkip(obj) {
+	if len(outputFiltration.NamespaceSet) > 0 &&
+		!outputFiltration.NamespaceSet.Contains(obj.GetNamespace()) {
 		// skip this resource
-		ri.log.Debugf("RegisterInformer::publishItem: skipping resource: %s/%s of kind: %s", obj.GetName(), obj.GetNamespace(), k8sResource.Kind)
+		log.Debugf("RegisterInformer::publishItem: skipping resource: %s/%s of kind: %s", obj.GetName(), obj.GetNamespace(), k8sResource.Kind)
 		return nil
-
 	}
 
-	if err := ri.outputWriter.Write(
+	if err := outputWriter.Write(
 		k8sResource,
 		evtype,
 		config,
 	); err != nil {
-		ri.log.Error(ErrWriteOutput(config.Name, err))
+		log.Error(ErrWriteOutput(config.Name, err))
 		return err
 	}
 
 	return nil
-}
-
-func (ri *RegisterInformer) checkMustSkip(obj *unstructured.Unstructured) bool {
-	if obj == nil {
-		return true
-	}
-
-	conditions := []func() bool{
-		func() bool {
-			return len(ri.outputFiltration.NamespaceSet) > 0 &&
-				!ri.outputFiltration.NamespaceSet.Contains(obj.GetNamespace())
-		},
-	}
-
-	for _, condition := range conditions {
-		if condition() {
-			return true
-		}
-	}
-
-	return false
 }

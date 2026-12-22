@@ -30,9 +30,14 @@ var (
 	ErrInvalidRequestCode   = "1012"
 	ErrExecTerminalCode     = "1013"
 	ErrNilClientCode        = "1015"
+	ErrListObjectsCode      = "1016"
 
 	ErrInvalidRequest = errors.New(ErrInvalidRequestCode, errors.Alert, []string{"Request is invalid"}, []string{}, []string{"Stale request on the broker"}, []string{"Make sure the request format is correctly configured"})
 )
+
+func ErrListObjects(reason string) error {
+	return errors.New(ErrListObjectsCode, errors.Alert, []string{"Error listing Kubernetes resource objects"}, []string{reason}, []string{"The Kubernetes API list request failed or pagination did not complete"}, []string{"Check API access and retry the resource list"})
+}
 
 func ErrGetObject(err error) error {
 	return errors.New(ErrGetObjectCode, errors.Alert, []string{"Error getting config object"}, []string{err.Error()}, []string{"Config doesnt exist"}, []string{"Check application config is configured correct or restart the server"})

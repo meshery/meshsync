@@ -30,6 +30,7 @@ const (
 	// behaviour. Accepted truthy values are parsed by strconv.ParseBool
 	// ("1", "t", "true", etc.).
 	EnvBrokerContentDedup = "MESHSYNC_BROKER_CONTENT_DEDUP"
+	EnvReconcileInterval  = "MESHSYNC_RECONCILE_INTERVAL"
 )
 
 type PipelineConfigs []PipelineConfig

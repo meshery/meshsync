@@ -27,7 +27,7 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 
 ## Entry Point and Handler
 
-- `main.go` parses flags (`-output`, `-outputFile`, `-outputNamespaces`, `-outputResources`, `-stopAfter`) and calls `pkg/lib/meshsync.Run(...)`.
+- `main.go` parses flags (`-output`, `-outputFile`, `-outputNamespaces`, `-outputResources`, `-stopAfter`, `-reconcileInterval`) and calls `pkg/lib/meshsync.Run(...)`.
 - `meshsync.Handler` (`meshsync/meshsync.go`) holds the config, logger, broker handle, dynamic informer factory, kube client, channel pool, output writer, and output-filtration config. `meshsync.New(...)` wires them together and derives the cluster ID via `pkg/utils.GetClusterID`.
 - `GetDynamicInformer` builds a `dynamicinformer.DynamicSharedInformerFactory`. Resource filtering happens in the watch-list config (`internal/config/crd_config.go` decides which informers get registered); the factory's list-options hook (`GetListOptionsFunc`) is a deliberate no-op.
 
@@ -42,6 +42,8 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 - `config.go` / `default_config.go` / `crd_config.go` define the discoverable resource set (global vs. local/namespaced), whitelist/blacklist, and pluralization (`pluralise.go`) needed to map a Kind to its API resource.
 - The watch-list blacklist also applies to CRDs found at runtime: `Run` copies it into `meshsync.Handler.BlackList`, and the CRD watch (`updatePipelineConfig`) never registers a blacklisted CRD. The whitelist does not restrict CRD discovery.
 - `OutputFiltrationContainer` / `OutputResourceSet` (referenced from `meshsync.Handler`) carry the `-outputNamespaces` / `-outputResources` CLI restrictions through to the pipeline and output writer.
+- Periodic reconciliation is disabled by default (`0`). The explicit `-reconcileInterval` CLI/library option takes precedence over `MESHSYNC_RECONCILE_INTERVAL`; enabled intervals must be at least `5m`, and invalid values return a structured configuration error.
+- When enabled, each discovery generation runs sequential cycles after cache synchronization and state installation. Each cycle snapshots each configured informer Store, completes a paginated API LIST, diffs the snapshots, revalidates candidates against the live Store, and publishes through the same `pipeline.PublishItem` path as informer callbacks. Failed targets are logged independently; Store contents are never mutated.
 
 ## Output (`internal/output`)
 

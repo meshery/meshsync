@@ -1,6 +1,7 @@
 package meshsync
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -31,24 +32,30 @@ type Handler struct {
 	// channelPool holds the fixed system channels (Stop/OS/ReSync) and is
 	// read-only after construction. Dynamic exec/log-stream sessions live in
 	// sessions (guarded by sessionsMu), not here, so the two never race.
-	channelPool      map[string]channels.GenericChannel
-	sessions         map[string]channels.StructChannel
-	sessionsMu       sync.Mutex
-	stores           map[string]cache.Store
-	outputWriter     output.Writer
-	outputFiltration internalconfig.OutputFiltrationContainer
+	channelPool         map[string]channels.GenericChannel
+	sessions            map[string]channels.StructChannel
+	sessionsMu          sync.Mutex
+	storesMu            sync.RWMutex
+	stores              map[string]cache.Store
+	reconcileTargets    []reconcileTarget
+	outputWriter        output.Writer
+	outputFiltration    internalconfig.OutputFiltrationContainer
+	ReconcileInterval   time.Duration
+	reconciliationCycle func(context.Context)
 
 	// BlackList is the watch-list blacklist; the CRD watch skips the CRDs it names.
 	BlackList []string
 
 	// Debounce and discovery lifecycle fields
-	DebounceDuration  time.Duration
-	InformerUpdater   func() error
-	DiscoveryStarter  func(pipelineCh chan struct{})
-	lifecycleMu       sync.Mutex
-	currentPipelineCh chan struct{}
-	discoveryWg       sync.WaitGroup
-	stopped           bool
+	DebounceDuration       time.Duration
+	InformerUpdater        func() error
+	DiscoveryStarter       func(pipelineCh chan struct{})
+	lifecycleMu            sync.Mutex
+	currentPipelineCh      chan struct{}
+	currentDiscoveryCtx    context.Context
+	currentDiscoveryCancel context.CancelFunc
+	discoveryWg            sync.WaitGroup
+	stopped                bool
 }
 
 func GetListOptionsFunc(config config.Handler) (func(*v1.ListOptions), error) {
@@ -76,7 +83,7 @@ func New(
 	clusterID := iutils.GetClusterID(kubeClient.KubeClient)
 	informer := GetDynamicInformer(config, kubeClient.DynamicKubeClient, listOptionsFunc)
 
-	return &Handler{
+	handler := &Handler{
 		Config:           config,
 		Log:              log,
 		Broker:           br,
@@ -87,7 +94,9 @@ func New(
 		channelPool:      pool,
 		sessions:         make(map[string]channels.StructChannel),
 		outputFiltration: outputFiltration,
-	}, nil
+	}
+	handler.reconciliationCycle = handler.runReconciliationCycle
+	return handler, nil
 }
 
 func GetDynamicInformer(config config.Handler, dynamicKubeClient dynamic.Interface, listOptionsFunc func(*v1.ListOptions)) dynamicinformer.DynamicSharedInformerFactory {

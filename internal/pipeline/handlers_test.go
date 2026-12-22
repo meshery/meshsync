@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"io"
 	"testing"
 
 	"github.com/meshery/meshkit/broker"
@@ -14,16 +15,19 @@ import (
 )
 
 // recordingWriter is a test double for output.Writer that records every
-// resource handed to it, so tests can assert what the delete handler published.
+// resource, event, and pipeline configuration passed to it.
 type recordingWriter struct {
-	written []model.KubernetesResource
-	events  []broker.EventType
+	written  []model.KubernetesResource
+	events   []broker.EventType
+	configs  []internalconfig.PipelineConfig
+	writeErr error
 }
 
-func (w *recordingWriter) Write(obj model.KubernetesResource, evtype broker.EventType, _ internalconfig.PipelineConfig) error {
+func (w *recordingWriter) Write(obj model.KubernetesResource, evtype broker.EventType, config internalconfig.PipelineConfig) error {
 	w.written = append(w.written, obj)
 	w.events = append(w.events, evtype)
-	return nil
+	w.configs = append(w.configs, config)
+	return w.writeErr
 }
 
 // newTestRegisterInformer builds a RegisterInformer wired to a recordingWriter
@@ -87,6 +91,119 @@ func newUnstructuredPodWithRV(name, namespace, resourceVersion string) *unstruct
 	pod := newUnstructuredPod(name, namespace)
 	pod.SetResourceVersion(resourceVersion)
 	return pod
+}
+
+func TestPublishItemConvertsAndWritesEachEvent(t *testing.T) {
+	log, err := logger.New("meshsync-test", logger.Options{})
+	require.NoError(t, err)
+
+	tests := []struct {
+		name  string
+		event broker.EventType
+	}{
+		{name: "add", event: broker.Add},
+		{name: "update", event: broker.Update},
+		{name: "delete", event: broker.Delete},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			writer := &recordingWriter{}
+			config := internalconfig.PipelineConfig{
+				Name:      "pods.v1.",
+				PublishTo: "meshery.meshsync",
+				Events:    []string{string(test.event)},
+			}
+			object := newUnstructuredPodWithRV("pod", "default", "opaque-rv")
+			filter := internalconfig.OutputFiltrationContainer{}
+
+			err := PublishItem(log, writer, "test-cluster", filter, config, object, test.event)
+			require.NoError(t, err)
+			require.Len(t, writer.written, 1)
+			require.Equal(t, []broker.EventType{test.event}, writer.events)
+			assert.Equal(t, model.ParseList(*object, test.event, "test-cluster"), writer.written[0])
+			assert.Equal(t, []internalconfig.PipelineConfig{config}, writer.configs)
+		})
+	}
+}
+
+func TestPublishItemNamespaceFilter(t *testing.T) {
+	log, err := logger.New("meshsync-test", logger.Options{})
+	require.NoError(t, err)
+
+	config := internalconfig.PipelineConfig{
+		Name:   "pods.v1.",
+		Events: []string{string(broker.Add)},
+	}
+	filter := internalconfig.NewOutputFiltrationContainer(
+		internalconfig.NewOutputNamespaceSet("included"),
+		nil,
+	)
+
+	t.Run("included namespace is written", func(t *testing.T) {
+		writer := &recordingWriter{}
+		object := newUnstructuredPod("pod", "included")
+
+		err := PublishItem(log, writer, "test-cluster", filter, config, object, broker.Add)
+		require.NoError(t, err)
+		require.Len(t, writer.written, 1)
+		assert.Equal(t, "pod", writer.written[0].KubernetesResourceMeta.Name)
+	})
+
+	t.Run("excluded namespace is skipped", func(t *testing.T) {
+		writer := &recordingWriter{}
+		object := newUnstructuredPod("pod", "excluded")
+
+		err := PublishItem(log, writer, "test-cluster", filter, config, object, broker.Add)
+		require.NoError(t, err)
+		assert.Empty(t, writer.written)
+	})
+}
+
+func TestPublishItemEventAllowList(t *testing.T) {
+	log, err := logger.New("meshsync-test", logger.Options{})
+	require.NoError(t, err)
+
+	writer := &recordingWriter{}
+	config := internalconfig.PipelineConfig{
+		Name:   "pods.v1.",
+		Events: []string{string(broker.Add)},
+	}
+
+	err = PublishItem(
+		log,
+		writer,
+		"test-cluster",
+		internalconfig.OutputFiltrationContainer{},
+		config,
+		newUnstructuredPod("pod", "default"),
+		broker.Update,
+	)
+	require.NoError(t, err)
+	assert.Empty(t, writer.written)
+}
+
+func TestPublishItemReturnsWriterError(t *testing.T) {
+	log, err := logger.New("meshsync-test", logger.Options{})
+	require.NoError(t, err)
+
+	writer := &recordingWriter{writeErr: io.ErrClosedPipe}
+	config := internalconfig.PipelineConfig{
+		Name:   "pods.v1.",
+		Events: []string{string(broker.Add)},
+	}
+
+	err = PublishItem(
+		log,
+		writer,
+		"test-cluster",
+		internalconfig.OutputFiltrationContainer{},
+		config,
+		newUnstructuredPod("pod", "default"),
+		broker.Add,
+	)
+	assert.ErrorIs(t, err, io.ErrClosedPipe)
+	require.Len(t, writer.written, 1)
 }
 
 // TestUpdateFunc_SuppressesEqualResourceVersion verifies that a resync-style
