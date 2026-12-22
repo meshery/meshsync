@@ -5,6 +5,7 @@ import (
 	"os"
 	"reflect"
 	"sync"
+	"time"
 
 	"sigs.k8s.io/yaml"
 )
@@ -24,6 +25,7 @@ func isNilWriteCloser(wc io.WriteCloser) bool {
 
 type YAMLWriter struct {
 	filename    string
+	descriptor  *os.File
 	mu          sync.Mutex
 	writeCloser io.WriteCloser
 }
@@ -35,6 +37,7 @@ func NewYAMLWriter(filename string) (*YAMLWriter, error) {
 	}
 	return &YAMLWriter{
 		filename:    filename,
+		descriptor:  descriptor,
 		writeCloser: io.WriteCloser(descriptor),
 	}, nil
 }
@@ -62,6 +65,16 @@ func (w *YAMLWriter) Write(data any) (int, error) {
 		return 0, ErrNilYAMLWriter()
 	}
 	return w.writeCloser.Write(bytes)
+}
+
+// Interrupt makes a blocked Write and every later one fail, and keeps what was
+// written. It works for pipes and similar files; writes to a regular file cannot
+// be interrupted. It does not take the lock, which a blocked Write holds.
+func (w *YAMLWriter) Interrupt() {
+	if w == nil || w.descriptor == nil {
+		return
+	}
+	_ = w.descriptor.SetWriteDeadline(time.Now())
 }
 
 func (w *YAMLWriter) Close() error {

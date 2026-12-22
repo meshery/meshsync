@@ -39,6 +39,9 @@ func (w *emitFuncWriter) Write(
 	evtype broker.EventType,
 	cfg config.PipelineConfig,
 ) error {
+	if w == nil || w.emit == nil {
+		return ErrNilEmitFunc()
+	}
 	return w.emit(model.NewKubernetesDiscoveredResource(obj, w.clusterID), evtype, cfg)
 }
 
@@ -108,12 +111,13 @@ func (h *Handler) loadPipelineConfigs() (map[string]config.PipelineConfigs, erro
 	return pipelineConfigs, nil
 }
 
-func (h *Handler) abortIfPipelineCanceled(pipelineCh <-chan struct{}, drainQueue bool) bool {
+// abortIfPipelineCanceled returns true when pipelineCh is closed. It leaves
+// currentQueue open on cancellation so lifecycle callers (Run and
+// restartDiscovery) drain it only after shutting down the informer, preventing
+// an in-flight informer callback (such as DELETE) from losing its event.
+func (h *Handler) abortIfPipelineCanceled(pipelineCh <-chan struct{}) bool {
 	if !stopChannelClosed(pipelineCh) {
 		return false
-	}
-	if drainQueue {
-		h.drainCurrentQueue()
 	}
 	h.logDebugf("startDiscovery: pipeline canceled before completing sync, keeping previous stores")
 	return true
@@ -122,7 +126,7 @@ func (h *Handler) abortIfPipelineCanceled(pipelineCh <-chan struct{}, drainQueue
 func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	pipelineConfigs, err := h.loadPipelineConfigs()
 	if err != nil {
-		h.logError(err)
+		h.failDiscovery(err)
 		return
 	}
 
@@ -134,15 +138,16 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 		return
 	}
 
-	if h.abortIfPipelineCanceled(pipelineCh, false) {
+	if h.abortIfPipelineCanceled(pipelineCh) {
 		return
 	}
 
 	emit := h.prepareRunEmit()
 	h.logDebugf("Pipeline started")
-	pl := pipeline.New(h.Log, inf, emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration)
+	pipelineConfigs = h.Snapshot.Admit(pipelineConfigs, h.outputFiltration.ResourceSet)
+	pl := pipeline.New(h.Log, inf, emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot))
 	result := pl.Run()
-	if h.abortIfPipelineCanceled(pipelineCh, true) {
+	if h.abortIfPipelineCanceled(pipelineCh) {
 		return
 	}
 	h.applyDiscoveryResult(result)
@@ -151,12 +156,12 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 func (h *Handler) applyDiscoveryResult(result *pipeline.Result) {
 	if result == nil {
 		h.drainCurrentQueue()
-		h.logError(ErrNewPipeline(ErrNilPipelineResult()))
+		h.failDiscovery(ErrNewPipeline(ErrNilPipelineResult()))
 		return
 	}
 	if result.Error != nil {
 		h.drainCurrentQueue()
-		h.logError(ErrNewPipeline(result.Error))
+		h.failDiscovery(ErrNewPipeline(result.Error))
 		return
 	}
 
@@ -174,17 +179,25 @@ func (h *Handler) applyDiscoveryResult(result *pipeline.Result) {
 	if !ok || data == nil {
 		// handle error: type mismatch or nil
 		h.drainCurrentQueue()
-		h.logError(ErrNewPipeline(fmt.Errorf("unexpected type or nil data for result.Data")))
+		h.failDiscovery(ErrNewPipeline(fmt.Errorf("unexpected type or nil data for result.Data")))
 		return
 	}
 
 	h.setStores(data)
 	if discoveryCfg := h.loadDiscoveryConfig(); discoveryCfg != nil {
 		h.runInfraDetectionAndTier3(discoveryCfg, data)
+		h.waitForSnapshotTier3()
 		return
 	}
 	h.reconcileDelegatedInfra(nil)
 	h.ShutdownTier3Pipelines()
+}
+
+// failDiscovery logs an error that ended a discovery run and reports it to the
+// one-shot run, if there is one.
+func (h *Handler) failDiscovery(err error) {
+	h.logError(err)
+	h.Snapshot.Fail(err)
 }
 
 func (h *Handler) setStores(data map[string]cache.Store) {

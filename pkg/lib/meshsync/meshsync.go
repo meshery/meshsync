@@ -6,11 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,7 +25,6 @@ import (
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
 	k8sdiscovery "github.com/meshery/meshsync/internal/discovery/kubernetes"
-	"github.com/meshery/meshsync/internal/file"
 	"github.com/meshery/meshsync/internal/output"
 	"github.com/meshery/meshsync/pkg/model"
 )
@@ -51,6 +50,9 @@ func runWithPlatformRegistry(
 			setOptions(&options)
 		}
 	}
+	if options.Context == nil {
+		options.Context = context.Background()
+	}
 	if !slices.Contains(AllowedOutputModes, options.OutputMode) {
 		return fmt.Errorf(
 			"unsupported output mode \"%s\", supported list is [%s]",
@@ -60,6 +62,9 @@ func runWithPlatformRegistry(
 	}
 	if !slices.Contains(AllowedPlatforms, options.Platform) {
 		return discovery.ErrUnknownPlatform(options.Platform)
+	}
+	if err := options.validateExitAfterSync(); err != nil {
+		return err
 	}
 
 	// Serve liveness/readiness endpoints as early as possible so that
@@ -89,8 +94,9 @@ func runWithPlatformRegistry(
 		return err
 	}
 
-	config.Server["version"] = options.Version
-	err = cfg.SetObject(config.ServerKey, config.Server)
+	serverCfg := maps.Clone(config.Server)
+	serverCfg["version"] = options.Version
+	err = cfg.SetObject(config.ServerKey, serverCfg)
 	if err != nil {
 		return err
 	}
@@ -101,8 +107,10 @@ func runWithPlatformRegistry(
 	// controller and can roll the Deployment to the reporter's own version.
 	// The running version is still advertised over the broker (meshsync-meta).
 
-	// pass configs from crd to default configs
+	// Keep package-level defaults immutable so concurrent embedded Run calls
+	// neither race on globals nor overwrite another cluster's watch list.
 	pipelines := config.Pipelines
+	listeners := config.Listeners
 	if crdConfigs != nil {
 		// Use the CRD-derived pipelines whenever a config was produced, even
 		// if the watch-list filtered down to zero pipelines: an explicit
@@ -118,7 +126,7 @@ func runWithPlatformRegistry(
 		pipelines = crdConfigs.Pipelines
 
 		if len(crdConfigs.Listeners) > 0 {
-			config.Listeners = crdConfigs.Listeners
+			listeners = crdConfigs.Listeners
 		}
 	}
 
@@ -129,7 +137,7 @@ func runWithPlatformRegistry(
 		return err
 	}
 
-	err = cfg.SetObject(config.ListenersKey, config.Listeners)
+	err = cfg.SetObject(config.ListenersKey, listeners)
 	if err != nil {
 		return err
 	}
@@ -173,72 +181,30 @@ func runWithPlatformRegistry(
 		outputProcessor.SetOutput(brokerWriter)
 	}
 
+	var files *fileOutput
 	if options.OutputMode == config.OutputModeFile {
-		filename := options.OutputFileName
-		defaultFormat := "yaml"
-		if filename == "" {
-			fname, errGenerateUniqueFileNameForSnapshot := file.GenerateUniqueFileNameForSnapshot(defaultFormat)
-			if errGenerateUniqueFileNameForSnapshot != nil {
-				return errGenerateUniqueFileNameForSnapshot
-			}
-			filename = fname
+		files, err = openFileOutput(options)
+		if err != nil {
+			return err
 		}
-		ext := path.Ext(filename)
-		if ext == "" {
-			ext = "." + defaultFormat
-		}
-
-		writerPool := make([]output.Writer, 0, 2)
-
-		if options.OutputExtendedFile {
-			// this is a file which contains all messages from nats
-			// (hence it also contains more than one yaml manifest for the same entity)
-			fw, errNewYAMLWriter := file.NewYAMLWriter(
-				fmt.Sprintf(
-					"%s-extended%s",
-					strings.TrimSuffix(filename, ext),
-					ext,
-				),
-			)
-			if errNewYAMLWriter != nil {
-				return errNewYAMLWriter
-			}
-			// if you do refactoring and move this in a separate function
-			// be sure this Close is called in the end of Run() function
-			defer fw.Close()
-
-			writerPool = append(
-				writerPool,
-				output.NewFileWriter(fw),
-			)
-		}
-
-		{
-			// this is a file which contains only unique resource's messages from nats
-			// it filters out duplicates and writes only unique message from nats per resource
-			fw, errNewYAMLWriter := file.NewYAMLWriter(filename)
-			if errNewYAMLWriter != nil {
-				return errNewYAMLWriter
-			}
-			outputInMemoryDeduplicatorWriter := output.NewInMemoryDeduplicatorStreamingWriter(
-				output.NewFileWriter(fw),
-			)
-
-			writerPool = append(writerPool, outputInMemoryDeduplicatorWriter)
-		}
-
-		outputProcessor.SetOutput(
-			output.NewCompositeWriter(
-				writerPool...,
-			),
-		)
+		outputProcessor.SetOutput(files.writer)
 	}
+	// Covers the early returns. Closing twice is harmless.
+	defer func() { _ = files.close() }()
 
 	chPool := channels.NewChannelPool()
 
 	var blackList []string
 	if crdConfigs != nil {
 		blackList = crdConfigs.BlackList
+	}
+
+	// Nil unless this is a one-shot run. The CRD and MeshSync CR watches can
+	// restart discovery, so a one-shot run does not start them.
+	snapshot := newSnapshot(options, kubeClient, files.interrupt)
+	watchCRDs := useCRDFlag && snapshot == nil
+	if useCRDFlag && snapshot != nil {
+		logInfo(log, "meshsync: one-shot snapshot covers the configured watch-list and enabled Tier-3 infrastructure, not every CRD installed in the cluster")
 	}
 
 	// Each platform registers a factory; Build constructs a fresh Discoverer.
@@ -264,7 +230,7 @@ func runWithPlatformRegistry(
 				// WatchCRDs also starts the MeshSync CR watch, which hot-reloads
 				// the watch-list; crdConfigs is the watch-list in effect now (nil
 				// when the CR could not be read or parsed at startup).
-				WatchCRDs: useCRDFlag,
+				WatchCRDs: watchCRDs,
 				WatchList: crdConfigs,
 				// even so the config param name starts with OutputMode
 				// it is not only output but also input
@@ -275,6 +241,7 @@ func runWithPlatformRegistry(
 				// an -extended all-events log, so bypass the dropping queue to keep
 				// snapshot output lossless.
 				DisableQueue: options.OutputMode == config.OutputModeFile,
+				Snapshot:     snapshot,
 			})
 		})
 	}
@@ -285,6 +252,11 @@ func runWithPlatformRegistry(
 
 	// Start the main meshsync run
 	stopCh := chPool[channels.Stop].(channels.StopChannel)
+	// Handle graceful shutdown. Registered before discovery starts, so a signal
+	// that arrives once discovery is running is never missed.
+	osCh := chPool[channels.OS].(channels.OSChannel)
+	signal.Notify(osCh, syscall.SIGTERM, os.Interrupt)
+
 	watchDone := make(chan struct{})
 	var errWatch error
 	go func() {
@@ -300,9 +272,13 @@ func runWithPlatformRegistry(
 	}()
 
 	logInfo(log, "meshsync: run started")
-	// Handle graceful shutdown
-	osCh := chPool[channels.OS].(channels.OSChannel)
-	signal.Notify(osCh, syscall.SIGTERM, os.Interrupt)
+
+	if snapshot != nil {
+		defer signal.Stop(osCh)
+		return finishSnapshot(log, options, snapshot, files, snapshotRun{
+			osCh: osCh, watchDone: watchDone, stopCh: stopCh, discoverer: discoverer, watchErr: &errWatch,
+		})
+	}
 
 	watchExited := waitForShutdown(options.Context, osCh, watchDone, options.StopAfterDuration, log)
 
@@ -323,9 +299,9 @@ func runWithPlatformRegistry(
 
 // waitForShutdown blocks until stopAfter elapses (when > -1), an OS signal
 // arrives on osCh, ctx is canceled, or watchDone closes (early Watch exit).
-// It reports true only when watchDone fired first.
-// Using time.NewTimer with defer Stop avoids leaking a timer or helper
-// goroutine when shutdown is triggered early.
+// A nil ctx is accepted and simply never fires. It reports true only when
+// watchDone fired first. Using time.NewTimer with defer Stop avoids leaking a
+// timer or helper goroutine when shutdown is triggered early.
 func waitForShutdown(
 	ctx context.Context,
 	osCh <-chan os.Signal,
@@ -339,12 +315,16 @@ func waitForShutdown(
 		defer stopTimer.Stop()
 		timeoutCh = stopTimer.C
 	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 
 	select {
 	case <-timeoutCh:
 		logDebugf(log, "meshsync: stopping after %s", stopAfter)
 	case <-osCh:
-	case <-ctx.Done():
+	case <-ctxDone:
 		logDebug(log, "meshsync: cancellation signal received from client code")
 	case <-watchDone:
 		logDebug(log, "meshsync: discoverer watch exited; initiating shutdown")

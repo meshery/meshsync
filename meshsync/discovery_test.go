@@ -8,6 +8,7 @@ import (
 
 	"github.com/meshery/meshkit/broker"
 	meshkiterrors "github.com/meshery/meshkit/errors"
+	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/pkg/model"
@@ -218,6 +219,10 @@ func TestStartDiscovery_CanceledDuringSyncPreservesStores(t *testing.T) {
 		return false, nil, nil
 	})
 	h.informer = GetDynamicInformer(h.Config, client, func(*metav1.ListOptions) {})
+	defer func() {
+		h.ShutdownInformer()
+		h.drainCurrentQueue()
+	}()
 	var tier3Started atomic.Bool
 	h.tier3Starter = func(string, map[string]config.PipelineConfigs, chan struct{}) {
 		tier3Started.Store(true)
@@ -234,11 +239,128 @@ func TestStartDiscovery_CanceledDuringSyncPreservesStores(t *testing.T) {
 	if !queueCreated.Load() {
 		t.Fatal("expected prepareRunEmit to create currentQueue before sync cancellation")
 	}
+	// Queue must remain open until the lifecycle caller shuts down the informer
+	// so in-flight callbacks (e.g. DELETE) do not lose events.
 	h.lifecycleMu.Lock()
 	remainingQueue := h.currentQueue
 	h.lifecycleMu.Unlock()
-	if remainingQueue != nil {
-		t.Fatal("expected currentQueue to be drained and cleared after canceled discovery")
+	if remainingQueue == nil {
+		t.Fatal("expected currentQueue to remain open until informer shutdown")
 	}
 	assertCanceledDiscoverySideEffectsUnchanged(t, h, existing, &tier3Started)
+
+	h.ShutdownInformer()
+	h.drainCurrentQueue()
+	h.lifecycleMu.Lock()
+	drainedQueue := h.currentQueue
+	h.lifecycleMu.Unlock()
+	if drainedQueue != nil {
+		t.Fatal("expected currentQueue to be nil after informer shutdown and drain")
+	}
+}
+
+func TestEmitFuncWriterNilGuards(t *testing.T) {
+	var nilWriter *emitFuncWriter
+	if got := meshkiterrors.GetCode(nilWriter.Write(model.KubernetesResource{}, broker.Add, config.PipelineConfig{})); got != ErrNilEmitFuncCode {
+		t.Fatalf("nil receiver error code = %q, want %q", got, ErrNilEmitFuncCode)
+	}
+
+	emptyWriter := &emitFuncWriter{}
+	if got := meshkiterrors.GetCode(emptyWriter.Write(model.KubernetesResource{}, broker.Add, config.PipelineConfig{})); got != ErrNilEmitFuncCode {
+		t.Fatalf("nil emit error code = %q, want %q", got, ErrNilEmitFuncCode)
+	}
+}
+
+func TestRunDrainsAndClearsCurrentQueueOnShutdown(t *testing.T) {
+	stopCh := channels.NewStopChannel()
+	resyncCh := channels.NewReSyncChannel()
+
+	var (
+		mu      sync.Mutex
+		emitted []string
+	)
+	started := make(chan struct{})
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce sync.Once
+
+	h := &Handler{
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop:   stopCh,
+			channels.ReSync: resyncCh,
+		},
+	}
+
+	h.SetEmitFunc(func(res model.DiscoveredResource, _ broker.EventType, _ config.PipelineConfig) error {
+		firstOnce.Do(func() {
+			close(firstEntered)
+			<-releaseFirst
+		})
+		mu.Lock()
+		emitted = append(emitted, res.ID)
+		mu.Unlock()
+		return nil
+	})
+	h.DiscoveryStarter = func(ch chan struct{}) {
+		emit := h.prepareRunEmit()
+		_ = emit(model.NewKubernetesDiscoveredResource(model.KubernetesResource{
+			ID:        "id-1",
+			Kind:      "Pod",
+			ClusterID: "cluster-1",
+		}, "cluster-1"), broker.Add, config.PipelineConfig{PublishTo: "meshery.meshsync.core"})
+		_ = emit(model.NewKubernetesDiscoveredResource(model.KubernetesResource{
+			ID:        "id-2",
+			Kind:      "Service",
+			ClusterID: "cluster-1",
+		}, "cluster-1"), broker.Add, config.PipelineConfig{PublishTo: "meshery.meshsync.core"})
+		close(started)
+		<-ch
+	}
+
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		h.Run()
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		close(releaseFirst)
+		stopCh.Stop()
+		t.Fatal("timed out waiting for DiscoveryStarter")
+	}
+	select {
+	case <-firstEntered:
+	case <-time.After(3 * time.Second):
+		close(releaseFirst)
+		stopCh.Stop()
+		t.Fatal("timed out waiting for QueuingWriter worker to start")
+	}
+
+	// Trigger shutdown while pod-1 is still blocked in the worker so Run() must
+	// drain pod-1 and pod-2 before returning.
+	stopCh.Stop()
+	close(releaseFirst)
+
+	select {
+	case <-runDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Handler.Run did not drain queue and exit in time")
+	}
+
+	h.lifecycleMu.Lock()
+	q := h.currentQueue
+	e := h.currentEmit
+	h.lifecycleMu.Unlock()
+	if q != nil || e != nil {
+		t.Fatalf("expected currentQueue and currentEmit to be nil after Run exit, got queue=%v emit=%v", q, e)
+	}
+
+	mu.Lock()
+	gotCount := len(emitted)
+	mu.Unlock()
+	if gotCount != 2 {
+		t.Fatalf("emitted count = %d, want 2 (%v)", gotCount, emitted)
+	}
 }
