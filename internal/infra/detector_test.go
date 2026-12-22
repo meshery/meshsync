@@ -183,6 +183,7 @@ func TestDetect_NamespaceLabels(t *testing.T) {
 	require.Len(t, got, 1)
 	assert.Equal(t, InfraIstio, got[0].Name)
 	assert.True(t, got[0].MatchedLabels)
+	assert.Equal(t, []string{testIstioLabelK + "=" + testIstioLabelV}, got[0].MatchedLabelPairs)
 	assert.Empty(t, got[0].MatchedCRDs)
 }
 

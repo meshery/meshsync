@@ -445,8 +445,8 @@ func TestAwaitLogStreamStopNilLogDoesNotPanic(t *testing.T) {
 			channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
 		}
 		id := "logs.default.web-0.app.stop-session"
-		ch, _ := h.addSession(id)
-		ch <- struct{}{}
+		h.addSession(id)
+		h.stopSession(id)
 
 		rc := &trackingReadCloser{}
 		h.awaitLogStreamStop(id, rc, make(chan struct{}))
@@ -473,4 +473,52 @@ func TestAwaitLogStreamStopNilLogDoesNotPanic(t *testing.T) {
 			t.Fatal("expected resp to be closed on global stop")
 		}
 	})
+}
+
+func TestLogStreamStopCancelsInFlightStreamContext(t *testing.T) {
+	inFlight := make(chan struct{})
+	ctxCanceled := make(chan struct{})
+	var inFlightOnce atomic.Bool
+
+	h, _ := newLogStreamServerHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if inFlightOnce.CompareAndSwap(false, true) {
+			close(inFlight)
+		}
+		<-r.Context().Done()
+		close(ctxCanceled)
+	}))
+
+	req := model.LogRequest{
+		ID:        "req-inflight-stop",
+		Namespace: testLogNamespace,
+		Name:      testLogPod,
+		Container: testLogContainer,
+		Follow:    true,
+	}
+	id := logSessionID(req)
+
+	if err := h.processLogRequest(model.LogRequests{"1": req}, config.ListenerConfig{PublishTo: testLogSubject}); err != nil {
+		t.Fatalf("processLogRequest start: %v", err)
+	}
+
+	select {
+	case <-inFlight:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for in-flight pod log Stream(ctx) request")
+	}
+
+	stop := req
+	stop.Stop = true
+	if err := h.processLogRequest(model.LogRequests{testStopRequestKey: stop}, config.ListenerConfig{PublishTo: testLogSubject}); err != nil {
+		t.Fatalf("processLogRequest stop: %v", err)
+	}
+
+	select {
+	case <-ctxCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected Stop: true to cancel in-flight GetLogs().Stream(ctx) context")
+	}
+
+	waitForSessionAbsent(t, h, id)
+	h.sessionsWg.Wait()
 }

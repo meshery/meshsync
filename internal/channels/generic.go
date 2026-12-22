@@ -11,5 +11,5 @@ func NewStructChannel() StructChannel {
 type StructChannel chan struct{}
 
 func (ch StructChannel) Stop() {
-	<-ch
+	drainStructOrSignal(ch)
 }

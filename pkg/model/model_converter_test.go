@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -12,27 +13,33 @@ import (
 )
 
 const (
-	k8sKeyAPIVersion = "apiVersion"
-	k8sKeyKind       = "kind"
-	k8sKeyMetadata   = "metadata"
-	k8sKeyName       = "name"
-	k8sKeyNamespace  = "namespace"
-	k8sKeyUID        = "uid"
-	k8sKeyLabels     = "labels"
-	k8sKeyType       = "type"
-	k8sKeyData       = "data"
-	k8sKeySpec       = "spec"
-	k8sKeyStatus     = "status"
-	k8sKeyStringData = "stringData"
-	k8sKeyBinaryData = "binaryData"
-	k8sKeyManager    = "manager"
-	k8sKeyOperation  = "operation"
-	k8sKeyApp        = "app"
+	k8sKeyAPIVersion  = "apiVersion"
+	k8sKeyKind        = "kind"
+	k8sKeyMetadata    = "metadata"
+	k8sKeyName        = "name"
+	k8sKeyNamespace   = "namespace"
+	k8sKeyUID         = "uid"
+	k8sKeyLabels      = "labels"
+	k8sKeyAnnotations = "annotations"
+	k8sKeyType        = "type"
+	k8sKeyData        = "data"
+	k8sKeySpec        = "spec"
+	k8sKeyStatus      = "status"
+	k8sKeyStringData  = "stringData"
+	k8sKeyBinaryData  = "binaryData"
+	k8sKeyManager     = "manager"
+	k8sKeyOperation   = "operation"
+	k8sKeyApp         = "app"
 
 	testDefaultNamespace     = "default"
 	testConfigMapKind        = "ConfigMap"
 	testWidgetAPIVersion     = "example.com/v1"
 	testWidgetKind           = "Widget"
+	testLogLevelKey          = "log_level"
+	testLogLevelDebug        = "debug"
+	testSecretName           = "db-creds"
+	testSecretType           = "Opaque"
+	testSecretKeyCert        = "cert"
 	testSecretKeyPassword    = "password"
 	testSecretKeyUsername    = "username"
 	testSecretKeyToken       = "token"
@@ -146,10 +153,10 @@ func TestParseList_SecretRedactionDisabledByDefault(t *testing.T) {
 		k8sKeyAPIVersion: "v1",
 		k8sKeyKind:       "Secret",
 		k8sKeyMetadata: map[string]interface{}{
-			k8sKeyName:      "db-creds",
+			k8sKeyName:      testSecretName,
 			k8sKeyNamespace: testDefaultNamespace,
 		},
-		k8sKeyType: "Opaque",
+		k8sKeyType: testSecretType,
 		k8sKeyData: map[string]interface{}{
 			testSecretKeyPassword: testSecretPasswordBase64,
 			testSecretKeyUsername: testSecretUsernameBase64,
@@ -183,10 +190,10 @@ func TestParseList_SecretRedactionEnabled(t *testing.T) {
 		k8sKeyAPIVersion: "v1",
 		k8sKeyKind:       "Secret",
 		k8sKeyMetadata: map[string]interface{}{
-			k8sKeyName:      "db-creds",
+			k8sKeyName:      testSecretName,
 			k8sKeyNamespace: testDefaultNamespace,
 		},
-		k8sKeyType: "Opaque",
+		k8sKeyType: testSecretType,
 		k8sKeyData: map[string]interface{}{
 			testSecretKeyPassword: testSecretPasswordBase64,
 			testSecretKeyUsername: testSecretUsernameBase64,
@@ -195,7 +202,7 @@ func TestParseList_SecretRedactionEnabled(t *testing.T) {
 			testSecretKeyToken: testSecretPlaintextToken,
 		},
 		k8sKeyBinaryData: map[string]interface{}{
-			"cert": "YmluYXJ5",
+			testSecretKeyCert: "YmluYXJ5",
 		},
 	})
 
@@ -209,7 +216,7 @@ func TestParseList_SecretRedactionEnabled(t *testing.T) {
 		testSecretKeyToken: redactedSecretPlaceholder,
 	})
 	assertJSONEqual(t, result.BinaryData, map[string]string{
-		"cert": redactedSecretPlaceholder,
+		testSecretKeyCert: redactedSecretPlaceholder,
 	})
 }
 
@@ -227,15 +234,116 @@ func TestParseList_RedactionEnabledLeavesConfigMapUntouched(t *testing.T) {
 			k8sKeyNamespace: testDefaultNamespace,
 		},
 		k8sKeyData: map[string]interface{}{
-			"log_level": "debug",
+			testLogLevelKey: testLogLevelDebug,
 		},
 	})
 
 	result := ParseList(obj, broker.Add, "cluster-1")
 
 	assertJSONEqual(t, result.Data, map[string]string{
-		"log_level": "debug",
+		testLogLevelKey: testLogLevelDebug,
 	})
+}
+
+const testSecretLastApplied = `{"apiVersion":"v1","kind":"Secret","metadata":{"name":"db-creds","namespace":"default"},` +
+	`"type":"Opaque","data":{"password":"cGFzc3dvcmQ="},"stringData":{"token":"plaintext-token"},"binaryData":{"cert":"YmluYXJ5"}}`
+
+// newSecretWithLastApplied returns a Secret as kubectl apply leaves it, with
+// the applied manifest stored in the last-applied-configuration annotation.
+func newSecretWithLastApplied(annotation string) unstructured.Unstructured {
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       secretKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      testSecretName,
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		k8sKeyType: testSecretType,
+		k8sKeyData: map[string]interface{}{
+			testSecretKeyPassword: testSecretPasswordBase64,
+		},
+	})
+	obj.SetAnnotations(map[string]string{lastAppliedConfigAnnotation: annotation, "team": "payments"})
+	return obj
+}
+
+func annotationValues(result KubernetesResource) map[string]string {
+	values := map[string]string{}
+	for _, a := range result.KubernetesResourceMeta.Annotations {
+		values[a.Key] = a.Value
+	}
+	return values
+}
+
+// TestParseList_SecretRedactionCoversLastAppliedConfiguration asserts that
+// redaction also reaches the kubectl.kubernetes.io/last-applied-configuration
+// annotation. kubectl apply stores the whole applied manifest there, so without
+// this the Secret's data, and its stringData in plain text, would still be
+// published in the annotation after the data fields themselves are redacted.
+func TestParseList_SecretRedactionCoversLastAppliedConfiguration(t *testing.T) {
+	t.Setenv(redactSecretsEnvKey, "true")
+
+	annotations := annotationValues(ParseList(newSecretWithLastApplied(testSecretLastApplied), broker.Add, "cluster-1"))
+	got := annotations[lastAppliedConfigAnnotation]
+
+	for _, secret := range []string{testSecretPasswordBase64, testSecretPlaintextToken, "YmluYXJ5"} {
+		if strings.Contains(got, secret) {
+			t.Errorf("last-applied-configuration still contains Secret value %q: %s", secret, got)
+		}
+	}
+
+	var manifest map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(got), &manifest); err != nil {
+		t.Fatalf("redacted annotation is not valid JSON: %v (%q)", err, got)
+	}
+	assertJSONEqual(t, string(manifest[k8sKeyData]), map[string]string{testSecretKeyPassword: redactedSecretPlaceholder})
+	assertJSONEqual(t, string(manifest[k8sKeyStringData]), map[string]string{testSecretKeyToken: redactedSecretPlaceholder})
+	assertJSONEqual(t, string(manifest[k8sKeyBinaryData]), map[string]string{testSecretKeyCert: redactedSecretPlaceholder})
+	if string(manifest[k8sKeyKind]) != `"Secret"` || string(manifest[k8sKeyType]) != `"Opaque"` {
+		t.Errorf("non-secret fields of the manifest should be kept, got %s", got)
+	}
+	if annotations["team"] != "payments" {
+		t.Errorf("other annotations should be untouched, got %q", annotations["team"])
+	}
+}
+
+func TestParseList_SecretRedactionReplacesUnparseableLastApplied(t *testing.T) {
+	t.Setenv(redactSecretsEnvKey, "true")
+
+	annotations := annotationValues(ParseList(newSecretWithLastApplied(`not json, password=hunter2`), broker.Add, "cluster-1"))
+	if got := annotations[lastAppliedConfigAnnotation]; got != redactedSecretPlaceholder {
+		t.Errorf("got %q, want %q", got, redactedSecretPlaceholder)
+	}
+}
+
+func TestParseList_LastAppliedUnchangedWithoutRedaction(t *testing.T) {
+	t.Setenv(redactSecretsEnvKey, "")
+
+	annotations := annotationValues(ParseList(newSecretWithLastApplied(testSecretLastApplied), broker.Add, "cluster-1"))
+	if got := annotations[lastAppliedConfigAnnotation]; got != testSecretLastApplied {
+		t.Errorf("annotation should pass through unchanged, got %q", got)
+	}
+}
+
+func TestParseList_RedactionLeavesConfigMapLastAppliedUntouched(t *testing.T) {
+	t.Setenv(redactSecretsEnvKey, "true")
+
+	const cmLastApplied = `{"apiVersion":"v1","kind":"ConfigMap","data":{"log_level":"debug"}}`
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       testConfigMapKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "app-config",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		k8sKeyData: map[string]interface{}{testLogLevelKey: testLogLevelDebug},
+	})
+	obj.SetAnnotations(map[string]string{lastAppliedConfigAnnotation: cmLastApplied})
+
+	annotations := annotationValues(ParseList(obj, broker.Add, "cluster-1"))
+	if got := annotations[lastAppliedConfigAnnotation]; got != cmLastApplied {
+		t.Errorf("ConfigMap annotation should pass through unchanged, got %q", got)
+	}
 }
 
 func TestRedactSecretsEnabled(t *testing.T) {
@@ -456,6 +564,156 @@ func TestParseList_InvalidUUIDLabelString(t *testing.T) {
 
 	if result.PatternResource != nil {
 		t.Errorf("PatternResource = %s, expected nil for invalid UUID label", result.PatternResource.String())
+	}
+}
+
+// TestParseList_PopulatesDeterministicIDs verifies that ParseList calls SetID
+// so published resources carry a stable non-empty ID across sub-structs and
+// produce byte-identical JSON across repeated conversions (preserving
+// ContentDeduplicatorWriter stability).
+func TestParseList_PopulatesDeterministicIDs(t *testing.T) {
+	const (
+		clusterID     = "cluster-1"
+		resourceName  = "api"
+		annotationKey = "note"
+	)
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: testWidgetAPIVersion,
+		k8sKeyKind:       testWidgetKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      resourceName,
+			k8sKeyNamespace: testDefaultNamespace,
+			k8sKeyLabels: map[string]interface{}{
+				k8sKeyApp: testAppLabel,
+			},
+			k8sKeyAnnotations: map[string]interface{}{
+				annotationKey: "note-value",
+			},
+		},
+		k8sKeySpec:   map[string]interface{}{"enabled": true},
+		k8sKeyStatus: map[string]interface{}{"ready": true},
+	})
+
+	wantID := base64.StdEncoding.EncodeToString([]byte(
+		clusterID + "." + testWidgetKind + "." + testWidgetAPIVersion + "." + testDefaultNamespace + "." + resourceName,
+	))
+
+	first := ParseList(obj, broker.Add, clusterID)
+	second := ParseList(obj, broker.Update, clusterID)
+
+	assertResourceIDs(t, first, wantID)
+	assertParseListJSONIdentical(t, first, second)
+}
+
+func assertResourceIDs(t *testing.T, res KubernetesResource, wantID string) {
+	t.Helper()
+	if res.ID != wantID || res.KubernetesResourceMeta.ID != wantID {
+		t.Fatalf("got IDs (%q, %q), want %q", res.ID, res.KubernetesResourceMeta.ID, wantID)
+	}
+	if res.Spec.ID != wantID || res.Status.ID != wantID {
+		t.Fatalf("got spec/status IDs (%q, %q), want %q", res.Spec.ID, res.Status.ID, wantID)
+	}
+	labelUID := assertSingleKeyValueID(t, "label", res.KubernetesResourceMeta.Labels, wantID)
+	annotationUID := assertSingleKeyValueID(t, "annotation", res.KubernetesResourceMeta.Annotations, wantID)
+	if labelUID == annotationUID {
+		t.Fatal("label and annotation UniqueID must differ")
+	}
+}
+
+func assertSingleKeyValueID(t *testing.T, kind string, kvs []*KubernetesKeyValue, wantID string) string {
+	t.Helper()
+	if len(kvs) != 1 {
+		t.Fatalf("expected 1 %s entry, got %d", kind, len(kvs))
+	}
+	if kvs[0].ID != wantID || kvs[0].UniqueID == "" {
+		t.Fatalf("unexpected %s IDs: %+v", kind, kvs[0])
+	}
+	return kvs[0].UniqueID
+}
+
+func assertParseListJSONIdentical(t *testing.T, first, second KubernetesResource) {
+	t.Helper()
+	firstJSON, err := json.Marshal(first)
+	if err != nil {
+		t.Fatalf("marshal first: %v", err)
+	}
+	secondJSON, err := json.Marshal(second)
+	if err != nil {
+		t.Fatalf("marshal second: %v", err)
+	}
+	if string(firstJSON) != string(secondJSON) {
+		t.Fatalf("repeated ParseList JSON differed:\nfirst:  %s\nsecond: %s", firstJSON, secondJSON)
+	}
+}
+
+func TestParseList_MissingMetadataLeavesIDEmpty(t *testing.T) {
+	result := ParseList(newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: testWidgetAPIVersion,
+		k8sKeyKind:       testWidgetKind,
+	}), broker.Add, "cluster-1")
+
+	if result.ID != "" {
+		t.Fatalf("result.ID = %q, want empty when metadata is missing", result.ID)
+	}
+}
+
+func TestAssignKeyValueIDs_SkipsNilEntries(t *testing.T) {
+	kv := &KubernetesKeyValue{Kind: KindLabel, Key: k8sKeyApp, Value: testAppLabel}
+	assignKeyValueIDs("res-id", []*KubernetesKeyValue{nil, kv})
+
+	if kv.ID != "res-id" || kv.UniqueID == "" {
+		t.Fatalf("unexpected key/value after assignKeyValueIDs: %+v", kv)
+	}
+}
+
+// TestParseList_KeyValueUniqueIDStableAcrossValueChange pins identity-of-key
+// semantics: changing a label or annotation value keeps the same UniqueID,
+// while the serialized JSON still changes so content-hash deduplication
+// forwards the update.
+func TestParseList_KeyValueUniqueIDStableAcrossValueChange(t *testing.T) {
+	const (
+		clusterID     = "cluster-1"
+		resourceName  = "api"
+		annotationKey = "note"
+	)
+	build := func(labelVal, annotationVal string) KubernetesResource {
+		return ParseList(newUnstructured(map[string]interface{}{
+			k8sKeyAPIVersion: testWidgetAPIVersion,
+			k8sKeyKind:       testWidgetKind,
+			k8sKeyMetadata: map[string]interface{}{
+				k8sKeyName:        resourceName,
+				k8sKeyNamespace:   testDefaultNamespace,
+				k8sKeyLabels:      map[string]interface{}{k8sKeyApp: labelVal},
+				k8sKeyAnnotations: map[string]interface{}{annotationKey: annotationVal},
+			},
+		}), broker.Update, clusterID)
+	}
+
+	before := build("v1", "old-note")
+	after := build("v2", "new-note")
+
+	if before.ID != after.ID {
+		t.Fatalf("resource ID changed across value update: %q vs %q", before.ID, after.ID)
+	}
+	if before.KubernetesResourceMeta.Labels[0].UniqueID != after.KubernetesResourceMeta.Labels[0].UniqueID {
+		t.Fatalf("label UniqueID changed across value update: %q vs %q",
+			before.KubernetesResourceMeta.Labels[0].UniqueID, after.KubernetesResourceMeta.Labels[0].UniqueID)
+	}
+	if before.KubernetesResourceMeta.Annotations[0].UniqueID != after.KubernetesResourceMeta.Annotations[0].UniqueID {
+		t.Fatalf("annotation UniqueID changed across value update: %q vs %q",
+			before.KubernetesResourceMeta.Annotations[0].UniqueID, after.KubernetesResourceMeta.Annotations[0].UniqueID)
+	}
+
+	beforeJSON, err := json.Marshal(before)
+	if err != nil {
+		t.Fatalf("marshal before: %v", err)
+	}
+	afterJSON, err := json.Marshal(after)
+	if err != nil {
+		t.Fatalf("marshal after: %v", err)
+	}
+	if string(beforeJSON) == string(afterJSON) {
+		t.Fatal("serialized JSON did not change after label/annotation value update")
 	}
 }
 

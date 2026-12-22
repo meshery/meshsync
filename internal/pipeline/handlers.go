@@ -11,10 +11,34 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
+func asUnstructured(obj interface{}) (*unstructured.Unstructured, bool) {
+	u, ok := obj.(*unstructured.Unstructured)
+	return u, ok && u != nil
+}
+
+func unwrapTombstone(obj interface{}) interface{} {
+	switch stale := obj.(type) {
+	case cache.DeletedFinalStateUnknown:
+		return stale.Obj
+	case *cache.DeletedFinalStateUnknown:
+		if stale == nil {
+			return nil
+		}
+		return stale.Obj
+	default:
+		return obj
+	}
+}
+
 func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 	return cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
-			objCasted := obj.(*unstructured.Unstructured)
+			objCasted, ok := asUnstructured(obj)
+			if !ok {
+				ri.logErrorf("RegisterInformer::AddFunc: unexpected or nil object type %T in add event; skipping", obj)
+				ri.snapshot.recordWriteFailure(ri.config.Name)
+				return
+			}
 			err := ri.publishItem(objCasted, broker.Add, ri.config)
 			if err != nil {
 				ri.logError(err)
@@ -22,17 +46,25 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 			ri.logDebugf("Received ADD event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
 		},
 		UpdateFunc: func(oldObj, obj interface{}) {
-			oldObjCasted := oldObj.(*unstructured.Unstructured)
-			objCasted := obj.(*unstructured.Unstructured)
+			objCasted, ok := asUnstructured(obj)
+			if !ok {
+				ri.logErrorf("RegisterInformer::UpdateFunc: unexpected or nil new object type %T in update event; skipping", obj)
+				return
+			}
 
 			// resourceVersion is an opaque string per the Kubernetes API contract
 			// and must not be parsed or ordered numerically. A pure resync delivers
 			// an UPDATE with an unchanged resourceVersion, so equal versions mean no
 			// change and the event is suppressed; any difference is a real update.
-			oldRV := oldObjCasted.GetResourceVersion()
+			// If oldObj is missing or unexpected, treat the prior version as unknown
+			// so a valid new object is still published.
 			newRV := objCasted.GetResourceVersion()
+			oldObjCasted, oldOK := asUnstructured(oldObj)
+			if !oldOK {
+				ri.logDebugf("RegisterInformer::UpdateFunc: unexpected or nil old object type %T in update event; publishing new object", oldObj)
+			}
 
-			if oldRV != newRV {
+			if !oldOK || oldObjCasted.GetResourceVersion() != newRV {
 				err := ri.publishItem(objCasted, broker.Update, ri.config)
 
 				if err != nil {
@@ -56,15 +88,13 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 
 			// refer 'https://pkg.go.dev/k8s.io/client-go/tools/cache#ResourceEventHandler.OnDelete'
 
-			// Unwrap the tombstone first. Asserting *unstructured.Unstructured directly
+			// Unwrap the tombstone first (value or pointer form). Asserting *unstructured.Unstructured directly
 			// on a cache.DeletedFinalStateUnknown would panic and crash this goroutine.
-			if staleObj, ok := obj.(cache.DeletedFinalStateUnknown); ok {
-				obj = staleObj.Obj
-			}
+			obj = unwrapTombstone(obj)
 
-			objCasted, ok := obj.(*unstructured.Unstructured)
+			objCasted, ok := asUnstructured(obj)
 			if !ok {
-				ri.logErrorf("RegisterInformer::DeleteFunc: unexpected object type %T in delete event; skipping", obj)
+				ri.logErrorf("RegisterInformer::DeleteFunc: unexpected or nil object type %T in delete event; skipping", obj)
 				return
 			}
 
@@ -78,7 +108,8 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 }
 
 func (ri *RegisterInformer) registerHandlers(s cache.SharedIndexInformer) {
-	s.AddEventHandler(ri.GetEventHandlers()) // nolint
+	registration, err := s.AddEventHandler(ri.GetEventHandlers())
+	ri.snapshot.track(ri.config.Name, registration, err)
 }
 
 func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype broker.EventType, config internalconfig.PipelineConfig) error {
@@ -102,11 +133,9 @@ func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype b
 
 	k8sResource := model.ParseList(*obj, evtype, ri.clusterID)
 
-	if err := ri.emit(
-		model.NewKubernetesDiscoveredResource(k8sResource, ri.clusterID),
-		evtype,
-		config,
-	); err != nil {
+	if err := ri.snapshot.write(config.Name, func() error {
+		return ri.emit(model.NewKubernetesDiscoveredResource(k8sResource, ri.clusterID), evtype, config)
+	}); err != nil {
 		ri.logError(ErrWriteOutput(config.Name, err))
 		return err
 	}
