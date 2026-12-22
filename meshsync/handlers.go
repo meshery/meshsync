@@ -65,6 +65,7 @@ func (h *Handler) runDiscovery(pipelineCh chan struct{}) {
 		return
 	}
 	h.startDiscovery(pipelineCh)
+	h.Snapshot.Finish()
 }
 
 // Only the Run goroutine invokes stopCurrentDiscoveryLocked, ensuring single-owner
@@ -145,6 +146,11 @@ loop:
 		select {
 		case <-stopCh:
 			h.logDebugf("Run: Received stop signal. Breaking loop.")
+			break loop
+
+		// Never ready in continuous mode, where Snapshot is nil.
+		case <-h.Snapshot.Done():
+			h.logDebugf("Run: One-shot discovery finished. Breaking loop.")
 			break loop
 
 		case <-resyncCh:

@@ -15,6 +15,8 @@ const (
 	ErrNilInformerFactoryCode = "1034"
 	ErrInvalidRequestDataCode = "1035"
 	ErrEmptyPipelineCode      = "meshsync-1037"
+	ErrIncompleteSnapshotCode = "replace_me"
+	ErrReachAPIServerCode     = "replace_me"
 )
 
 func ErrDynamicClient(name string, err error) error {
@@ -67,5 +69,29 @@ func ErrEmptyPipeline(reason string) error {
 		[]string{reason},
 		[]string{"Pipeline execution was invoked with zero stages or a stage containing zero steps"},
 		[]string{"Populate at least one stage and step before calling Pipeline.Run"},
+	)
+}
+
+// ErrIncompleteSnapshot reports a one-shot run that did not load or write
+// everything. Both lists are empty when there was nothing to load.
+func ErrIncompleteSnapshot(missing, writeFailed []string) error {
+	return errors.New(
+		ErrIncompleteSnapshotCode,
+		errors.Alert,
+		[]string{"Cluster snapshot is incomplete"},
+		[]string{fmt.Sprintf("Resources that did not load: %q", missing), fmt.Sprintf("Resources with failed writes: %q", writeFailed)},
+		[]string{"The cluster does not have a requested resource, MeshSync is not allowed to list it, the sync timeout is too short, no resource is available to load, or the output file is not writable"},
+		[]string{"Check the resource names, the permissions of the kubeconfig user and the free disk space, or raise the sync timeout"},
+	)
+}
+
+func ErrReachAPIServer(err error) error {
+	return errors.New(
+		ErrReachAPIServerCode,
+		errors.Alert,
+		[]string{"Unable to reach the Kubernetes API server"},
+		[]string{err.Error()},
+		[]string{"The API server is down, or the kubeconfig points to the wrong address"},
+		[]string{"Check that kubectl can reach the cluster with the same kubeconfig"},
 	)
 }

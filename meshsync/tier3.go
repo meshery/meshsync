@@ -398,18 +398,27 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 	}
 
 	h.logDebugf("Starting Tier-3 pipeline for %q", name)
-	pl := pipeline.New(h.Log, inf, h.activeEmit(), pipelineConfigs, stopCh, h.clusterID, h.outputFiltration)
+	pipelineConfigs = h.Snapshot.Admit(pipelineConfigs, h.outputFiltration.ResourceSet)
+	pl := pipeline.New(h.Log, inf, h.activeEmit(), pipelineConfigs, stopCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot))
 	result := pl.Run()
 	if result == nil {
-		h.logError(ErrNewPipeline(ErrNilPipelineResult()))
+		h.failDiscovery(ErrNewPipeline(ErrNilPipelineResult()))
 		return
 	}
 	if result.Error != nil {
-		h.logError(ErrNewPipeline(result.Error))
+		h.failDiscovery(ErrNewPipeline(result.Error))
 		return
 	}
 
 	h.registerTier3Stores(name, result, stopCh)
+}
+
+// waitForSnapshotTier3 waits for the Tier-3 pipelines of a one-shot run. They
+// share the snapshot's deadline, so this never outlasts it.
+func (h *Handler) waitForSnapshotTier3() {
+	if h.Snapshot != nil {
+		h.tier3Wg.Wait()
+	}
 }
 
 func (h *Handler) registerTier3Stores(name string, result *pipeline.Result, stopCh chan struct{}) {

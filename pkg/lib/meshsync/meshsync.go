@@ -64,6 +64,9 @@ func runWithPlatformRegistry(
 	if !slices.Contains(AllowedPlatforms, options.Platform) {
 		return discovery.ErrUnknownPlatform(options.Platform)
 	}
+	if err := options.validateExitAfterSync(); err != nil {
+		return err
+	}
 
 	// Serve liveness/readiness endpoints as early as possible so that
 	// /healthz responds even while the broker is still unreachable; shut them
@@ -244,6 +247,14 @@ func runWithPlatformRegistry(
 		blackList = crdConfigs.BlackList
 	}
 
+	// Nil unless this is a one-shot run. The CRD and MeshSync CR watches can
+	// restart discovery, so a one-shot run does not start them.
+	snapshot := newSnapshot(options, kubeClient)
+	watchCRDs := useCRDFlag && snapshot == nil
+	if useCRDFlag && snapshot != nil {
+		logInfo(log, "meshsync: one-shot snapshot covers the configured watch-list only, not every CRD installed in the cluster")
+	}
+
 	// Each platform registers a factory; Build constructs a fresh Discoverer.
 	registry := discovery.NewRegistry()
 	if registerPlatforms != nil {
@@ -267,7 +278,7 @@ func runWithPlatformRegistry(
 				// WatchCRDs also starts the MeshSync CR watch, which hot-reloads
 				// the watch-list; crdConfigs is the watch-list in effect now (nil
 				// when the CR could not be read or parsed at startup).
-				WatchCRDs: useCRDFlag,
+				WatchCRDs: watchCRDs,
 				WatchList: crdConfigs,
 				// even so the config param name starts with OutputMode
 				// it is not only output but also input
@@ -278,6 +289,7 @@ func runWithPlatformRegistry(
 				// an -extended all-events log, so bypass the dropping queue to keep
 				// snapshot output lossless.
 				DisableQueue: options.OutputMode == config.OutputModeFile,
+				Snapshot:     snapshot,
 			})
 		})
 	}
@@ -315,6 +327,10 @@ func runWithPlatformRegistry(
 	discoverer.Shutdown()
 	<-watchDone
 	logInfo(log, "meshsync: shutting down")
+
+	if snapshot != nil && errWatch == nil {
+		return snapshotError(log, snapshot.Result())
+	}
 
 	// When shutdown was triggered externally (signal, context cancel, or
 	// stopAfter), treat a cancellation error from Watch as a clean exit.
