@@ -282,3 +282,39 @@ func TestRunExitsPromptlyAndPropagatesEarlyWatchExit(t *testing.T) {
 		<-disc.shutdownCh
 	})
 }
+
+func TestRunAndWaitForShutdownNilContext(t *testing.T) {
+	t.Run("waitForShutdown guards nil context on watchDone", func(t *testing.T) {
+		watchDone := make(chan struct{})
+		close(watchDone)
+		var exited bool
+		require.NotPanics(t, func() {
+			exited = waitForShutdown(nil, nil, watchDone, -1, nil) //nolint:staticcheck // intentionally testing nil ctx guard
+		})
+		assert.True(t, exited)
+	})
+
+	t.Run("waitForShutdown guards nil context on stopAfter", func(t *testing.T) {
+		var exited bool
+		require.NotPanics(t, func() {
+			exited = waitForShutdown(nil, nil, nil, 10*time.Millisecond, nil) //nolint:staticcheck // intentionally testing nil ctx guard
+		})
+		assert.False(t, exited)
+	})
+
+	t.Run("Run normalizes WithContext(nil) to context.Background()", func(t *testing.T) {
+		var gotNilCtx bool
+		disc := &stubDiscoverer{
+			shutdownCh: make(chan struct{}),
+			watchFn: func(ctx context.Context, _ <-chan struct{}, _ discovery.EmitFunc) error {
+				gotNilCtx = ctx == nil
+				return nil
+			},
+		}
+
+		err := runWithStubDiscoverer(t, disc, WithContext(nil)) //nolint:staticcheck // intentionally testing nil ctx guard
+		require.NoError(t, err)
+		assert.False(t, gotNilCtx, "expected Run to normalize nil options.Context to context.Background()")
+		<-disc.shutdownCh
+	})
+}
