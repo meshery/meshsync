@@ -16,6 +16,7 @@ import (
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
 	"github.com/meshery/meshsync/internal/output"
+	"github.com/meshery/meshsync/internal/pipeline"
 	"github.com/meshery/meshsync/meshsync"
 	"github.com/meshery/meshsync/pkg/model"
 )
@@ -47,6 +48,9 @@ type Options struct {
 	// to the downstream writer. Used for file-mode snapshots, which have no
 	// broker ReSync recovery path and must remain lossless.
 	DisableQueue bool
+	// Snapshot makes Watch a one-shot run that returns once discovery has
+	// loaded and written everything; nil means continuous discovery.
+	Snapshot *pipeline.Snapshot
 }
 
 // Discoverer discovers a Kubernetes cluster through meshsync.Handler.
@@ -79,6 +83,7 @@ func New(opts Options) (*Discoverer, error) {
 	}
 	h.BlackList = opts.BlackList
 	h.DisableQueue = opts.DisableQueue
+	h.Snapshot = opts.Snapshot
 	h.SetWatchList(opts.WatchList)
 
 	return &Discoverer{
@@ -107,7 +112,8 @@ func (d *Discoverer) Discover(_ context.Context, _ discovery.EmitFunc) error {
 	return discovery.ErrDiscoverNotSupported(d.Platform())
 }
 
-// Watch runs Kubernetes discovery and blocks until it stops.
+// Watch runs Kubernetes discovery and blocks until it stops. A one-shot run
+// (Options.Snapshot) also stops by itself; its outcome is in the Snapshot.
 //
 // It starts the CRD and MeshSync CR watches and the broker request listeners
 // when enabled, then runs meshsync.Handler.Run. Discovery, both watches, the
@@ -120,6 +126,7 @@ func (d *Discoverer) Watch(_ context.Context, stopCh <-chan struct{}, emit disco
 	// Register stopCh before any Handler goroutine starts, so every loop sees
 	// the combined stop signal.
 	d.handler.SetStopChannel(stopCh)
+	d.handler.Snapshot.Begin(stopCh)
 
 	if d.watchCRDs {
 		go d.handler.WatchCRDs()

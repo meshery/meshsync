@@ -114,7 +114,7 @@ func (h *Handler) loadPipelineConfigs() (map[string]config.PipelineConfigs, erro
 func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	pipelineConfigs, err := h.loadPipelineConfigs()
 	if err != nil {
-		h.logError(err)
+		h.failDiscovery(err)
 		return
 	}
 
@@ -128,16 +128,17 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 
 	emit := h.prepareRunEmit()
 	h.logDebugf("Pipeline started")
-	pl := pipeline.New(h.Log, inf, emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration)
+	pipelineConfigs = h.Snapshot.Admit(pipelineConfigs, h.outputFiltration.ResourceSet)
+	pl := pipeline.New(h.Log, inf, emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot))
 	result := pl.Run()
 	if result == nil {
 		h.drainCurrentQueue()
-		h.logError(ErrNewPipeline(ErrNilPipelineResult()))
+		h.failDiscovery(ErrNewPipeline(ErrNilPipelineResult()))
 		return
 	}
 	if result.Error != nil {
 		h.drainCurrentQueue()
-		h.logError(ErrNewPipeline(result.Error))
+		h.failDiscovery(ErrNewPipeline(result.Error))
 		return
 	}
 
@@ -155,17 +156,25 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	if !ok || data == nil {
 		// handle error: type mismatch or nil
 		h.drainCurrentQueue()
-		h.logError(ErrNewPipeline(fmt.Errorf("unexpected type or nil data for result.Data")))
+		h.failDiscovery(ErrNewPipeline(fmt.Errorf("unexpected type or nil data for result.Data")))
 		return
 	}
 
 	h.setStores(data)
 	if discoveryCfg := h.loadDiscoveryConfig(); discoveryCfg != nil {
 		h.runInfraDetectionAndTier3(discoveryCfg, data)
+		h.waitForSnapshotTier3()
 		return
 	}
 	h.reconcileDelegatedInfra(nil)
 	h.ShutdownTier3Pipelines()
+}
+
+// failDiscovery logs an error that ended a discovery run and reports it to the
+// one-shot run, if there is one.
+func (h *Handler) failDiscovery(err error) {
+	h.logError(err)
+	h.Snapshot.Fail(err)
 }
 
 func (h *Handler) setStores(data map[string]cache.Store) {

@@ -27,6 +27,10 @@ type Options struct {
 	Version               string
 	PingEndpoint          string
 	MeshkitConfigProvider string
+
+	// Set together by WithExitAfterSync.
+	exitAfterSync bool
+	syncTimeout   time.Duration
 }
 
 // DefaultOptions are the options Run starts from before applying the
@@ -98,6 +102,19 @@ func WithOutputMode(value string) OptionsSetter {
 func WithStopAfterDuration(value time.Duration) OptionsSetter {
 	return func(o *Options) {
 		o.StopAfterDuration = value
+	}
+}
+
+// WithExitAfterSync makes Run take one snapshot: it returns once every resource
+// is loaded and written, or after syncTimeout at the latest. Run returns an
+// *IncompleteSyncError when the snapshot is not complete.
+//
+// It needs the file output mode and a positive syncTimeout, and cannot be
+// combined with WithStopAfterDuration.
+func WithExitAfterSync(syncTimeout time.Duration) OptionsSetter {
+	return func(o *Options) {
+		o.exitAfterSync = true
+		o.syncTimeout = syncTimeout
 	}
 }
 

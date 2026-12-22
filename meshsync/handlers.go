@@ -60,6 +60,7 @@ func (h *Handler) startAndTrackDiscoveryLocked() {
 }
 
 func (h *Handler) runDiscovery(pipelineCh chan struct{}) {
+	defer h.Snapshot.Finish()
 	if h.DiscoveryStarter != nil {
 		h.DiscoveryStarter(pipelineCh)
 		return
@@ -82,6 +83,16 @@ func (h *Handler) stopCurrentDiscoveryLocked() {
 	}
 }
 
+// resyncRequests returns the channel Run takes resync requests from. A one-shot
+// run ignores them: a restart would leave a half-finished snapshot.
+func (h *Handler) resyncRequests() <-chan struct{} {
+	if h.Snapshot != nil {
+		return nil
+	}
+	_, resyncCh := h.getSystemChannels()
+	return resyncCh
+}
+
 func (h *Handler) updateInformer() error {
 	if h.InformerUpdater != nil {
 		return h.InformerUpdater()
@@ -93,7 +104,7 @@ func (h *Handler) updateInformer() error {
 // must not be invoked concurrently on the same Handler: debounce and discovery
 // lifecycle state live on the struct.
 func (h *Handler) Run() {
-	_, resyncCh := h.getSystemChannels()
+	resyncCh := h.resyncRequests()
 	stopCh := h.stopSignal()
 
 	debounceDur := h.DebounceDuration
@@ -145,6 +156,11 @@ loop:
 		select {
 		case <-stopCh:
 			h.logDebugf("Run: Received stop signal. Breaking loop.")
+			break loop
+
+		// Never ready in continuous mode, where Snapshot is nil.
+		case <-h.Snapshot.Done():
+			h.logDebugf("Run: One-shot discovery finished. Breaking loop.")
 			break loop
 
 		case <-resyncCh:
