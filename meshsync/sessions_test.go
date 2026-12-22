@@ -9,7 +9,7 @@ import (
 )
 
 func newSessionsHandler() *Handler {
-	return &Handler{sessions: make(map[string]channels.StructChannel)}
+	return &Handler{sessions: make(map[string]channels.StopChannel)}
 }
 
 func TestAddSessionIsIdempotent(t *testing.T) {
@@ -70,19 +70,25 @@ func TestSessionsConcurrentAccess(t *testing.T) {
 	wg.Wait()
 }
 
-func TestAddSessionChannelIsBuffered(t *testing.T) {
+func TestStopSessionBroadcastsAndIsIdempotent(t *testing.T) {
 	h := newSessionsHandler()
 	ch, created := h.addSession("s")
 	if !created {
 		t.Fatal("expected the session to be created")
 	}
-	// The session channel must be buffered: exec/log-stream send stop signals
-	// non-blocking, so a stop that arrives before the receiver is ready must land
-	// in the buffer rather than being dropped.
-	select {
-	case ch <- struct{}{}:
-	default:
-		t.Fatal("session channel is unbuffered: a non-blocking stop signal was dropped")
+
+	// Closing via stopSession must broadcast to multiple observers and never
+	// panic when called repeatedly or for a missing session id.
+	h.stopSession("s")
+	h.stopSession("s")
+	h.stopSession("missing")
+
+	for i := 0; i < 3; i++ {
+		select {
+		case <-ch:
+		default:
+			t.Fatalf("observer %d did not see closed session channel", i)
+		}
 	}
 }
 

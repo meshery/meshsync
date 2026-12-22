@@ -246,6 +246,34 @@ func TestSameWatchList(t *testing.T) {
 		{"same whitelist", &MeshsyncConfig{WhiteList: pods}, &MeshsyncConfig{WhiteList: pods}, true},
 		{"whitelist events differ", &MeshsyncConfig{WhiteList: pods}, &MeshsyncConfig{WhiteList: podsModified}, false},
 		{"same blacklist", &MeshsyncConfig{BlackList: []string{testSecretsPipeline}}, &MeshsyncConfig{BlackList: []string{testSecretsPipeline}}, true},
+		{"blacklist order and whitespace ignored", &MeshsyncConfig{BlackList: []string{testSecretsPipeline, testPodsPipeline}}, &MeshsyncConfig{BlackList: []string{" " + testPodsPipeline + " ", testSecretsPipeline}}, true},
+		{"blacklist duplicates ignored", &MeshsyncConfig{BlackList: []string{testSecretsPipeline, testSecretsPipeline}}, &MeshsyncConfig{BlackList: []string{testSecretsPipeline}}, true},
+		{"whitelist order and events order ignored", &MeshsyncConfig{
+			WhiteList: []ResourceConfig{
+				{Resource: testPodsPipeline, Events: []string{string(broker.Add), string(broker.Update)}},
+				{Resource: testSecretsPipeline, Events: []string{string(broker.Delete)}},
+			},
+		}, &MeshsyncConfig{
+			WhiteList: []ResourceConfig{
+				{Resource: " " + testSecretsPipeline + " ", Events: []string{string(broker.Delete)}},
+				{Resource: testPodsPipeline, Events: []string{string(broker.Update), string(broker.Add)}},
+			},
+		}, true},
+		{"whitelist first duplicate wins", &MeshsyncConfig{
+			WhiteList: []ResourceConfig{
+				{Resource: testPodsPipeline, Events: []string{string(broker.Add)}},
+				{Resource: testPodsPipeline, Events: []string{string(broker.Delete)}},
+			},
+		}, &MeshsyncConfig{
+			WhiteList: []ResourceConfig{
+				{Resource: testPodsPipeline, Events: []string{string(broker.Add)}},
+			},
+		}, true},
+		{"whitelist events still exact without trim", &MeshsyncConfig{
+			WhiteList: []ResourceConfig{{Resource: testPodsPipeline, Events: []string{string(broker.Add)}}},
+		}, &MeshsyncConfig{
+			WhiteList: []ResourceConfig{{Resource: testPodsPipeline, Events: []string{" " + string(broker.Add) + " "}}},
+		}, false},
 		{"blacklist differs", &MeshsyncConfig{BlackList: []string{testSecretsPipeline}}, &MeshsyncConfig{BlackList: []string{testPodsPipeline}}, false},
 		{"whitelist to blacklist", &MeshsyncConfig{WhiteList: pods}, &MeshsyncConfig{BlackList: []string{testSecretsPipeline}}, false},
 	}

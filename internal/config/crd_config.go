@@ -6,6 +6,7 @@ import (
 	stderrors "errors"
 	"io"
 	stdlog "log"
+	"reflect"
 	"strings"
 
 	"github.com/meshery/meshkit/errors"
@@ -97,7 +98,23 @@ func isEmptyWatchListData(data map[string]string) bool {
 	return strings.TrimSpace(data["whitelist"]) == "" && strings.TrimSpace(data["blacklist"]) == ""
 }
 
+func isNilDynamicClient(dyClient dynamic.Interface) bool {
+	if dyClient == nil {
+		return true
+	}
+	v := reflect.ValueOf(dyClient)
+	switch v.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
+
 func GetMeshsyncCRD(dyClient dynamic.Interface) (*unstructured.Unstructured, error) {
+	if isNilDynamicClient(dyClient) {
+		return nil, ErrNilDynamicClient()
+	}
 	// initialize the group version resource to access the custom resource
 	gvr := schema.GroupVersionResource{Version: version, Group: group, Resource: resource}
 	return dyClient.Resource(gvr).Namespace(namespace).Get(context.TODO(), crName, metav1.GetOptions{})
@@ -107,6 +124,12 @@ func GetMeshsyncCRD(dyClient dynamic.Interface) (*unstructured.Unstructured, err
 // resourceVersion set, the API server first replays the current object as an
 // ADDED event, so a fresh watch never starts from a stale (410 Gone) version.
 func WatchMeshsyncCR(ctx context.Context, dyClient dynamic.Interface) (watch.Interface, error) {
+	if isNilDynamicClient(dyClient) {
+		return nil, ErrNilDynamicClient()
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	gvr := schema.GroupVersionResource{Version: version, Group: group, Resource: resource}
 	return dyClient.Resource(gvr).Namespace(namespace).Watch(ctx, metav1.ListOptions{
 		FieldSelector: fields.OneTermEqualSelector("metadata.name", crName).String(),
@@ -114,16 +137,15 @@ func WatchMeshsyncCR(ctx context.Context, dyClient dynamic.Interface) (watch.Int
 }
 
 // SameWatchList reports whether two configs carry the same watch-list, i.e. the
-// same whitelist, blacklist, and discovery tier-config. Pipelines and listeners
-// are derived from or unrelated to the watch-list, so they are not compared.
+// same whitelist, blacklist, and discovery tier-config regardless of entry
+// order. Pipelines and listeners are derived from or unrelated to the
+// watch-list, so they are not compared.
 func SameWatchList(a, b *MeshsyncConfig) bool {
 	if a == nil || b == nil {
 		return a == b
 	}
-	return slices.Equal(a.BlackList, b.BlackList) &&
-		slices.EqualFunc(a.WhiteList, b.WhiteList, func(x, y ResourceConfig) bool {
-			return x.Resource == y.Resource && slices.Equal(x.Events, y.Events)
-		}) &&
+	return sameStringSet(a.BlackList, b.BlackList, true) &&
+		sameWhiteList(a.WhiteList, b.WhiteList) &&
 		sameDiscoveryConfig(a.Discovery, b.Discovery)
 }
 
@@ -132,22 +154,94 @@ func sameDiscoveryConfig(a, b *DiscoveryConfig) bool {
 		return a == b
 	}
 	return a.Mode == b.Mode &&
-		slices.Equal(a.EnabledInfra, b.EnabledInfra) &&
-		slices.Equal(a.DisabledInfra, b.DisabledInfra)
+		sameStringSet(a.EnabledInfra, b.EnabledInfra, true) &&
+		sameStringSet(a.DisabledInfra, b.DisabledInfra, true)
+}
+
+func sameWhiteList(a, b []ResourceConfig) bool {
+	ma := whiteListMap(a)
+	mb := whiteListMap(b)
+	if len(ma) != len(mb) {
+		return false
+	}
+	for name, eventsA := range ma {
+		eventsB, ok := mb[name]
+		if !ok || !sameStringMaps(eventsA, eventsB) {
+			return false
+		}
+	}
+	return true
+}
+
+// whiteListMap indexes whitelist entries by trimmed resource name using
+// first-entry-wins semantics to match findWhitelistEntry.
+func whiteListMap(list []ResourceConfig) map[string]map[string]struct{} {
+	indexed := make(map[string]map[string]struct{}, len(list))
+	for _, entry := range list {
+		name := strings.TrimSpace(entry.Resource)
+		if _, exists := indexed[name]; exists {
+			continue
+		}
+		indexed[name] = stringSet(entry.Events, false)
+	}
+	return indexed
+}
+
+func stringSet(values []string, trim bool) map[string]struct{} {
+	set := make(map[string]struct{}, len(values))
+	for _, v := range values {
+		if trim {
+			v = strings.TrimSpace(v)
+		}
+		set[v] = struct{}{}
+	}
+	return set
+}
+
+func sameStringMaps(a, b map[string]struct{}) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k := range a {
+		if _, ok := b[k]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func sameStringSet(a, b []string, trim bool) bool {
+	return sameStringMaps(stringSet(a, trim), stringSet(b, trim))
 }
 
 // tierConfigErrorReporter logs malformed tier-config errors loudly while
 // keeping PopulateConfigsFromMap non-fatal so legacy whitelist/blacklist
 // discovery continues unaffected.
-var tierConfigErrorReporter = defaultReportTierConfigError
+var (
+	tierConfigErrorReporter  = defaultReportTierConfigError
+	invalidWhitelistReporter = defaultReportInvalidWhitelistEntry
+)
+
+func newConfigLogger() (logger.Handler, error) {
+	return logger.New("meshsync-config", logger.Options{Format: logger.SyslogLogFormat})
+}
 
 func defaultReportTierConfigError(err error) {
-	if log, logErr := logger.New("meshsync-config", logger.Options{Format: logger.SyslogLogFormat}); logErr == nil {
+	log, logErr := newConfigLogger()
+	if logErr == nil {
 		log.Error(err)
 		return
-	} else {
-		stdlog.Printf("ERROR: meshsync-config logger unavailable (%v); tier-config error: %v", logErr, err)
 	}
+	stdlog.Printf("ERROR: meshsync-config logger unavailable (%v); tier-config error: %v", logErr, err)
+}
+
+func defaultReportInvalidWhitelistEntry(raw string) {
+	log, logErr := newConfigLogger()
+	if logErr == nil {
+		log.Warnf("ignoring malformed whitelist resource %q (expected resource.version.group)", raw)
+		return
+	}
+	stdlog.Printf("WARN: meshsync-config logger unavailable (%v); ignoring malformed whitelist resource %q", logErr, raw)
 }
 
 // populateTierConfig parses the optional tier-config JSON key from the CR's
@@ -332,7 +426,81 @@ func validateLists(cfg *MeshsyncConfig) error {
 func populatePipelinesFromWhiteList(cfg *MeshsyncConfig) {
 	globalPipelines := filterWhitelistedPipelines(Pipelines[GlobalResourceKey], cfg.WhiteList)
 	localPipelines := filterWhitelistedPipelines(Pipelines[LocalResourceKey], cfg.WhiteList)
+	globalPipelines = appendCustomWhitelistedPipelines(globalPipelines, localPipelines, cfg.WhiteList)
 
+	assignFilteredPipelines(cfg, globalPipelines, localPipelines)
+}
+
+// appendCustomWhitelistedPipelines registers valid whitelist entries absent from
+// default Global/Local templates under GlobalResourceKey so custom CRDs (and
+// LocalMeshsyncConfig CRDs) are neither dropped nor overwritten with default
+// events by WatchCRDs.
+func appendCustomWhitelistedPipelines(
+	globalPipelines, localPipelines PipelineConfigs,
+	whiteList []ResourceConfig,
+) PipelineConfigs {
+	seen := make(map[string]struct{}, len(whiteList))
+	for _, entry := range whiteList {
+		name := strings.TrimSpace(entry.Resource)
+		if name == "" || !isValidResourceArg(name) {
+			invalidWhitelistReporter(entry.Resource)
+			continue
+		}
+		if globalPipelines.Contains(name) || localPipelines.Contains(name) {
+			continue
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		globalPipelines = globalPipelines.Add(PipelineConfig{
+			Name:      name,
+			PublishTo: DefaultPublishingSubject,
+			Events:    resolvePipelineEvents(entry.Events),
+		})
+	}
+	return globalPipelines
+}
+
+func isValidResourceArg(name string) bool {
+	gvr, _ := schema.ParseResourceArg(name)
+	return gvr != nil && gvr.Resource != "" && gvr.Version != ""
+}
+
+// PipelineEventsFor returns a copy of the Events configured for name in c's
+// whitelist, falling back to a copy of DefaultEvents when c is nil, name has no
+// whitelist entry, or the matching entry leaves Events empty.
+func (c *MeshsyncConfig) PipelineEventsFor(name string) []string {
+	if c != nil {
+		if entry, ok := findWhitelistEntry(c.WhiteList, name); ok {
+			return resolvePipelineEvents(entry.Events)
+		}
+	}
+	return resolvePipelineEvents(nil)
+}
+
+func findWhitelistEntry(whiteList []ResourceConfig, name string) (ResourceConfig, bool) {
+	idx := slices.IndexFunc(whiteList, func(c ResourceConfig) bool {
+		return strings.TrimSpace(c.Resource) == name
+	})
+	if idx == -1 {
+		return ResourceConfig{}, false
+	}
+	return whiteList[idx], true
+}
+
+// resolvePipelineEvents preserves explicit non-empty event filters and falls back
+// to DefaultEvents when Events is omitted or empty so publishItem does not
+// silently drop all broker deliveries. Returned slices are always cloned so
+// caller mutations cannot corrupt DefaultEvents or shared whitelist configs.
+func resolvePipelineEvents(events []string) []string {
+	if len(events) == 0 {
+		return slices.Clone(DefaultEvents)
+	}
+	return slices.Clone(events)
+}
+
+func assignFilteredPipelines(cfg *MeshsyncConfig, globalPipelines, localPipelines PipelineConfigs) {
 	if len(globalPipelines) > 0 || len(localPipelines) > 0 {
 		cfg.Pipelines = make(map[string]PipelineConfigs)
 	}
@@ -348,9 +516,8 @@ func populatePipelinesFromWhiteList(cfg *MeshsyncConfig) {
 func filterWhitelistedPipelines(pipelines PipelineConfigs, whiteList []ResourceConfig) PipelineConfigs {
 	result := make(PipelineConfigs, 0)
 	for _, v := range pipelines {
-		if idx := slices.IndexFunc(whiteList, func(c ResourceConfig) bool { return c.Resource == v.Name }); idx != -1 {
-			config := whiteList[idx]
-			v.Events = config.Events
+		if config, ok := findWhitelistEntry(whiteList, v.Name); ok {
+			v.Events = resolvePipelineEvents(config.Events)
 			result = append(result, v)
 		}
 	}
@@ -362,23 +529,17 @@ func populatePipelinesFromBlackList(cfg *MeshsyncConfig) {
 	globalPipelines := filterBlacklistedPipelines(Pipelines[GlobalResourceKey], cfg.BlackList)
 	localPipelines := filterBlacklistedPipelines(Pipelines[LocalResourceKey], cfg.BlackList)
 
-	if len(globalPipelines) > 0 || len(localPipelines) > 0 {
-		cfg.Pipelines = make(map[string]PipelineConfigs)
-	}
-	if len(globalPipelines) > 0 {
-		cfg.Pipelines[GlobalResourceKey] = globalPipelines
-	}
-	if len(localPipelines) > 0 {
-		cfg.Pipelines[LocalResourceKey] = localPipelines
-	}
+	assignFilteredPipelines(cfg, globalPipelines, localPipelines)
 }
 
 // Filter pipelines based on blacklist
 func filterBlacklistedPipelines(pipelines PipelineConfigs, blackList []string) PipelineConfigs {
 	result := make(PipelineConfigs, 0)
 	for _, v := range pipelines {
-		if idx := slices.IndexFunc(blackList, func(c string) bool { return c == v.Name }); idx == -1 {
-			v.Events = DefaultEvents
+		if idx := slices.IndexFunc(blackList, func(c string) bool {
+			return strings.TrimSpace(c) == v.Name
+		}); idx == -1 {
+			v.Events = resolvePipelineEvents(nil)
 			result = append(result, v)
 		}
 	}

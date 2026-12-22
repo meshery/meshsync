@@ -10,7 +10,6 @@ import (
 	"github.com/meshery/meshkit/logger"
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
-	"github.com/myntra/pipeline"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic/dynamicinformer"
@@ -18,13 +17,13 @@ import (
 )
 
 type RegisterInformer struct {
-	pipeline.StepContext
 	log              logger.Handler
 	informer         dynamicinformer.DynamicSharedInformerFactory
 	config           internalconfig.PipelineConfig
 	emit             discovery.EmitFunc
 	clusterID        string
 	outputFiltration internalconfig.OutputFiltrationContainer
+	snapshot         *Snapshot // nil unless this is a one-shot run
 }
 
 func newRegisterInformerStep(
@@ -47,17 +46,17 @@ func newRegisterInformerStep(
 
 // TODO: Find a way to respond when an informer has stopped for some reason unknown
 // Exec - step interface
-func (ri *RegisterInformer) Exec(request *pipeline.Request) *pipeline.Result {
+func (ri *RegisterInformer) Exec(request *Request) *Result {
 	gvr, _ := schema.ParseResourceArg(ri.config.Name)
 	if gvr == nil {
-		return &pipeline.Result{
+		return &Result{
 			Error: internalconfig.ErrInitConfig(fmt.Errorf("error parsing resource arg, gvr not found")),
 			Data:  nil,
 		}
 	}
 
 	if ri.informer == nil {
-		return &pipeline.Result{
+		return &Result{
 			Error: ErrNilInformerFactory(),
 			Data:  nil,
 		}
@@ -68,7 +67,7 @@ func (ri *RegisterInformer) Exec(request *pipeline.Request) *pipeline.Result {
 	if request != nil && request.Data != nil {
 		existing, ok := request.Data.(map[string]cache.Store)
 		if !ok {
-			return &pipeline.Result{
+			return &Result{
 				Error: ErrInvalidRequestData(request.Data),
 				Data:  nil,
 			}
@@ -82,7 +81,7 @@ func (ri *RegisterInformer) Exec(request *pipeline.Request) *pipeline.Result {
 
 	ri.registerHandlers(iclient.Informer())
 	data[ri.config.Name] = iclient.Informer().GetStore()
-	return &pipeline.Result{
+	return &Result{
 		Error: nil,
 		Data:  data,
 	}
@@ -90,7 +89,6 @@ func (ri *RegisterInformer) Exec(request *pipeline.Request) *pipeline.Result {
 
 // Cancel - step interface
 func (ri *RegisterInformer) Cancel() error {
-	ri.Status("cancel step")
 	return nil
 }
 
@@ -103,11 +101,11 @@ func (ri *RegisterInformer) Cancel() error {
 const cacheSyncTimeout = 2 * time.Minute
 
 type StartInformers struct {
-	pipeline.StepContext
 	stopChan chan struct{}
 	informer dynamicinformer.DynamicSharedInformerFactory
 	log      logger.Handler
 	timeout  time.Duration
+	snapshot *Snapshot // nil unless this is a one-shot run
 }
 
 func newStartInformersStep(stopChan chan struct{}, log logger.Handler, informer dynamicinformer.DynamicSharedInformerFactory) *StartInformers {
@@ -126,9 +124,12 @@ func newStartInformersStep(stopChan chan struct{}, log logger.Handler, informer 
 // proceeds against unprimed caches and reports an empty or partial cluster
 // snapshot. WaitForCacheSync unblocks once every started informer has synced,
 // early if stopChan is closed (shutdown or resync), or once the timeout is over.
-func (si *StartInformers) Exec(request *pipeline.Request) *pipeline.Result {
+//
+// A one-shot run waits for the event handlers too, on the snapshot's deadline
+// instead of this step's timeout.
+func (si *StartInformers) Exec(request *Request) *Result {
 	if si.informer == nil {
-		return &pipeline.Result{
+		return &Result{
 			Error: ErrNilInformerFactory(),
 			Data:  nil,
 		}
@@ -136,6 +137,24 @@ func (si *StartInformers) Exec(request *pipeline.Request) *pipeline.Result {
 
 	si.informer.Start(si.stopChan)
 
+	if si.snapshot != nil {
+		si.snapshot.waitForHandlers()
+	} else {
+		si.waitForCaches()
+	}
+
+	var data any
+	if request != nil {
+		data = request.Data
+	}
+
+	return &Result{
+		Error: nil,
+		Data:  data,
+	}
+}
+
+func (si *StartInformers) waitForCaches() {
 	ctx, cancel := context.WithTimeout(wait.ContextForChannel(si.stopChan), si.timeout)
 	defer cancel()
 
@@ -154,16 +173,6 @@ func (si *StartInformers) Exec(request *pipeline.Request) *pipeline.Result {
 		// so it does not fail the pipeline step.
 		si.log.Debugf("informer caches not primed before discovery stopped: %v", unsynced)
 	}
-
-	var data any
-	if request != nil {
-		data = request.Data
-	}
-
-	return &pipeline.Result{
-		Error: nil,
-		Data:  data,
-	}
 }
 
 // unsyncedResources lists the resources whose caches did not sync, sorted, so
@@ -181,6 +190,5 @@ func unsyncedResources(synced map[schema.GroupVersionResource]bool) []string {
 
 // Cancel - step interface
 func (si *StartInformers) Cancel() error {
-	si.Status("cancel step")
 	return nil
 }
