@@ -25,6 +25,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/cache"
 )
 
 const (
@@ -44,6 +45,7 @@ const (
 type snapshotRun struct {
 	configs   []string
 	events    []string // defaults to ADDED
+	noAdded   string   // config that is watched for MODIFIED only
 	requested []string
 	served    ResourceLookup // defaults to serving widgets and gadgets
 	forbidden string         // resource the API server refuses to list
@@ -106,8 +108,12 @@ func (r snapshotRun) run(t *testing.T) SnapshotResult {
 	r.setDefaults()
 	configs := make(map[string]internalconfig.PipelineConfigs)
 	for _, name := range r.configs {
+		events := r.events
+		if name == r.noAdded {
+			events = []string{string(broker.Update)}
+		}
 		configs[internalconfig.LocalResourceKey] = append(configs[internalconfig.LocalResourceKey],
-			internalconfig.PipelineConfig{Name: name, Events: r.events})
+			internalconfig.PipelineConfig{Name: name, Events: events})
 	}
 	filtration := internalconfig.OutputFiltrationContainer{ResourceSet: internalconfig.NewOutputResourceSet(r.requested)}
 
@@ -118,7 +124,7 @@ func (r snapshotRun) run(t *testing.T) SnapshotResult {
 		defer close(stopCh)
 	}
 	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(r.client(), 0, metav1.NamespaceAll, nil)
-	snapshot := NewSnapshot(r.timeout, r.requested, r.served)
+	snapshot := NewSnapshot(r.timeout, r.requested, r.served, nil)
 	snapshot.Begin(stopCh)
 	configs = snapshot.Admit(configs, filtration.ResourceSet)
 	result := New(newTestLogger(t), factory, r.emit, configs, stopCh, "test-cluster", filtration, WithSnapshot(snapshot)).Run()
@@ -199,6 +205,16 @@ func TestSnapshot_Results(t *testing.T) {
 				configs: []string{widgetsName}, requested: []string{widgetArg}, events: []string{string(broker.Update)},
 			},
 			want: SnapshotResult{Missing: []string{widgetsName}},
+		},
+		{
+			name: "served resource without ADDED events is missing, not skipped",
+			run:  snapshotRun{configs: []string{widgetsName, gadgetsName}, noAdded: gadgetsName},
+			want: SnapshotResult{Loaded: 1, Missing: []string{gadgetsName}},
+		},
+		{
+			name: "resource without ADDED events that the cluster does not have is skipped",
+			run:  snapshotRun{configs: []string{widgetsName, othersName}, noAdded: othersName},
+			want: SnapshotResult{Complete: true, Loaded: 1, Skipped: []string{othersName}},
 		},
 		{
 			name: "nothing configured is not a complete snapshot",
@@ -298,10 +314,57 @@ func TestSnapshot_WriteFailure(t *testing.T) {
 
 func TestSnapshot_UnreadableObjectIsAWriteFailure(t *testing.T) {
 	ri, _ := newTestRegisterInformer(t)
-	ri.snapshot = NewSnapshot(time.Second, nil, serve())
+	ri.snapshot = NewSnapshot(time.Second, nil, serve(), nil)
 	ri.GetEventHandlers().AddFunc("not an object")
 	ri.snapshot.Finish()
 	assert.Equal(t, []string{testPodsPipelineName}, ri.snapshot.Result().WriteFailed)
+}
+
+func newLoadedSnapshot(interrupt func()) *Snapshot {
+	snapshot := NewSnapshot(50*time.Millisecond, nil, serve(), interrupt)
+	snapshot.track(widgetsName, syncedRegistration{}, nil)
+	return snapshot
+}
+
+type syncedRegistration struct {
+	cache.ResourceEventHandlerRegistration
+}
+
+func (syncedRegistration) HasSynced() bool { return true }
+
+func TestSnapshot_FinishTwice(t *testing.T) {
+	snapshot := newLoadedSnapshot(nil)
+	snapshot.Finish()
+	snapshot.track(gadgetsName, nil, errors.New("late"))
+	assert.NotPanics(t, snapshot.Finish)
+	assert.Equal(t, SnapshotResult{Complete: true, Loaded: 1}, snapshot.Result())
+}
+
+// Informers keep writing until they are stopped, which is after Finish.
+func TestSnapshot_WriteFailureAfterFinishCounts(t *testing.T) {
+	snapshot := newLoadedSnapshot(nil)
+	snapshot.Finish()
+	require.True(t, snapshot.Result().Complete)
+	require.Error(t, snapshot.write(widgetsName, func() error { return errors.New("disk full") }))
+	assert.Equal(t, SnapshotResult{Loaded: 1, WriteFailed: []string{widgetsName}}, snapshot.Result())
+}
+
+func TestSnapshot_DeadlineInterruptsABlockedWrite(t *testing.T) {
+	interrupted := make(chan struct{})
+	snapshot := newLoadedSnapshot(func() { close(interrupted) })
+	snapshot.Begin(nil)
+	err := snapshot.write(widgetsName, func() error {
+		assert.Equal(t, []string{widgetsName}, snapshot.Result().WriteFailed, "a write in progress is not done")
+		select {
+		case <-interrupted:
+			return errors.New("interrupted")
+		case <-time.After(3 * time.Second):
+			return nil
+		}
+	})
+	require.Error(t, err)
+	snapshot.Finish()
+	assert.Equal(t, SnapshotResult{Loaded: 1, WriteFailed: []string{widgetsName}}, snapshot.Result())
 }
 
 func TestSnapshot_StoppedBeforeCompletion(t *testing.T) {
@@ -321,7 +384,7 @@ func TestSnapshot_UnreachableAPIServerIsAnError(t *testing.T) {
 }
 
 func TestSnapshot_UnfinishedRunIsNotComplete(t *testing.T) {
-	assert.False(t, NewSnapshot(time.Second, nil, serve()).Result().Complete)
+	assert.False(t, NewSnapshot(time.Second, nil, serve(), nil).Result().Complete)
 }
 
 // Continuous mode passes a nil Snapshot everywhere and keeps its own timeout.
@@ -336,6 +399,8 @@ func TestSnapshot_NilChangesNothing(t *testing.T) {
 		snapshot.recordWriteFailure(widgetsName)
 		snapshot.Fail(errors.New("ignored"))
 		snapshot.Finish()
+		assert.Equal(t, SnapshotResult{}, snapshot.Result())
+		assert.NoError(t, snapshot.write(widgetsName, func() error { return nil }))
 	})
 
 	stages := New(nil, nil, nil, nil, nil, "", internalconfig.OutputFiltrationContainer{}).Stages

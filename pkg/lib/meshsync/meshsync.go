@@ -10,7 +10,6 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,7 +24,6 @@ import (
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
 	k8sdiscovery "github.com/meshery/meshsync/internal/discovery/kubernetes"
-	"github.com/meshery/meshsync/internal/file"
 	"github.com/meshery/meshsync/internal/output"
 	"github.com/meshery/meshsync/pkg/model"
 )
@@ -179,66 +177,16 @@ func runWithPlatformRegistry(
 		outputProcessor.SetOutput(brokerWriter)
 	}
 
+	var files *fileOutput
 	if options.OutputMode == config.OutputModeFile {
-		filename := options.OutputFileName
-		defaultFormat := "yaml"
-		if filename == "" {
-			fname, errGenerateUniqueFileNameForSnapshot := file.GenerateUniqueFileNameForSnapshot(defaultFormat)
-			if errGenerateUniqueFileNameForSnapshot != nil {
-				return errGenerateUniqueFileNameForSnapshot
-			}
-			filename = fname
+		files, err = openFileOutput(options)
+		if err != nil {
+			return err
 		}
-		ext := path.Ext(filename)
-		if ext == "" {
-			ext = "." + defaultFormat
-		}
-
-		writerPool := make([]output.Writer, 0, 2)
-
-		if options.OutputExtendedFile {
-			// this is a file which contains all messages from nats
-			// (hence it also contains more than one yaml manifest for the same entity)
-			fw, errNewYAMLWriter := file.NewYAMLWriter(
-				fmt.Sprintf(
-					"%s-extended%s",
-					strings.TrimSuffix(filename, ext),
-					ext,
-				),
-			)
-			if errNewYAMLWriter != nil {
-				return errNewYAMLWriter
-			}
-			// if you do refactoring and move this in a separate function
-			// be sure this Close is called in the end of Run() function
-			defer fw.Close()
-
-			writerPool = append(
-				writerPool,
-				output.NewFileWriter(fw),
-			)
-		}
-
-		{
-			// this is a file which contains only unique resource's messages from nats
-			// it filters out duplicates and writes only unique message from nats per resource
-			fw, errNewYAMLWriter := file.NewYAMLWriter(filename)
-			if errNewYAMLWriter != nil {
-				return errNewYAMLWriter
-			}
-			outputInMemoryDeduplicatorWriter := output.NewInMemoryDeduplicatorStreamingWriter(
-				output.NewFileWriter(fw),
-			)
-
-			writerPool = append(writerPool, outputInMemoryDeduplicatorWriter)
-		}
-
-		outputProcessor.SetOutput(
-			output.NewCompositeWriter(
-				writerPool...,
-			),
-		)
+		outputProcessor.SetOutput(files.writer)
 	}
+	// Covers the early returns. Closing twice is harmless.
+	defer func() { _ = files.close() }()
 
 	chPool := channels.NewChannelPool()
 
@@ -249,10 +197,10 @@ func runWithPlatformRegistry(
 
 	// Nil unless this is a one-shot run. The CRD and MeshSync CR watches can
 	// restart discovery, so a one-shot run does not start them.
-	snapshot := newSnapshot(options, kubeClient)
+	snapshot := newSnapshot(options, kubeClient, files.interrupt)
 	watchCRDs := useCRDFlag && snapshot == nil
 	if useCRDFlag && snapshot != nil {
-		logInfo(log, "meshsync: one-shot snapshot covers the configured watch-list only, not every CRD installed in the cluster")
+		logInfo(log, "meshsync: one-shot snapshot covers the configured watch-list and enabled Tier-3 infrastructure, not every CRD installed in the cluster")
 	}
 
 	// Each platform registers a factory; Build constructs a fresh Discoverer.
@@ -300,6 +248,11 @@ func runWithPlatformRegistry(
 
 	// Start the main meshsync run
 	stopCh := chPool[channels.Stop].(channels.StopChannel)
+	// Handle graceful shutdown. Registered before discovery starts, so a signal
+	// that arrives once discovery is running is never missed.
+	osCh := chPool[channels.OS].(channels.OSChannel)
+	signal.Notify(osCh, syscall.SIGTERM, os.Interrupt)
+
 	watchDone := make(chan struct{})
 	var errWatch error
 	go func() {
@@ -315,9 +268,13 @@ func runWithPlatformRegistry(
 	}()
 
 	logInfo(log, "meshsync: run started")
-	// Handle graceful shutdown
-	osCh := chPool[channels.OS].(channels.OSChannel)
-	signal.Notify(osCh, syscall.SIGTERM, os.Interrupt)
+
+	if snapshot != nil {
+		defer signal.Stop(osCh)
+		return finishSnapshot(log, options, snapshot, files, snapshotRun{
+			osCh: osCh, watchDone: watchDone, stopCh: stopCh, discoverer: discoverer, watchErr: &errWatch,
+		})
+	}
 
 	watchExited := waitForShutdown(options.Context, osCh, watchDone, options.StopAfterDuration, log)
 
@@ -327,10 +284,6 @@ func runWithPlatformRegistry(
 	discoverer.Shutdown()
 	<-watchDone
 	logInfo(log, "meshsync: shutting down")
-
-	if snapshot != nil && errWatch == nil {
-		return snapshotError(log, snapshot.Result())
-	}
 
 	// When shutdown was triggered externally (signal, context cancel, or
 	// stopAfter), treat a cancellation error from Watch as a clean exit.

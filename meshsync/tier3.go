@@ -129,7 +129,7 @@ func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig
 
 	pipelineConfigs, err := h.loadPipelineConfigs()
 	if err != nil {
-		h.logError(err)
+		h.failDiscovery(err)
 		return
 	}
 

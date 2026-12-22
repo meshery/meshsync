@@ -10,13 +10,17 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	meshkiterrors "github.com/meshery/meshkit/errors"
+	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/discovery"
+	"github.com/meshery/meshsync/internal/file"
 	"github.com/meshery/meshsync/internal/pipeline"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -26,6 +30,7 @@ const (
 	coreResources = `{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"v1","resources":[{"name":"pods","kind":"Pod","namespaced":true,"verbs":["list","watch"]}]}`
 	podsEntry     = "pods.v1."
 	podArg        = "pod"
+	podsPath      = "pods"
 	testPodCount  = 3
 )
 
@@ -48,7 +53,7 @@ func snapshotKubeAPIHandler(podsStatus int) http.HandlerFunc {
 			writeStatus(w, http.StatusNotFound, "NotFound")
 		case "kube-system":
 			_, _ = w.Write([]byte(`{"apiVersion":"v1","kind":"Namespace","metadata":{"name":"kube-system","uid":"test-cluster-id"}}`))
-		case "pods":
+		case podsPath:
 			servePods(w, r, podsStatus)
 		default:
 			writeStatus(w, http.StatusNotFound, "NotFound")
@@ -99,14 +104,14 @@ func podListJSON() string {
 // of written documents and Run's error.
 func runSnapshot(t *testing.T, kubeConfig []byte, extraOpts ...OptionsSetter) (int, error) {
 	t.Helper()
-	file := filepath.Join(t.TempDir(), "snapshot.yaml")
+	filename := filepath.Join(t.TempDir(), "snapshot.yaml")
 	err := Run(newLibTestLogger(t), append([]OptionsSetter{
 		WithKubeConfig(kubeConfig),
 		WithOutputMode(config.OutputModeFile),
-		WithOutputFileName(file),
+		WithOutputFileName(filename),
 		WithExitAfterSync(5 * time.Second),
 	}, extraOpts...)...)
-	written, readErr := os.ReadFile(file)
+	written, readErr := os.ReadFile(filename)
 	require.NoError(t, readErr, "the output file must be kept")
 	return strings.Count(string(written), "---\n"), err
 }
@@ -155,10 +160,19 @@ func TestRunExitAfterSync(t *testing.T) {
 	})
 
 	t.Run("signal", func(t *testing.T) {
-		timer := time.AfterFunc(500*time.Millisecond, func() { _ = syscall.Kill(os.Getpid(), syscall.SIGTERM) })
-		defer timer.Stop()
-		_, err := runSnapshot(t, newSnapshotKubeAPI(t, http.StatusForbidden), WithExitAfterSync(time.Minute))
+		// Run registers its signal handler before discovery starts, so the first
+		// pod request proves that the handler is in place.
+		var once sync.Once
+		kubeAPI := snapshotKubeAPIHandler(http.StatusForbidden)
+		kubeConfig := serveKubeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+			if path.Base(r.URL.Path) == podsPath {
+				once.Do(func() { assert.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGTERM)) })
+			}
+			kubeAPI(w, r)
+		})
+		_, err := runSnapshot(t, kubeConfig, WithExitAfterSync(time.Minute))
 		requireIncomplete(t, err, podsEntry)
+		require.ErrorIs(t, err, context.Canceled)
 	})
 }
 
@@ -198,6 +212,90 @@ func TestRunExitAfterSyncSkipsUnavailableDefaultWithoutPermission(t *testing.T) 
 	assert.Zero(t, customResourceRequests.Load(), "a type the cluster does not serve must not be requested")
 }
 
+// A second snapshot in the same file would keep objects that were deleted from
+// the cluster since the first one.
+func TestRunExitAfterSyncRefusesAFileWithContent(t *testing.T) {
+	kubeConfig := newSnapshotKubeAPI(t, http.StatusOK)
+	filename := filepath.Join(t.TempDir(), "snapshot.yaml")
+	read := func() string {
+		content, err := os.ReadFile(filename)
+		require.NoError(t, err)
+		return string(content)
+	}
+
+	run := func(opts ...OptionsSetter) error {
+		return Run(newLibTestLogger(t), append([]OptionsSetter{
+			WithKubeConfig(kubeConfig), WithOutputMode(config.OutputModeFile), WithOutputFileName(filename),
+		}, opts...)...)
+	}
+	oneShot := WithExitAfterSync(5 * time.Second)
+
+	require.NoError(t, run(oneShot))
+	first := read()
+	require.Equal(t, testPodCount, strings.Count(first, "---\n"))
+
+	err := run(oneShot)
+	require.Error(t, err)
+	assert.Equal(t, file.ErrOutputFileNotEmptyCode, meshkiterrors.GetCode(err))
+	assert.Equal(t, first, read(), "the refused run must not touch the file")
+
+	require.NoError(t, run(WithStopAfterDuration(500*time.Millisecond)))
+	assert.Equal(t, first+first, read(), "continuous mode still appends")
+}
+
+// The reader of the pipe never drains it, so the write blocks once the pipe is
+// full. The deadline must end the run anyway.
+func TestRunExitAfterSyncDeadlineEndsABlockedWrite(t *testing.T) {
+	const timeout = 500 * time.Millisecond
+	fifo := filepath.Join(t.TempDir(), "snapshot.yaml")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+	reader, err := os.OpenFile(fifo, os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer func() { _ = reader.Close() }()
+
+	kubeAPI := snapshotKubeAPIHandler(http.StatusOK)
+	kubeConfig := serveKubeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		query := r.URL.Query()
+		if path.Base(r.URL.Path) == podsPath && !query.Has("watch") && !query.Has("sendInitialEvents") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = fmt.Fprintf(w, `{"apiVersion":"v1","kind":"PodList","metadata":{"resourceVersion":"1"},"items":[
+{"apiVersion":"v1","kind":"Pod","metadata":{"name":"big","namespace":"default","uid":"big","resourceVersion":"1","annotations":{"a":%q}}}]}`,
+				strings.Repeat("x", 1<<20))
+			return
+		}
+		kubeAPI(w, r)
+	})
+
+	start := time.Now()
+	err = Run(newLibTestLogger(t),
+		WithKubeConfig(kubeConfig),
+		WithOutputMode(config.OutputModeFile),
+		WithOutputFileName(fifo),
+		WithExitAfterSync(timeout),
+	)
+	assert.Less(t, time.Since(start), timeout+3*time.Second)
+	var incomplete *IncompleteSyncError
+	require.ErrorAs(t, err, &incomplete)
+	assert.Equal(t, []string{podsEntry}, incomplete.WriteFailed)
+}
+
+type stuckDiscoverer struct{ discovery.Discoverer }
+
+func (stuckDiscoverer) Shutdown() {}
+
+// Some writes, such as one to a hung network file system, cannot be interrupted.
+func TestFinishSnapshotDoesNotWaitForStuckDiscovery(t *testing.T) {
+	snapshot := pipeline.NewSnapshot(time.Millisecond, nil, nil, nil)
+	stopCh := channels.NewChannelPool()[channels.Stop].(channels.StopChannel)
+	start := time.Now()
+	err := finishSnapshot(newLibTestLogger(t), Options{syncTimeout: time.Millisecond}, snapshot, &fileOutput{}, snapshotRun{
+		watchDone: make(chan struct{}), stopCh: stopCh, discoverer: stuckDiscoverer{},
+	})
+	var incomplete *IncompleteSyncError
+	require.ErrorAs(t, err, &incomplete)
+	assert.Less(t, time.Since(start), 2*snapshotTeardownGrace+2*time.Second)
+}
+
 // The CRD watch can restart discovery halfway through a snapshot, so one-shot
 // mode must not start it even when the cluster has a MeshSync custom resource.
 func TestRunExitAfterSyncDoesNotWatchCRDs(t *testing.T) {
@@ -230,12 +328,12 @@ func TestRunExitAfterSyncDoesNotWatchCRDs(t *testing.T) {
 }
 
 func TestRunRejectsInvalidExitAfterSyncOptions(t *testing.T) {
-	file := WithOutputMode(config.OutputModeFile)
+	fileMode := WithOutputMode(config.OutputModeFile)
 	tests := map[string][]OptionsSetter{
 		"broker mode":      {WithOutputMode(config.OutputModeBroker), WithExitAfterSync(time.Second)},
-		"stop after":       {file, WithExitAfterSync(time.Second), WithStopAfterDuration(time.Second)},
-		"zero timeout":     {file, WithExitAfterSync(0)},
-		"negative timeout": {file, WithExitAfterSync(-time.Second)},
+		"stop after":       {fileMode, WithExitAfterSync(time.Second), WithStopAfterDuration(time.Second)},
+		"zero timeout":     {fileMode, WithExitAfterSync(0)},
+		"negative timeout": {fileMode, WithExitAfterSync(-time.Second)},
 	}
 	for name, opts := range tests {
 		t.Run(name, func(t *testing.T) {

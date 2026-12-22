@@ -57,22 +57,23 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 
 ## One-shot Snapshot Mode (`-exitAfterSync`)
 
-File mode only. `Run` returns once every resource type is loaded and written, or after `-syncTimeout` (default `2m`) at the latest. Without the flag discovery is continuous and none of the code below runs.
+File mode only. `Run` returns once every resource type is loaded and written, or when `-syncTimeout` (default `2m`) runs out. The timeout covers discovery and the writes, not the startup before them (see **Deadline**). Without the flag discovery is continuous and none of the code below runs.
 
 | Result | Exit code |
 | --- | --- |
 | Everything loaded and written | 0 |
-| Startup or connection error | 1 |
+| Startup or connection error, or an output file that already has content | 1 |
 | Invalid flags | 2 |
 | Something did not load, or a write failed | 3, naming the resources |
 
 - **Public surface** (`pkg/lib/meshsync`): `WithExitAfterSync(syncTimeout)` and `*IncompleteSyncError` (`Missing`, `WriteFailed`). It also matches `context.DeadlineExceeded` after a timeout and `context.Canceled` after an interruption. `Run` rejects the same invalid combinations as the CLI.
-- **Result path:** `Run` creates one `pipeline.Snapshot` per call and hands it to the `Handler` through `k8sdiscovery.Options`. The pipeline reports to it, `Handler.Run` returns when `Snapshot.Done()` closes, and `Run` reads `Snapshot.Result()`. In continuous mode the `Snapshot` is nil and its methods do nothing.
-- **Deadline:** `Snapshot.Begin` starts one deadline, shared by the availability check, the waits and the Tier-3 pipelines. Creating the clients and reading the MeshSync CR happen before it.
+- **Result path:** `Run` creates one `pipeline.Snapshot` per call and hands it to the `Handler` through `k8sdiscovery.Options`. The pipeline reports to it, `Handler.Run` returns when `Snapshot.Done()` closes, and `Run` reads `Snapshot.Result()` after the informers have stopped, so a write that fails during shutdown still counts. `Finish` is idempotent. In continuous mode the `Snapshot` is nil and its methods do nothing.
+- **Deadline:** `Snapshot.Begin` starts one deadline, shared by the availability check, the waits, the Tier-3 pipelines and the writes. Creating the clients, reading the MeshSync CR and opening the output file happen before it. When it runs out, or the run is stopped, `YAMLWriter.Interrupt` fails a blocked write (a pipe whose reader stalled, for example). A write that cannot be interrupted, such as one to a hung network file system, is abandoned after a short grace period and its resource is reported.
 - **Written, not only synced:** the wait is on the `HasSynced` of each registration `AddEventHandler` returns, which is true only after the handler has returned for every initial object. File mode sets `DisableQueue`, so the handler writes to the file synchronously. Failed writes are recorded by resource.
-- **Skipped or missing:** `Snapshot.Admit` asks the API server which resources each group version serves and registers informers only for those. A built-in default that is not served is skipped. A requested one (`-outputResources`) is missing, and so is a requested name that matches no configured resource. A failed lookup is always missing. If a name matches several entries, one that is served is enough. If no lookup reaches the API server, `Run` returns a connection error.
-- **No restarts:** the CRD and MeshSync CR watches are not started, because they can restart discovery halfway through. With a MeshSync CR in the cluster, a one-shot snapshot therefore covers the watch-list but not the other installed CRDs that continuous mode adds.
-- **Limits:** a resource MeshSync may not list is retried until `-syncTimeout`. The output file is opened in append mode, as always in file mode, so use a new file for each snapshot. A resource with no objects counts as loaded, so the file can be empty with exit code 0.
+- **Skipped or missing:** `Snapshot.Admit` asks the API server which resources each group version serves and registers informers only for those. A built-in default that is not served is skipped. A requested one (`-outputResources`) is missing, and so is a requested name that matches no configured resource. A failed lookup is always missing, and so is a served resource whose watch-list entry excludes `ADDED`, because it would write no initial objects. If a name matches several entries, one that is served is enough. If no lookup reaches the API server, `Run` returns a connection error.
+- **No restarts:** the CRD and MeshSync CR watches are not started, because they can restart discovery halfway through, and resync requests are ignored. With a MeshSync CR in the cluster, a one-shot snapshot therefore covers the watch-list and, with tiered discovery, the enabled Tier-3 infrastructure, but not the other installed CRDs that continuous mode adds.
+- **New file only:** a one-shot run refuses an output file (or extended file) that already has content, because objects of an earlier run may be gone from the cluster. Continuous file mode still appends.
+- **Limits:** a resource MeshSync may not list is retried until `-syncTimeout`. A resource with no objects counts as loaded, so the file can be empty with exit code 0.
 
 ## Config (`internal/config`)
 

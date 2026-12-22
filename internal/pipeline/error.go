@@ -15,8 +15,8 @@ const (
 	ErrNilInformerFactoryCode = "1034"
 	ErrInvalidRequestDataCode = "1035"
 	ErrEmptyPipelineCode      = "meshsync-1037"
-	ErrIncompleteSnapshotCode = "replace_me"
-	ErrReachAPIServerCode     = "replace_me"
+	ErrIncompleteSnapshotCode = "meshsync-1044"
+	ErrReachAPIServerCode     = "meshsync-1045"
 )
 
 func ErrDynamicClient(name string, err error) error {
@@ -73,14 +73,19 @@ func ErrEmptyPipeline(reason string) error {
 }
 
 // ErrIncompleteSnapshot reports a one-shot run that did not load or write
-// everything. Both lists are empty when there was nothing to load.
-func ErrIncompleteSnapshot(missing, writeFailed []string) error {
+// everything. Both lists are empty when there was nothing to load. cause may be
+// nil.
+func ErrIncompleteSnapshot(missing, writeFailed []string, cause error) error {
+	reason := "none"
+	if cause != nil {
+		reason = cause.Error()
+	}
 	return errors.New(
 		ErrIncompleteSnapshotCode,
 		errors.Alert,
 		[]string{"Cluster snapshot is incomplete"},
-		[]string{fmt.Sprintf("Resources that did not load: %q", missing), fmt.Sprintf("Resources with failed writes: %q", writeFailed)},
-		[]string{"The cluster does not have a requested resource, MeshSync is not allowed to list it, the sync timeout is too short, no resource is available to load, or the output file is not writable"},
+		[]string{fmt.Sprintf("Resources that did not load: %q. Resources with failed writes: %q. Cause: %s", missing, writeFailed, reason)},
+		[]string{"The cluster does not have a requested resource, MeshSync is not allowed to list it, the sync timeout is too short, the watch-list excludes ADDED events for a resource, no resource is available to load, or the output file is not writable"},
 		[]string{"Check the resource names, the permissions of the kubeconfig user and the free disk space, or raise the sync timeout"},
 	)
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -28,7 +29,7 @@ func newTestSnapshot(resources ...string) *pipeline.Snapshot {
 			served[resource] = true
 		}
 		return served, nil
-	})
+	}, nil)
 }
 
 type emitRecorder struct {
@@ -120,6 +121,43 @@ func TestOneShotRunWaitsForTier3(t *testing.T) {
 	waitClosed(t, runInBackground(h), 3*time.Second, "one-shot Run did not return")
 	assert.Equal(t, pipeline.SnapshotResult{Complete: true, Loaded: 2}, h.Snapshot.Result())
 	assert.ElementsMatch(t, []string{queueTestKind, widgetKind}, recorder.recorded())
+}
+
+// A resync restarts discovery, which would leave a half-finished snapshot.
+func TestOneShotRunIgnoresResync(t *testing.T) {
+	newHandler := func() (*Handler, chan struct{}, *atomic.Int32) {
+		h, stopCh, resyncCh := newQueueWiringTestHandler(t, newQueueTestClient(), (&emitRecorder{}).emit)
+		resyncCh <- struct{}{}
+		h.DebounceDuration = time.Millisecond
+		h.InformerUpdater = func() error { return nil }
+		runs := &atomic.Int32{}
+		h.DiscoveryStarter = func(chan struct{}) {
+			runs.Add(1)
+			time.Sleep(200 * time.Millisecond)
+		}
+		return h, stopCh, runs
+	}
+
+	h, _, runs := newHandler()
+	h.Snapshot = newTestSnapshot()
+	waitClosed(t, runInBackground(h), 3*time.Second, "one-shot Run did not return")
+	assert.EqualValues(t, 1, runs.Load())
+
+	h, stopCh, runs := newHandler()
+	done := runInBackground(h)
+	require.Eventually(t, func() bool { return runs.Load() == 2 }, 3*time.Second, 5*time.Millisecond,
+		"continuous mode still restarts on a resync")
+	close(stopCh)
+	waitClosed(t, done, 3*time.Second, "Run did not return after stop")
+}
+
+func TestOneShotRunReportsTier3ConfigFailure(t *testing.T) {
+	h, _, _ := newQueueWiringTestHandler(t, newQueueTestClient(), (&emitRecorder{}).emit)
+	h.Config = nil
+	h.Snapshot = newTestSnapshot()
+	h.runInfraDetectionAndTier3(&internalconfig.DiscoveryConfig{Mode: internalconfig.DiscoveryModeTiered}, nil)
+	h.Snapshot.Finish()
+	require.Error(t, h.Snapshot.Result().Err)
 }
 
 func TestOneShotRunReportsDiscoveryFailure(t *testing.T) {

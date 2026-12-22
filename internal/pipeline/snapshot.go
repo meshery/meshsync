@@ -50,22 +50,21 @@ func NewResourceLookup(client rest.Interface) ResourceLookup {
 // cluster serves, whether every initial object went through its event handler,
 // and which writes failed. One Snapshot belongs to one run.
 //
-// The methods the pipeline and the Handler call accept a nil receiver and do
-// nothing, so continuous discovery needs no separate code path.
+// Every method the pipeline, the Handler and Run call accepts a nil receiver, so continuous discovery needs no separate code path.
 type Snapshot struct {
 	timeout   time.Duration
 	requested []string
 	lookup    ResourceLookup
+	interrupt func()
 	done      chan struct{}
+	ctx       context.Context
 
-	ctx    context.Context
-	cancel context.CancelFunc
-
-	mu      sync.Mutex
-	groups  map[schema.GroupVersion]groupLookup
-	entries map[string]*snapshotEntry
-	err     error
-	result  SnapshotResult
+	mu       sync.Mutex
+	groups   map[schema.GroupVersion]groupLookup
+	entries  map[string]*snapshotEntry
+	err      error
+	finished bool
+	result   SnapshotResult
 }
 
 // SnapshotResult is the outcome of a one-shot run. All names are sorted.
@@ -81,7 +80,7 @@ type SnapshotResult struct {
 	WriteFailed []string
 	// Skipped names the built-in defaults that are not available.
 	Skipped []string
-	// Cause is the context error when the run timed out or was stopped.
+	// Cause is the context error when loading timed out or was stopped.
 	Cause error
 	// Err is set when discovery could not run at all.
 	Err error
@@ -93,9 +92,10 @@ type groupLookup struct {
 }
 
 type snapshotEntry struct {
-	unavailable   bool // not served, or configured in a way that loads nothing
-	failed        bool // the lookup or the handler registration failed
+	unavailable   bool // the cluster does not serve it
+	failed        bool // it is or may be served, but cannot be loaded
 	writeFailed   bool
+	writing       int // writes in progress
 	registrations []cache.ResourceEventHandlerRegistration
 }
 
@@ -113,26 +113,36 @@ func (e *snapshotEntry) loaded() bool {
 
 // NewSnapshot returns the tracker of one one-shot run. requested holds the
 // resource names the user asked for; it is empty when the run is unrestricted.
-func NewSnapshot(timeout time.Duration, requested []string, lookup ResourceLookup) *Snapshot {
+// interrupt, if not nil, is called once the run is out of time or stopped; it
+// must release writes that are still blocked.
+func NewSnapshot(timeout time.Duration, requested []string, lookup ResourceLookup, interrupt func()) *Snapshot {
+	if interrupt == nil {
+		interrupt = func() {}
+	}
 	return &Snapshot{
 		timeout:   timeout,
 		requested: requested,
 		lookup:    lookup,
+		interrupt: interrupt,
 		done:      make(chan struct{}),
 		ctx:       context.Background(),
-		cancel:    func() {},
 		groups:    make(map[schema.GroupVersion]groupLookup),
 		entries:   make(map[string]*snapshotEntry),
 	}
 }
 
-// Begin starts the deadline shared by the availability check and every wait.
-// Closing stopCh ends the run early.
+// Begin starts the deadline shared by the availability check, every wait and
+// the writes. Closing stopCh ends the run early.
 func (s *Snapshot) Begin(stopCh <-chan struct{}) {
 	if s == nil {
 		return
 	}
-	s.ctx, s.cancel = context.WithTimeout(wait.ContextForChannel(stopCh), s.timeout)
+	ctx, cancel := context.WithTimeout(wait.ContextForChannel(stopCh), s.timeout)
+	s.ctx = ctx
+	context.AfterFunc(ctx, func() {
+		cancel()
+		s.interrupt()
+	})
 }
 
 // Admit returns the configs of the pipeline stages reduced to the resources
@@ -172,9 +182,7 @@ func (s *Snapshot) Admit(
 func (s *Snapshot) admitLocked(cfg internalconfig.PipelineConfig) bool {
 	entry := s.entryLocked(cfg.Name)
 	gvr, _ := schema.ParseResourceArg(cfg.Name)
-	// Initial objects arrive as ADDED events, so a resource configured without
-	// them would load and still write nothing.
-	if gvr == nil || !slices.Contains(cfg.Events, string(broker.Add)) {
+	if gvr == nil {
 		entry.unavailable = true
 		return false
 	}
@@ -183,8 +191,14 @@ func (s *Snapshot) admitLocked(cfg internalconfig.PipelineConfig) bool {
 		entry.failed = true
 		return false
 	}
-	entry.unavailable = !group.served[gvr.Resource]
-	return !entry.unavailable
+	if !group.served[gvr.Resource] {
+		entry.unavailable = true
+		return false
+	}
+	// Initial objects arrive as ADDED events. A served resource configured
+	// without them would load and write nothing, so it cannot be snapshotted.
+	entry.failed = !slices.Contains(cfg.Events, string(broker.Add))
+	return !entry.failed
 }
 
 func (s *Snapshot) entryLocked(name string) *snapshotEntry {
@@ -270,6 +284,27 @@ func (s *Snapshot) track(name string, registration cache.ResourceEventHandlerReg
 	entry.registrations = append(entry.registrations, registration)
 }
 
+// write runs one write of an object of the named resource and records whether
+// it failed. A write that never returns counts as failed too.
+func (s *Snapshot) write(name string, do func() error) error {
+	if s == nil {
+		return do()
+	}
+	s.addWriting(name, 1)
+	defer s.addWriting(name, -1)
+	err := do()
+	if err != nil {
+		s.recordWriteFailure(name)
+	}
+	return err
+}
+
+func (s *Snapshot) addWriting(name string, delta int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.entryLocked(name).writing += delta
+}
+
 // recordWriteFailure marks a resource as having an object that was not written.
 func (s *Snapshot) recordWriteFailure(name string) {
 	if s == nil {
@@ -305,16 +340,19 @@ func (s *Snapshot) Fail(err error) {
 	s.err = err
 }
 
-// Finish computes the result and closes Done. Later events do not change the
-// result. It must be called once, after the last wait.
+// Finish records what was loaded and closes Done, which tells the Handler to
+// shut down. Call it after the last wait; further calls do nothing.
 func (s *Snapshot) Finish() {
 	if s == nil {
 		return
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.result = s.resultLocked()
-	s.cancel()
+	if s.finished {
+		return
+	}
+	s.finished = true
+	s.result = s.loadResultLocked()
 	close(s.done)
 }
 
@@ -326,22 +364,34 @@ func (s *Snapshot) Done() <-chan struct{} {
 	return s.done
 }
 
-// Result returns the outcome. Before Finish it is the zero value, which is not
-// Complete, so an unfinished run can never pass for a successful one.
+// Result returns the outcome. Read it once the informers have stopped: objects
+// that arrive between Finish and that moment are written too, and a failure
+// there still counts. A run that did not reach Finish is never Complete.
 func (s *Snapshot) Result() SnapshotResult {
+	if s == nil {
+		return SnapshotResult{}
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.result
+	result := s.result
+	for name, entry := range s.entries {
+		if entry.writeFailed || entry.writing > 0 {
+			result.WriteFailed = append(result.WriteFailed, name)
+		}
+	}
+	slices.Sort(result.WriteFailed)
+	result.Complete = result.Complete && len(result.WriteFailed) == 0
+	return result
 }
 
-func (s *Snapshot) resultLocked() SnapshotResult {
+// loadResultLocked returns the result without the write failures, which can
+// still happen until the informers have stopped.
+func (s *Snapshot) loadResultLocked() SnapshotResult {
 	result := SnapshotResult{Err: s.err, Missing: s.missingRequestsLocked()}
 	s.sortEntriesLocked(&result)
-	for _, names := range [][]string{result.Missing, result.WriteFailed, result.Skipped} {
-		slices.Sort(names)
-	}
-	result.Complete = s.err == nil && result.Loaded > 0 &&
-		len(result.Missing) == 0 && len(result.WriteFailed) == 0
+	slices.Sort(result.Missing)
+	slices.Sort(result.Skipped)
+	result.Complete = s.err == nil && result.Loaded > 0 && len(result.Missing) == 0
 	if !result.Complete {
 		result.Cause = s.ctx.Err()
 	}
@@ -351,9 +401,6 @@ func (s *Snapshot) resultLocked() SnapshotResult {
 // sortEntriesLocked files every resource under the outcome it had.
 func (s *Snapshot) sortEntriesLocked(result *SnapshotResult) {
 	for name, entry := range s.entries {
-		if entry.writeFailed {
-			result.WriteFailed = append(result.WriteFailed, name)
-		}
 		switch {
 		case entry.loaded():
 			result.Loaded++

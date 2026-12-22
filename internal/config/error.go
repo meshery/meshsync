@@ -12,7 +12,7 @@ const (
 	ErrConflictingWatchListCode = "1028"
 	ErrInvalidTierConfigCode    = "1029"
 	ErrNilDynamicClientCode     = "1039"
-	ErrInvalidExitAfterSyncCode = "replace_me"
+	ErrInvalidExitAfterSyncCode = "meshsync-1042"
 )
 
 func ErrInitConfig(err error) error {

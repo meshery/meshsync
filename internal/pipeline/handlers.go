@@ -133,13 +133,10 @@ func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype b
 
 	k8sResource := model.ParseList(*obj, evtype, ri.clusterID)
 
-	if err := ri.emit(
-		model.NewKubernetesDiscoveredResource(k8sResource, ri.clusterID),
-		evtype,
-		config,
-	); err != nil {
+	if err := ri.snapshot.write(config.Name, func() error {
+		return ri.emit(model.NewKubernetesDiscoveredResource(k8sResource, ri.clusterID), evtype, config)
+	}); err != nil {
 		ri.logError(ErrWriteOutput(config.Name, err))
-		ri.snapshot.recordWriteFailure(config.Name)
 		return err
 	}
 
