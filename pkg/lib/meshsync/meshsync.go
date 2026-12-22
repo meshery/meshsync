@@ -51,6 +51,9 @@ func runWithPlatformRegistry(
 			setOptions(&options)
 		}
 	}
+	if options.Context == nil {
+		options.Context = context.Background()
+	}
 	if !slices.Contains(AllowedOutputModes, options.OutputMode) {
 		return fmt.Errorf(
 			"unsupported output mode \"%s\", supported list is [%s]",
@@ -323,9 +326,9 @@ func runWithPlatformRegistry(
 
 // waitForShutdown blocks until stopAfter elapses (when > -1), an OS signal
 // arrives on osCh, ctx is canceled, or watchDone closes (early Watch exit).
-// It reports true only when watchDone fired first.
-// Using time.NewTimer with defer Stop avoids leaking a timer or helper
-// goroutine when shutdown is triggered early.
+// A nil ctx is accepted and simply never fires. It reports true only when
+// watchDone fired first. Using time.NewTimer with defer Stop avoids leaking a
+// timer or helper goroutine when shutdown is triggered early.
 func waitForShutdown(
 	ctx context.Context,
 	osCh <-chan os.Signal,
@@ -339,12 +342,16 @@ func waitForShutdown(
 		defer stopTimer.Stop()
 		timeoutCh = stopTimer.C
 	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 
 	select {
 	case <-timeoutCh:
 		logDebugf(log, "meshsync: stopping after %s", stopAfter)
 	case <-osCh:
-	case <-ctx.Done():
+	case <-ctxDone:
 		logDebug(log, "meshsync: cancellation signal received from client code")
 	case <-watchDone:
 		logDebug(log, "meshsync: discoverer watch exited; initiating shutdown")
