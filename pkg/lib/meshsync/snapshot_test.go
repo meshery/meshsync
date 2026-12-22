@@ -176,6 +176,28 @@ func TestRunWithoutExitAfterSyncKeepsRunning(t *testing.T) {
 	assert.GreaterOrEqual(t, time.Since(start), stopAfter)
 }
 
+// RBAC refuses a request for a type before the API server notices that the type
+// does not exist. Availability comes from the discovery API, so a built-in type
+// the cluster does not have is skipped even without permission to read it.
+func TestRunExitAfterSyncSkipsUnavailableDefaultWithoutPermission(t *testing.T) {
+	var customResourceRequests atomic.Int32
+	kubeAPI := snapshotKubeAPIHandler(http.StatusOK)
+	kubeConfig := serveKubeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch path.Base(r.URL.Path) {
+		case "grafanas", "prometheuses":
+			customResourceRequests.Add(1)
+			writeStatus(w, http.StatusForbidden, "Forbidden")
+		default:
+			kubeAPI(w, r)
+		}
+	})
+
+	documents, err := runSnapshot(t, kubeConfig)
+	require.NoError(t, err)
+	assert.Equal(t, testPodCount, documents)
+	assert.Zero(t, customResourceRequests.Load(), "a type the cluster does not serve must not be requested")
+}
+
 // The CRD watch can restart discovery halfway through a snapshot, so one-shot
 // mode must not start it even when the cluster has a MeshSync custom resource.
 func TestRunExitAfterSyncDoesNotWatchCRDs(t *testing.T) {

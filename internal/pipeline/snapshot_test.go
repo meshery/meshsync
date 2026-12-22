@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +22,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 )
 
@@ -207,6 +211,37 @@ func TestSnapshot_Results(t *testing.T) {
 			assert.Equal(t, tt.want, tt.run.run(t))
 		})
 	}
+}
+
+// The batch group exists and serves jobs, but not the singular "job" that
+// default_config.go names, so job.v1.batch is not served.
+func TestSnapshot_GroupIsServedButResourceIsNot(t *testing.T) {
+	const jobName = "job.v1.batch"
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		resource := map[string]string{
+			"/apis/batch/v1":                     "jobs",
+			"/apis/" + testPipelineGroup + "/v1": "widgets",
+		}[r.URL.Path]
+		if resource == "" {
+			t.Errorf("unexpected request to %s, want discovery requests only", r.URL.Path)
+		}
+		_, _ = fmt.Fprintf(w, `{"kind":"APIResourceList","apiVersion":"v1","resources":[{"name":%q}]}`, resource)
+	}))
+	defer srv.Close()
+	client, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	require.NoError(t, err)
+	lookup := NewResourceLookup(client.Discovery().RESTClient())
+	configs := []string{widgetsName, jobName}
+
+	t.Run("skipped as a default", func(t *testing.T) {
+		result := snapshotRun{configs: configs, served: lookup}.run(t)
+		assert.Equal(t, SnapshotResult{Complete: true, Loaded: 1, Skipped: []string{jobName}}, result)
+	})
+	t.Run("missing when requested", func(t *testing.T) {
+		result := snapshotRun{configs: configs, served: lookup, requested: []string{widgetArg, "job"}}.run(t)
+		assert.Equal(t, SnapshotResult{Loaded: 1, Missing: []string{jobName}}, result)
+	})
 }
 
 func TestSnapshot_ForbiddenResourceTimesOut(t *testing.T) {
