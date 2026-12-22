@@ -51,6 +51,9 @@ func runWithPlatformRegistry(
 			setOptions(&options)
 		}
 	}
+	if options.Context == nil {
+		options.Context = context.Background()
+	}
 	if !slices.Contains(AllowedOutputModes, options.OutputMode) {
 		return fmt.Errorf(
 			"unsupported output mode \"%s\", supported list is [%s]",
@@ -339,12 +342,16 @@ func waitForShutdown(
 		defer stopTimer.Stop()
 		timeoutCh = stopTimer.C
 	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
 
 	select {
 	case <-timeoutCh:
 		logDebugf(log, "meshsync: stopping after %s", stopAfter)
 	case <-osCh:
-	case <-ctx.Done():
+	case <-ctxDone:
 		logDebug(log, "meshsync: cancellation signal received from client code")
 	case <-watchDone:
 		logDebug(log, "meshsync: discoverer watch exited; initiating shutdown")
