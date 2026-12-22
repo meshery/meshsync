@@ -697,7 +697,7 @@ func TestTier3_RespectsBlackListAtStartup(t *testing.T) {
 		rec := newTier3TestRecorder()
 		h := &Handler{
 			Config:        cfgHandler,
-			BlackList:     []string{testIstioVSName},
+			BlackList:     []string{" " + testIstioVSName + " "},
 			tier3Managers: make(map[string]*tier3Pipeline),
 			tier3Starter:  rec.start,
 		}

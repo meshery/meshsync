@@ -378,7 +378,7 @@ func scopedTier3Configs(d infra.DetectedInfra, all map[string]config.PipelineCon
 	local := all[config.LocalResourceKey]
 	entries := make(config.PipelineConfigs, 0, len(raw))
 	for _, entry := range raw {
-		if global.Contains(entry.Name) || local.Contains(entry.Name) || slices.Contains(blackList, entry.Name) {
+		if global.Contains(entry.Name) || local.Contains(entry.Name) || slices.ContainsFunc(blackList, func(c string) bool { return strings.TrimSpace(c) == entry.Name }) {
 			continue
 		}
 		entries = append(entries, entry)
