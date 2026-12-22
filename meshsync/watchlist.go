@@ -15,7 +15,6 @@
 package meshsync
 
 import (
-	"context"
 	"maps"
 	"slices"
 
@@ -45,7 +44,7 @@ func (h *Handler) WatchMeshsyncCR() {
 }
 
 func (h *Handler) watchMeshsyncCRIteration() error {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := h.stopContext()
 	defer cancel()
 
 	if h.kubeClient == nil || h.kubeClient.DynamicKubeClient == nil {
@@ -158,7 +157,7 @@ func (h *Handler) applyWatchList(newCfg *config.MeshsyncConfig) (changed bool, e
 		if global.Contains(name) || slices.Contains(newCfg.BlackList, name) {
 			continue
 		}
-		global = global.Add(crdPipelineConfig(name))
+		global = global.Add(crdPipelineConfigFor(newCfg, name))
 	}
 	if len(global) > 0 {
 		resources[config.GlobalResourceKey] = global
@@ -181,13 +180,13 @@ func (h *Handler) rememberCRDLocked(name string) {
 	h.knownCRDs[name] = struct{}{}
 }
 
-// crdPipelineConfig is the pipeline registered for a CRD discovered at runtime.
-func crdPipelineConfig(name string) config.PipelineConfig {
+// crdPipelineConfigFor is the pipeline registered for a CRD discovered at
+// runtime, preserving explicit whitelist Events from watchList when present
+// and falling back to config.DefaultEvents otherwise.
+func crdPipelineConfigFor(watchList *config.MeshsyncConfig, name string) config.PipelineConfig {
 	return config.PipelineConfig{
 		Name:      name,
 		PublishTo: config.DefaultPublishingSubject,
-		// Dynamically discovered CRD pipelines watch the canonical default
-		// event set; keep them sourced from one place to avoid drift.
-		Events: config.DefaultEvents,
+		Events:    watchList.PipelineEventsFor(name),
 	}
 }

@@ -2,13 +2,18 @@ package config
 
 // test for empty blacklist/whitelist
 import (
+	"context"
 	"reflect"
 	"testing"
 
 	"github.com/meshery/meshkit/broker"
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	"golang.org/x/exp/slices"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 )
 
 var (
@@ -201,4 +206,275 @@ func TestDefaultPipelinesCarryDefaultEvents(t *testing.T) {
 	if !sawPipeline {
 		t.Fatal("expected default Pipelines to be non-empty")
 	}
+}
+
+const testCustomCRD = "widgets.v1.example.com"
+
+func pipelineByName(pipelines PipelineConfigs, name string) (PipelineConfig, bool) {
+	for _, p := range pipelines {
+		if p.Name == name {
+			return p, true
+		}
+	}
+	return PipelineConfig{}, false
+}
+
+func countPipelinesNamed(pipelines PipelineConfigs, name string) int {
+	n := 0
+	for _, p := range pipelines {
+		if p.Name == name {
+			n++
+		}
+	}
+	return n
+}
+
+func assertPipelineMatches(t *testing.T, pipelines PipelineConfigs, name string, wantEvents []string) {
+	t.Helper()
+	p, ok := pipelineByName(pipelines, name)
+	if !ok {
+		t.Fatalf("pipeline %s missing from %+v", name, pipelines)
+	}
+	if p.PublishTo != DefaultPublishingSubject {
+		t.Fatalf("pipeline %s PublishTo = %q, want %q", name, p.PublishTo, DefaultPublishingSubject)
+	}
+	if !reflect.DeepEqual(p.Events, wantEvents) {
+		t.Fatalf("pipeline %s Events = %v, want %v", name, p.Events, wantEvents)
+	}
+}
+
+// TestWhiteListIncludesCustomCRDs verifies that custom CRDs absent from
+// default_config.go are kept under GlobalResourceKey, trimmed, deduplicated, and
+// guarded against malformed resource names.
+func TestWhiteListIncludesCustomCRDs(t *testing.T) {
+	const trimmedCRD = "certificates.v1.cert-manager.io"
+
+	var invalidEntries []string
+	prevReporter := invalidWhitelistReporter
+	invalidWhitelistReporter = func(raw string) {
+		invalidEntries = append(invalidEntries, raw)
+	}
+	t.Cleanup(func() { invalidWhitelistReporter = prevReporter })
+
+	cfg, err := PopulateConfigsFromMap(map[string]string{
+		testWhitelistKey: `[{"Resource":"pods.v1.","Events":["ADDED"]},{"Resource":"widgets.v1.example.com","Events":["ADDED"]},{"Resource":"widgets.v1.example.com","Events":["DELETED"]},{"Resource":" certificates.v1.cert-manager.io ","Events":["MODIFIED"]},{"Resource":"not-a-gvr"},{"Resource":"bad..group"},{"Resource":""}]`,
+	})
+	if err != nil {
+		t.Fatalf("PopulateConfigsFromMap returned unexpected error: %v", err)
+	}
+
+	if len(cfg.Pipelines[LocalResourceKey]) != 1 {
+		t.Fatalf("local pipelines = %+v, want 1 entry", cfg.Pipelines[LocalResourceKey])
+	}
+	assertPipelineMatches(t, cfg.Pipelines[LocalResourceKey], testPodsPipeline, []string{string(broker.Add)})
+
+	globals := cfg.Pipelines[GlobalResourceKey]
+	if len(globals) != 2 || countPipelinesNamed(globals, testCustomCRD) != 1 {
+		t.Fatalf("global pipelines = %+v, want 2 deduplicated custom CRD entries", globals)
+	}
+	assertPipelineMatches(t, globals, testCustomCRD, []string{string(broker.Add)})
+	assertPipelineMatches(t, globals, trimmedCRD, []string{string(broker.Update)})
+
+	if !reflect.DeepEqual(invalidEntries, []string{"not-a-gvr", "bad..group", ""}) {
+		t.Fatalf("reported invalid whitelist entries = %v, want [not-a-gvr bad..group ]", invalidEntries)
+	}
+}
+
+// TestLocalMeshsyncConfigIncludesOperatorCRDs verifies GetMeshsyncCRDConfigsLocal
+// retains the Grafana and Prometheus CRDs listed in LocalMeshsyncConfig.
+func TestLocalMeshsyncConfigIncludesOperatorCRDs(t *testing.T) {
+	localCfg, err := GetMeshsyncCRDConfigsLocal()
+	if err != nil {
+		t.Fatalf("GetMeshsyncCRDConfigsLocal returned unexpected error: %v", err)
+	}
+	for _, crd := range []string{
+		"grafanas.v1beta1.grafana.integreatly.org",
+		"prometheuses.v1.monitoring.coreos.com",
+	} {
+		assertPipelineMatches(t, localCfg.Pipelines[GlobalResourceKey], crd, DefaultEvents)
+	}
+}
+
+// TestWhiteListEmptyEventsFallBackToDefaultEvents checks that whitelist entries
+// omitting Events or providing an empty slice inherit DefaultEvents (like
+// blacklist entries), while explicit non-empty Events remain untouched.
+func TestWhiteListEmptyEventsFallBackToDefaultEvents(t *testing.T) {
+	const servicesPipeline = "services.v1."
+
+	cfg, err := PopulateConfigsFromMap(map[string]string{
+		testWhitelistKey: `[{"Resource":"pods.v1."},{"Resource":"namespaces.v1.","Events":[]},{"Resource":"widgets.v1.example.com"},{"Resource":"services.v1.","Events":["ADDED"]}]`,
+	})
+	if err != nil {
+		t.Fatalf("PopulateConfigsFromMap returned unexpected error: %v", err)
+	}
+
+	expectedDefaults := []struct {
+		bucket string
+		name   string
+	}{
+		{bucket: LocalResourceKey, name: testPodsPipeline},
+		{bucket: GlobalResourceKey, name: testNamespacesPipeline},
+		{bucket: GlobalResourceKey, name: testCustomCRD},
+	}
+	for _, tc := range expectedDefaults {
+		assertPipelineMatches(t, cfg.Pipelines[tc.bucket], tc.name, DefaultEvents)
+	}
+
+	assertPipelineMatches(t, cfg.Pipelines[LocalResourceKey], servicesPipeline, []string{string(broker.Add)})
+
+	var nilCfg *MeshsyncConfig
+	if got := nilCfg.PipelineEventsFor(testCustomCRD); !reflect.DeepEqual(got, DefaultEvents) {
+		t.Fatalf("nilCfg.PipelineEventsFor = %v, want %v", got, DefaultEvents)
+	}
+}
+
+// TestWhiteListEventsDoNotAliasBackingSlices ensures modifying or appending to
+// Events on resolved pipeline configs cannot mutate DefaultEvents or the source
+// MeshsyncConfig whitelist slice.
+func TestWhiteListEventsDoNotAliasBackingSlices(t *testing.T) {
+	const mutated = "MUTATED"
+	const extra = "EXTRA"
+	defaultSnapshot := slices.Clone(DefaultEvents)
+
+	explicit := make([]string, 1, 4)
+	explicit[0] = string(broker.Add)
+	cfg := &MeshsyncConfig{
+		WhiteList: []ResourceConfig{
+			{Resource: testCustomCRD},
+			{Resource: testPodsPipeline, Events: explicit},
+		},
+	}
+	populatePipelinesFromWhiteList(cfg)
+
+	fallbackEvents := cfg.PipelineEventsFor(testCustomCRD)
+	fallbackEvents[0] = mutated
+	fallbackEvents = append(fallbackEvents, extra)
+	cfg.Pipelines[GlobalResourceKey][0].Events[0] = mutated
+
+	var nilCfg *MeshsyncConfig
+	nilCfgEvents := nilCfg.PipelineEventsFor("missing.v1.example.com")
+	nilCfgEvents[0] = mutated
+
+	if fallbackEvents[len(DefaultEvents)] != extra || !reflect.DeepEqual(DefaultEvents, defaultSnapshot) {
+		t.Fatalf("DefaultEvents mutated to %v (fallback=%v), want %v", DefaultEvents, fallbackEvents, defaultSnapshot)
+	}
+
+	podEvents := cfg.PipelineEventsFor(testPodsPipeline)
+	podEvents[0] = mutated
+	podEvents = append(podEvents, extra)
+	cfg.Pipelines[LocalResourceKey][0].Events[0] = mutated
+
+	if got := explicit[:2]; podEvents[1] != extra || got[0] != string(broker.Add) || got[1] != "" {
+		t.Fatalf("source whitelist Events backing array mutated: got=%v podEvents=%v", got, podEvents)
+	}
+}
+
+// TestBlackListTrimsEntriesAndClonesDefaultEvents verifies that blacklist
+// matching ignores surrounding whitespace (matching whitelist handling) and
+// that each resolved pipeline config gets its own clone of DefaultEvents.
+func TestBlackListTrimsEntriesAndClonesDefaultEvents(t *testing.T) {
+	defaultSnapshot := slices.Clone(DefaultEvents)
+
+	cfg, err := PopulateConfigsFromMap(map[string]string{
+		testBlacklistKey: `[" namespaces.v1. ", "  pods.v1.  "]`,
+	})
+	if err != nil {
+		t.Fatalf("PopulateConfigsFromMap returned unexpected error: %v", err)
+	}
+
+	if _, found := pipelineByName(cfg.Pipelines[GlobalResourceKey], testNamespacesPipeline); found {
+		t.Fatalf("trimmed blacklist entry failed to exclude %s", testNamespacesPipeline)
+	}
+	if _, found := pipelineByName(cfg.Pipelines[LocalResourceKey], testPodsPipeline); found {
+		t.Fatalf("trimmed blacklist entry failed to exclude %s", testPodsPipeline)
+	}
+
+	if len(cfg.Pipelines[LocalResourceKey]) < 2 {
+		t.Fatal("expected at least two remaining local pipelines after blacklist filtering")
+	}
+	cfg.Pipelines[LocalResourceKey][0].Events[0] = "MUTATED"
+	if !reflect.DeepEqual(DefaultEvents, defaultSnapshot) {
+		t.Fatalf("DefaultEvents mutated to %v, want %v", DefaultEvents, defaultSnapshot)
+	}
+	if !reflect.DeepEqual(cfg.Pipelines[LocalResourceKey][1].Events, defaultSnapshot) {
+		t.Fatalf("second pipeline Events mutated to %v, want %v", cfg.Pipelines[LocalResourceKey][1].Events, defaultSnapshot)
+	}
+}
+
+func TestGetMeshsyncCRDNilClient(t *testing.T) {
+	var typedNil *dynamicfake.FakeDynamicClient
+	for _, tc := range []struct {
+		name    string
+		client  *dynamicfake.FakeDynamicClient
+		untyped bool
+	}{
+		{name: "untyped nil", untyped: true},
+		{name: "typed nil", client: typedNil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			var crd interface{}
+			if tc.untyped {
+				crd, err = GetMeshsyncCRD(nil)
+			} else {
+				crd, err = GetMeshsyncCRD(tc.client)
+			}
+			if crd != (*unstructured.Unstructured)(nil) {
+				t.Fatalf("expected nil CRD, got %v", crd)
+			}
+			if got := meshkiterrors.GetCode(err); got != ErrNilDynamicClientCode {
+				t.Fatalf("error code = %q, want %q (err=%v)", got, ErrNilDynamicClientCode, err)
+			}
+		})
+	}
+
+	t.Run("GetMeshsyncCRDConfigs nil client", func(t *testing.T) {
+		cfg, err := GetMeshsyncCRDConfigs(nil)
+		if cfg != nil {
+			t.Fatalf("expected nil config, got %v", cfg)
+		}
+		if got := meshkiterrors.GetCode(err); got != ErrInitConfigCode {
+			t.Fatalf("error code = %q, want %q (err=%v)", got, ErrInitConfigCode, err)
+		}
+	})
+}
+
+func TestWatchMeshsyncCRNilClientAndContext(t *testing.T) {
+	var typedNil *dynamicfake.FakeDynamicClient
+	for _, tc := range []struct {
+		name    string
+		client  *dynamicfake.FakeDynamicClient
+		untyped bool
+	}{
+		{name: "untyped nil", untyped: true},
+		{name: "typed nil", client: typedNil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var err error
+			var w interface{}
+			if tc.untyped {
+				w, err = WatchMeshsyncCR(context.Background(), nil)
+			} else {
+				w, err = WatchMeshsyncCR(context.Background(), tc.client)
+			}
+			if w != nil {
+				t.Fatalf("expected nil watcher, got %v", w)
+			}
+			if got := meshkiterrors.GetCode(err); got != ErrNilDynamicClientCode {
+				t.Fatalf("error code = %q, want %q (err=%v)", got, ErrNilDynamicClientCode, err)
+			}
+		})
+	}
+
+	t.Run("nil context falls back to background", func(t *testing.T) {
+		client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+		w, err := WatchMeshsyncCR(nil, client) //nolint:staticcheck // intentionally testing nil ctx guard
+		if err != nil {
+			t.Fatalf("unexpected error with nil ctx and valid client: %v", err)
+		}
+		if w == nil {
+			t.Fatal("expected non-nil watcher")
+		}
+		w.Stop()
+	})
 }

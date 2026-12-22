@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/meshery/meshkit/broker"
 	configprovider "github.com/meshery/meshkit/config/provider"
 	meshkiterrors "github.com/meshery/meshkit/errors"
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
@@ -40,7 +41,7 @@ func meshsyncCRObject(whitelist, blacklist, status string) *unstructured.Unstruc
 	obj := map[string]interface{}{
 		k8sKeyAPIVersion: "meshery.io/v1alpha1",
 		k8sKeyKind:       "MeshSync",
-		"metadata":       map[string]interface{}{k8sKeyName: "meshery-meshsync", "namespace": "meshery"},
+		k8sKeyMetadata:   map[string]interface{}{k8sKeyName: "meshery-meshsync", k8sKeyNamespace: "meshery"},
 		"spec": map[string]interface{}{
 			"watch-list": map[string]interface{}{
 				"data": map[string]interface{}{
@@ -96,9 +97,6 @@ func newWatchListTestHandler(t *testing.T, startup *config.MeshsyncConfig) *Hand
 	if err := cfg.SetObject(config.ResourcesKey, seed); err != nil {
 		t.Fatalf("failed to seed resources: %v", err)
 	}
-	// A non-nil Stop channel makes the resync send block until the test
-	// receives it; with none, ReSyncInformerWithStop drops the signal when the
-	// receiver is not ready yet.
 	stopCh := channels.NewStopChannel()
 	t.Cleanup(func() { close(stopCh) })
 	h := &Handler{
@@ -153,23 +151,13 @@ func assertWatched(t *testing.T, h *Handler, when string, watched, unwatched []s
 // an informer resync, plus the error it returned.
 func crResyncSignaled(t *testing.T, h *Handler, event watch.Event) (bool, error) {
 	t.Helper()
-	var err error
-	done := make(chan struct{})
-	go func() {
-		err = h.handleMeshsyncCREvent(event)
-		close(done)
-	}()
-
+	err := h.handleMeshsyncCREvent(event)
 	resyncCh := h.channelPool[channels.ReSync].(channels.ReSyncChannel)
 	select {
 	case <-resyncCh:
-		<-done
 		return true, err
-	case <-done:
+	default:
 		return false, err
-	case <-time.After(2 * time.Second):
-		t.Fatal("handleMeshsyncCREvent did not complete in time")
-		return false, nil
 	}
 }
 
@@ -434,4 +422,53 @@ func TestStartDiscoveryClearsStoresWhenNothingIsWatched(t *testing.T) {
 	if len(h.stores) != 0 {
 		t.Errorf("stores = %v, want none after a discovery run with no informers", h.stores)
 	}
+}
+
+func assertGlobalPipelineEvents(t *testing.T, got config.PipelineConfigs, want map[string][]string) {
+	t.Helper()
+	if len(got) != len(want) {
+		t.Fatalf("global pipelines = %+v, want %d entries", got, len(want))
+	}
+	for _, p := range got {
+		wantEvents, ok := want[p.Name]
+		if !ok {
+			t.Fatalf("unexpected pipeline %q in %+v", p.Name, got)
+		}
+		if !slices.Equal(p.Events, wantEvents) {
+			t.Errorf("pipeline %s Events = %v, want %v", p.Name, p.Events, wantEvents)
+		}
+	}
+}
+
+// TestUpdatePipelineConfigPreservesWhitelistEvents checks that when a
+// whitelisted CRD is deleted and recreated at runtime, WatchCRDs restores its
+// explicit whitelist Events rather than falling back to DefaultEvents, while
+// omitted-Events and unlisted CRDs still use DefaultEvents.
+func TestUpdatePipelineConfigPreservesWhitelistEvents(t *testing.T) {
+	issuerGVR := &schema.GroupVersionResource{Group: testCRDGroup, Version: testCRDVersion, Resource: "issuers"}
+	widgetGVR := &schema.GroupVersionResource{Group: "example.com", Version: "v1", Resource: "widgets"}
+
+	h := newWatchListTestHandler(t, parseCR(t, meshsyncCRObject(
+		fmt.Sprintf(`[{"Resource":" %s ","Events":["MODIFIED"]},{"Resource":%q}]`, testCRDPipeline, testIssuerPipeline),
+		"",
+		"",
+	)))
+
+	for _, gvr := range []*schema.GroupVersionResource{testCRDGVR(), issuerGVR} {
+		if changed, err := h.updatePipelineConfig(watch.Deleted, gvr); err != nil || !changed {
+			t.Fatalf("Deleted %s: changed=%v err=%v, want true, nil", gvr.Resource, changed, err)
+		}
+	}
+
+	for _, gvr := range []*schema.GroupVersionResource{testCRDGVR(), issuerGVR, widgetGVR} {
+		if _, err := h.updatePipelineConfig(watch.Added, gvr); err != nil {
+			t.Fatalf("Added %s: %v", gvr.Resource, err)
+		}
+	}
+
+	assertGlobalPipelineEvents(t, globalPipelines(t, h), map[string][]string{
+		testCRDPipeline:          {string(broker.Update)},
+		testIssuerPipeline:       config.DefaultEvents,
+		"widgets.v1.example.com": config.DefaultEvents,
+	})
 }

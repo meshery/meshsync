@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/internal/pipeline"
@@ -39,6 +40,30 @@ func (p *tier3Pipeline) stop() {
 	p.stopOnce.Do(func() {
 		close(p.stopCh)
 	})
+}
+
+// setTier3Stores saves synced Tier-3 informer stores for infraName under storesMu (keep lock order tier3Mu --> storesMu)
+func (h *Handler) setTier3Stores(infraName string, stores map[string]cache.Store) {
+	h.storesMu.Lock()
+	defer h.storesMu.Unlock()
+	if h.tier3Stores == nil {
+		h.tier3Stores = make(map[string]map[string]cache.Store)
+	}
+	h.tier3Stores[infraName] = stores
+}
+
+// deleteTier3Stores removes Tier-3 informer stores for infraName under storesMu (keep lock order tier3Mu --> storesMu)
+func (h *Handler) deleteTier3Stores(infraName string) {
+	h.storesMu.Lock()
+	defer h.storesMu.Unlock()
+	delete(h.tier3Stores, infraName)
+}
+
+// clearTier3Stores removes Tier-3 informer stores under storesMu during teardown (keep lock order tier3Mu --> storesMu)
+func (h *Handler) clearTier3Stores() {
+	h.storesMu.Lock()
+	defer h.storesMu.Unlock()
+	h.tier3Stores = nil
 }
 
 // loadDiscoveryConfig returns the active DiscoveryConfig if tier-config was
@@ -81,18 +106,26 @@ func (h *Handler) infraSignatures() []infra.InfraSignature {
 // it tears down any active Tier-3 pipelines and acts as a no-op otherwise.
 func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig, stores map[string]cache.Store) {
 	if discoveryCfg == nil || discoveryCfg.Mode != config.DiscoveryModeTiered {
+		h.reconcileDelegatedInfra(nil)
 		h.ShutdownTier3Pipelines()
 		return
 	}
 
 	detected := infra.Detect(stores, h.infraSignatures())
 	desired := make(map[string]infra.DetectedInfra, len(detected))
+	delegated := make(map[string]infra.DetectedInfra)
 	for _, d := range detected {
-		if d.DelegateToAdapter || !discoveryCfg.IsInfraEnabled(d.Name) {
+		if !discoveryCfg.IsInfraEnabled(d.Name) {
+			continue
+		}
+		if d.DelegateToAdapter {
+			delegated[d.Name] = d
 			continue
 		}
 		desired[d.Name] = d
 	}
+
+	h.reconcileDelegatedInfra(delegated)
 
 	pipelineConfigs, err := h.loadPipelineConfigs()
 	if err != nil {
@@ -110,6 +143,128 @@ func (h *Handler) blackListSnapshot() []string {
 	return blackList
 }
 
+type delegatedBrokerEvent struct {
+	eventType broker.EventType
+	infra     infra.DetectedInfra
+	hasPrev   bool
+	prev      infra.DetectedInfra
+}
+
+func (h *Handler) reconcileDelegatedInfra(delegated map[string]infra.DetectedInfra) {
+	if h.Broker == nil {
+		if len(delegated) > 0 {
+			h.logDebugf("Tier-3 delegated infra publish skipped: broker is nil")
+		}
+		return
+	}
+
+	events := h.computeDelegatedEvents(delegated)
+	for _, ev := range events {
+		if err := h.publishDelegatedInfra(ev.eventType, ev.infra); err != nil {
+			h.rollbackDelegatedInfra(ev)
+		}
+	}
+}
+
+func (h *Handler) computeDelegatedEvents(delegated map[string]infra.DetectedInfra) []delegatedBrokerEvent {
+	h.tier3Mu.Lock()
+	defer h.tier3Mu.Unlock()
+	if h.tier3Delegated == nil {
+		h.tier3Delegated = make(map[string]infra.DetectedInfra)
+	}
+	var events []delegatedBrokerEvent
+	for name, prev := range h.tier3Delegated {
+		if _, keep := delegated[name]; !keep {
+			delete(h.tier3Delegated, name)
+			events = append(events, delegatedBrokerEvent{
+				eventType: broker.Delete,
+				infra:     prev,
+				hasPrev:   true,
+				prev:      prev,
+			})
+		}
+	}
+	for name, cur := range delegated {
+		prev, exists := h.tier3Delegated[name]
+		if exists && equalDetectedInfra(prev, cur) {
+			continue
+		}
+		h.tier3Delegated[name] = cloneDetectedInfra(cur)
+		evType := broker.Add
+		if exists {
+			evType = broker.Update
+		}
+		events = append(events, delegatedBrokerEvent{
+			eventType: evType,
+			infra:     cur,
+			hasPrev:   exists,
+			prev:      prev,
+		})
+	}
+	return events
+}
+
+func (h *Handler) rollbackDelegatedInfra(ev delegatedBrokerEvent) {
+	h.tier3Mu.Lock()
+	defer h.tier3Mu.Unlock()
+	if h.tier3Delegated == nil {
+		return
+	}
+	name := ev.infra.Name
+	cur, exists := h.tier3Delegated[name]
+	if ev.eventType == broker.Delete {
+		if !exists {
+			h.tier3Delegated[name] = cloneDetectedInfra(ev.prev)
+		}
+		return
+	}
+	if !exists || !equalDetectedInfra(cur, ev.infra) {
+		return
+	}
+	if ev.hasPrev {
+		h.tier3Delegated[name] = cloneDetectedInfra(ev.prev)
+	} else {
+		delete(h.tier3Delegated, name)
+	}
+}
+
+func (h *Handler) publishDelegatedInfra(eventType broker.EventType, d infra.DetectedInfra) error {
+	if h.Broker == nil {
+		h.logDebugf("Tier-3 delegated infra publish skipped for %q (%s): broker is nil", d.Name, eventType)
+		return nil
+	}
+	msg := &broker.Message{
+		ObjectType: broker.InfraDetected,
+		EventType:  eventType,
+		Object: &broker.DetectedInfraPayload{
+			Name:          d.Name,
+			MatchedCRDs:   slices.Clone(d.MatchedCRDs),
+			MatchedLabels: slices.Clone(d.MatchedLabelPairs),
+			ClusterID:     h.clusterID,
+		},
+	}
+	if err := h.Broker.Publish(config.DefaultInfraDetectedSubject, msg); err != nil {
+		h.logWarnf("Tier-3 delegated infra publish failed for %q (%s): %v", d.Name, eventType, err)
+		return err
+	}
+	return nil
+}
+
+func cloneDetectedInfra(d infra.DetectedInfra) infra.DetectedInfra {
+	d.MatchedCRDs = slices.Clone(d.MatchedCRDs)
+	d.MatchedLabelPairs = slices.Clone(d.MatchedLabelPairs)
+	return d
+}
+
+func equalDetectedInfra(a, b infra.DetectedInfra) bool {
+	return a.Name == b.Name &&
+		a.MatchedLabels == b.MatchedLabels &&
+		a.Tier3ResourceKey == b.Tier3ResourceKey &&
+		a.DelegateToAdapter == b.DelegateToAdapter &&
+		slices.Equal(a.MatchedCRDs, b.MatchedCRDs) &&
+		slices.Equal(a.MatchedLabelPairs, b.MatchedLabelPairs)
+}
+
 func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra, pipelineConfigs map[string]config.PipelineConfigs, blackList []string) {
 	h.tier3Mu.Lock()
 	if h.tier3Managers == nil {
@@ -121,6 +276,7 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 			h.logDebugf("Stopping Tier-3 pipeline for %q (undetected or disabled)", name)
 			mgr.stop()
 			delete(h.tier3Managers, name)
+			h.deleteTier3Stores(name)
 		}
 	}
 
@@ -136,6 +292,7 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 			h.logDebugf("Restarting Tier-3 pipeline for %q (scoped config changed)", name)
 			mgr.stop()
 			delete(h.tier3Managers, name)
+			h.deleteTier3Stores(name)
 		}
 		if len(scoped) == 0 {
 			h.logDebugf("Skipping Tier-3 pipeline for %q: no scoped pipeline configs for key %q", name, d.Tier3ResourceKey)
@@ -249,7 +406,7 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 	}
 
 	h.logDebugf("Starting Tier-3 pipeline for %q", name)
-	pl := pipeline.New(h.Log, inf, h.emit, pipelineConfigs, stopCh, h.clusterID, h.outputFiltration)
+	pl := pipeline.New(h.Log, inf, h.activeEmit(), pipelineConfigs, stopCh, h.clusterID, h.outputFiltration)
 	result := pl.Run()
 	if result == nil {
 		h.logError(ErrNewPipeline(ErrNilPipelineResult()))
@@ -257,12 +414,45 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 	}
 	if result.Error != nil {
 		h.logError(ErrNewPipeline(result.Error))
+		return
 	}
+
+	h.registerTier3Stores(name, result, stopCh)
+}
+
+func (h *Handler) registerTier3Stores(name string, result *pipeline.Result, stopCh chan struct{}) {
+	stores, ok := result.Data.(map[string]cache.Store)
+	if !ok {
+		h.logWarnf("Tier-3 pipeline for %q returned unexpected result data type %T (expected map[string]cache.Store); snapshot stores not registered", name, result.Data)
+		return
+	}
+	if len(stores) == 0 {
+		h.logWarnf("Tier-3 pipeline for %q returned empty store map; snapshot stores not registered", name)
+		return
+	}
+
+	h.tier3Mu.Lock()
+	defer h.tier3Mu.Unlock()
+
+	select {
+	case <-stopCh:
+		return
+	default:
+	}
+
+	activeMgr, ok := h.tier3Managers[name]
+	if !ok || activeMgr == nil || activeMgr.stopCh != stopCh {
+		return
+	}
+
+	h.setTier3Stores(name, stores)
 }
 
 // ShutdownTier3Pipelines stops every running Tier-3 pipeline, clears the active
-// manager registry, and waits for all Tier-3 goroutines to exit. It is safe to
-// call multiple times.
+// manager registry, and waits for all Tier-3 goroutines to exit. Delegated
+// infra history (tier3Delegated) is preserved across informer-factory restarts
+// so steady-state resyncs do not emit duplicate Add events. It is safe to call
+// multiple times.
 func (h *Handler) ShutdownTier3Pipelines() {
 	h.tier3Mu.Lock()
 	for name, mgr := range h.tier3Managers {
@@ -270,6 +460,7 @@ func (h *Handler) ShutdownTier3Pipelines() {
 		mgr.stop()
 		delete(h.tier3Managers, name)
 	}
+	h.clearTier3Stores()
 	h.tier3Mu.Unlock()
 
 	h.tier3Wg.Wait()

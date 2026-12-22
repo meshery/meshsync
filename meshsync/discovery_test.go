@@ -1,11 +1,13 @@
 package meshsync
 
 import (
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/meshery/meshkit/broker"
 	meshkiterrors "github.com/meshery/meshkit/errors"
+	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -57,7 +59,10 @@ func TestStartDiscoveryNilLogWithEmptyPipelinesDoesNotPanic(t *testing.T) {
 	}
 }
 
-const k8sKeyMetadata = "metadata"
+const (
+	k8sKeyMetadata  = "metadata"
+	k8sKeyNamespace = "namespace"
+)
 
 func TestStartDiscoveryNilLogWithNonEmptyPipelineAndPodEventDoesNotPanic(t *testing.T) {
 	h := newWatchListTestHandler(t, &config.MeshsyncConfig{
@@ -78,8 +83,8 @@ func TestStartDiscoveryNilLogWithNonEmptyPipelineAndPodEventDoesNotPanic(t *test
 			k8sKeyAPIVersion: "v1",
 			k8sKeyKind:       "Pod",
 			k8sKeyMetadata: map[string]interface{}{
-				k8sKeyName:  "nil-log-pod",
-				"namespace": testLogNamespace,
+				k8sKeyName:      "nil-log-pod",
+				k8sKeyNamespace: testLogNamespace,
 			},
 		},
 	}
@@ -98,7 +103,10 @@ func TestStartDiscoveryNilLogWithNonEmptyPipelineAndPodEventDoesNotPanic(t *test
 	})
 
 	pipelineCh := make(chan struct{})
-	defer close(pipelineCh)
+	defer func() {
+		close(pipelineCh)
+		h.ShutdownInformer()
+	}()
 	h.startDiscovery(pipelineCh)
 
 	select {
@@ -108,5 +116,111 @@ func TestStartDiscoveryNilLogWithNonEmptyPipelineAndPodEventDoesNotPanic(t *test
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for Pod ADD event with nil Log")
+	}
+}
+
+func TestEmitFuncWriterNilGuards(t *testing.T) {
+	var nilWriter *emitFuncWriter
+	if got := meshkiterrors.GetCode(nilWriter.Write(model.KubernetesResource{}, broker.Add, config.PipelineConfig{})); got != ErrNilEmitFuncCode {
+		t.Fatalf("nil receiver error code = %q, want %q", got, ErrNilEmitFuncCode)
+	}
+
+	emptyWriter := &emitFuncWriter{}
+	if got := meshkiterrors.GetCode(emptyWriter.Write(model.KubernetesResource{}, broker.Add, config.PipelineConfig{})); got != ErrNilEmitFuncCode {
+		t.Fatalf("nil emit error code = %q, want %q", got, ErrNilEmitFuncCode)
+	}
+}
+
+func TestRunDrainsAndClearsCurrentQueueOnShutdown(t *testing.T) {
+	stopCh := channels.NewStopChannel()
+	resyncCh := channels.NewReSyncChannel()
+
+	var (
+		mu      sync.Mutex
+		emitted []string
+	)
+	started := make(chan struct{})
+	firstEntered := make(chan struct{})
+	releaseFirst := make(chan struct{})
+	var firstOnce sync.Once
+
+	h := &Handler{
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop:   stopCh,
+			channels.ReSync: resyncCh,
+		},
+	}
+
+	h.SetEmitFunc(func(res model.DiscoveredResource, _ broker.EventType, _ config.PipelineConfig) error {
+		firstOnce.Do(func() {
+			close(firstEntered)
+			<-releaseFirst
+		})
+		mu.Lock()
+		emitted = append(emitted, res.ID)
+		mu.Unlock()
+		return nil
+	})
+	h.DiscoveryStarter = func(ch chan struct{}) {
+		emit := h.prepareRunEmit()
+		_ = emit(model.NewKubernetesDiscoveredResource(model.KubernetesResource{
+			ID:        "id-1",
+			Kind:      "Pod",
+			ClusterID: "cluster-1",
+		}, "cluster-1"), broker.Add, config.PipelineConfig{PublishTo: "meshery.meshsync.core"})
+		_ = emit(model.NewKubernetesDiscoveredResource(model.KubernetesResource{
+			ID:        "id-2",
+			Kind:      "Service",
+			ClusterID: "cluster-1",
+		}, "cluster-1"), broker.Add, config.PipelineConfig{PublishTo: "meshery.meshsync.core"})
+		close(started)
+		<-ch
+	}
+
+	runDone := make(chan struct{})
+	go func() {
+		defer close(runDone)
+		h.Run()
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		close(releaseFirst)
+		stopCh.Stop()
+		t.Fatal("timed out waiting for DiscoveryStarter")
+	}
+	select {
+	case <-firstEntered:
+	case <-time.After(3 * time.Second):
+		close(releaseFirst)
+		stopCh.Stop()
+		t.Fatal("timed out waiting for QueuingWriter worker to start")
+	}
+
+	// Trigger shutdown while pod-1 is still blocked in the worker so Run() must
+	// drain pod-1 and pod-2 before returning.
+	stopCh.Stop()
+	close(releaseFirst)
+
+	select {
+	case <-runDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Handler.Run did not drain queue and exit in time")
+	}
+
+	h.lifecycleMu.Lock()
+	q := h.currentQueue
+	e := h.currentEmit
+	h.lifecycleMu.Unlock()
+	if q != nil || e != nil {
+		t.Fatalf("expected currentQueue and currentEmit to be nil after Run exit, got queue=%v emit=%v", q, e)
+	}
+
+	mu.Lock()
+	gotCount := len(emitted)
+	mu.Unlock()
+	if gotCount != 2 {
+		t.Fatalf("emitted count = %d, want 2 (%v)", gotCount, emitted)
 	}
 }

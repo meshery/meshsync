@@ -6,7 +6,6 @@ import (
 	"github.com/meshery/meshkit/logger"
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
-	"github.com/myntra/pipeline"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 )
 
@@ -20,51 +19,21 @@ func New(
 	stopChan chan struct{},
 	clusterID string,
 	outputFiltration internalconfig.OutputFiltrationContainer,
-) *pipeline.Pipeline {
+) *Pipeline {
 	// Stages are built fresh on every call. New runs once per discovery and again
-	// on each resync, so the stages must not be shared package-level state: reusing
-	// them would accumulate steps from prior runs that hold shut-down informer
-	// factories and closed stop channels.
+	// on each resync, so stages/steps never retain shut-down informer factories
+	// or closed stop channels across runs, and Run executes entirely per-instance
+	// without shared global state.
+	gdstage := newRegisterStage(internalconfig.GlobalResourceKey, log, informer, plConfigs[internalconfig.GlobalResourceKey], emit, clusterID, outputFiltration)
+	ldstage := newRegisterStage(internalconfig.LocalResourceKey, log, informer, plConfigs[internalconfig.LocalResourceKey], emit, clusterID, outputFiltration)
 
-	// Global discovery
-	gdstage := &pipeline.Stage{
-		Name:       internalconfig.GlobalResourceKey,
-		Concurrent: false,
-		Steps:      []pipeline.Step{},
+	strtInfmrs := &Stage{
+		Name:  "StartInformers",
+		Steps: []Step{},
 	}
-	for _, config := range plConfigs[gdstage.Name] {
-		if shouldFilterOutByName(config.Name, outputFiltration.ResourceSet) {
-			// do not register informer for this config
-			continue
-		}
-		gdstage.AddStep(newRegisterInformerStep(log, informer, config, emit, clusterID, outputFiltration)) // Register the informers for different resources
-	}
+	strtInfmrs.AddStep(newStartInformersStep(stopChan, log, informer))
 
-	// Local discovery
-	ldstage := &pipeline.Stage{
-		Name:       internalconfig.LocalResourceKey,
-		Concurrent: false,
-		Steps:      []pipeline.Step{},
-	}
-	for _, config := range plConfigs[ldstage.Name] {
-		if shouldFilterOutByName(config.Name, outputFiltration.ResourceSet) {
-			// do not register informer for this config
-			continue
-		}
-
-		ldstage.AddStep(newRegisterInformerStep(log, informer, config, emit, clusterID, outputFiltration)) // Register the informers for different resources
-	}
-
-	// Start informers
-	strtInfmrs := &pipeline.Stage{
-		Name:       "StartInformers",
-		Concurrent: false,
-		Steps:      []pipeline.Step{},
-	}
-	strtInfmrs.AddStep(newStartInformersStep(stopChan, log, informer)) // Start the registered informers
-
-	// Create Pipeline
-	clusterPipeline := pipeline.New(Name, 1000)
+	clusterPipeline := &Pipeline{Name: Name}
 	if len(gdstage.Steps) > 0 {
 		clusterPipeline.AddStage(gdstage)
 	}
@@ -74,6 +43,28 @@ func New(
 	clusterPipeline.AddStage(strtInfmrs)
 
 	return clusterPipeline
+}
+
+func newRegisterStage(
+	stageName string,
+	log logger.Handler,
+	informer dynamicinformer.DynamicSharedInformerFactory,
+	configs internalconfig.PipelineConfigs,
+	emit discovery.EmitFunc,
+	clusterID string,
+	outputFiltration internalconfig.OutputFiltrationContainer,
+) *Stage {
+	stage := &Stage{
+		Name:  stageName,
+		Steps: []Step{},
+	}
+	for _, cfg := range configs {
+		if shouldFilterOutByName(cfg.Name, outputFiltration.ResourceSet) {
+			continue
+		}
+		stage.AddStep(newRegisterInformerStep(log, informer, cfg, emit, clusterID, outputFiltration))
+	}
+	return stage
 }
 
 func shouldFilterOutByName(name string, resourcesSet internalconfig.OutputResourceSet) bool {

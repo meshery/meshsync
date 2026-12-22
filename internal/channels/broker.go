@@ -19,7 +19,7 @@ func NewBrokerSubscribeChannel() BrokerSubscribeChannel {
 type BrokerSubscribeChannel chan *broker.Message
 
 func (ch BrokerSubscribeChannel) Stop() {
-	<-ch
+	drainStructOrSignal(ch)
 }
 
 func NewBrokerPublishChannel() BrokerPublishChannel {
@@ -29,5 +29,5 @@ func NewBrokerPublishChannel() BrokerPublishChannel {
 type BrokerPublishChannel chan *BrokerPublishPayload
 
 func (ch BrokerPublishChannel) Stop() {
-	<-ch
+	drainStructOrSignal(ch)
 }

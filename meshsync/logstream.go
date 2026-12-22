@@ -26,15 +26,9 @@ func (h *Handler) processLogRequest(obj interface{}, cfg config.ListenerConfig) 
 	for _, req := range reqs {
 		id := logSessionID(req)
 		if bool(req.Stop) {
-			// Stop request: signal the running stream, if any, to close.
-			// Non-blocking: the stream may already be closing and no longer
-			// receiving, so a plain send could freeze this loop.
-			if ch, ok := h.getSession(id); ok {
-				select {
-				case ch <- struct{}{}:
-				default:
-				}
-			}
+			// Stop request: close the session's broadcast channel, if any, so
+			// both an in-flight Stream(ctx) and awaitLogStreamStop wake up.
+			h.stopSession(id)
 			continue
 		}
 		if _, created := h.addSession(id); created {
@@ -63,7 +57,12 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 		return
 	}
 
-	ctx, cancel := h.stopContext()
+	sessionCh, ok := h.getSession(id)
+	if !ok {
+		return
+	}
+
+	ctx, cancel := h.sessionContext(sessionCh)
 	defer cancel()
 
 	resp, err := h.kubeClient.KubeClient.CoreV1().Pods(req.Namespace).GetLogs(req.Name, podLogOptions(req)).Stream(ctx)
@@ -113,6 +112,10 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 // to keep a character whole).
 const logStreamReadSize = 2000
 
+// logSessionPrefix namespaces log-stream session keys inside Handler.sessions,
+// matching execSessionPrefix so getActiveChannels excludes log streams.
+const logSessionPrefix = "logs."
+
 // awaitLogStreamStop closes resp when the session receives an explicit stop
 // signal or the process is shutting down (channels.Stop), and returns without
 // closing when the stream has already ended on its own (done is closed by
@@ -122,7 +125,7 @@ const logStreamReadSize = 2000
 // exec.go's per-request keying so concurrent viewers of the same container run
 // and stop independently.
 func logSessionID(req model.LogRequest) string {
-	return fmt.Sprintf("logs.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
+	return fmt.Sprintf("%s%s.%s.%s.%s", logSessionPrefix, req.Namespace, req.Name, req.Container, req.ID)
 }
 
 // podLogOptions builds the Kubernetes log options for a log request. TailLines

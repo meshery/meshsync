@@ -257,15 +257,7 @@
         "name": "meshsync",
         "type": "controller"
       },
-      "numericCode": "1017",
-      "severity": "alert",
-      "shortDescription": "Unable to build the discoverer",
-      "probableCause": [
-        "The platform client could not be initialized"
-      ],
-      "suggestedRemediation": [
-        "Check that the platform is reachable and its credentials are valid"
-      ]
+      "numericCode": "1017"
     },
     {
       "code": "meshsync-1018",
@@ -502,6 +494,175 @@
       ],
       "suggestedRemediation": [
         "Check the discovery pipeline configuration and informer state"
+      ]
+    },
+    {
+      "code": "meshsync-1032",
+      "moniker": "ErrNilOutputWriterCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1032",
+      "severity": "alert",
+      "shortDescription": "Output writer is nil",
+      "longDescription": "QueuingWriter was invoked without a non-nil downstream output.Writer",
+      "probableCause": [
+        "QueuingWriter was constructed or called with a nil Writer"
+      ],
+      "suggestedRemediation": [
+        "Construct QueuingWriter via NewQueuingWriter with a valid downstream output.Writer"
+      ]
+    },
+    {
+      "code": "meshsync-1033",
+      "moniker": "ErrQueueClosedCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1033",
+      "severity": "alert",
+      "shortDescription": "Output work queue is shut down",
+      "longDescription": "Write was called on a QueuingWriter after Shutdown",
+      "probableCause": [
+        "Discovery event arrived while or after the output queue was shutting down"
+      ],
+      "suggestedRemediation": [
+        "Ensure informers stop emitting before or concurrently with queue shutdown"
+      ]
+    },
+    {
+      "code": "meshsync-1034",
+      "moniker": "ErrNilInformerFactoryCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1034",
+      "severity": "alert",
+      "shortDescription": "Informer factory is nil",
+      "longDescription": "Dynamic shared informer factory is nil when executing pipeline step",
+      "probableCause": [
+        "Pipeline step was invoked with a nil informer factory"
+      ],
+      "suggestedRemediation": [
+        "Ensure a non-nil DynamicSharedInformerFactory is provided before running the discovery pipeline"
+      ]
+    },
+    {
+      "code": "meshsync-1035",
+      "moniker": "ErrInvalidRequestDataCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1035",
+      "severity": "alert",
+      "shortDescription": "Invalid pipeline request data",
+      "probableCause": [
+        "Previous pipeline stage produced an unexpected data type"
+      ],
+      "suggestedRemediation": [
+        "Ensure upstream pipeline steps pass a map[string]cache.Store in Request.Data"
+      ]
+    },
+    {
+      "code": "meshsync-1036",
+      "moniker": "ErrNilYAMLWriterCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1036",
+      "severity": "alert",
+      "shortDescription": "YAML writer is nil",
+      "longDescription": "YAMLWriter was invoked with a nil receiver, nil writeCloser, or after Close",
+      "probableCause": [
+        "YAMLWriter was not initialized via NewYAMLWriter or was already closed"
+      ],
+      "suggestedRemediation": [
+        "Construct YAMLWriter via NewYAMLWriter and avoid calling Write or Close after Close"
+      ]
+    },
+    {
+      "code": "meshsync-1037",
+      "moniker": "ErrEmptyPipelineCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1037",
+      "severity": "alert",
+      "shortDescription": "Empty pipeline configuration",
+      "probableCause": [
+        "Pipeline execution was invoked with zero stages or a stage containing zero steps"
+      ],
+      "suggestedRemediation": [
+        "Populate at least one stage and step before calling Pipeline.Run"
+      ]
+    },
+    {
+      "code": "meshsync-1038",
+      "moniker": "ErrNilWriterCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1038",
+      "severity": "alert",
+      "shortDescription": "Output writer is nil",
+      "longDescription": "WriterEmitFunc was invoked with a nil output.Writer",
+      "probableCause": [
+        "The discovery emit adapter was initialized with a nil or typed-nil output writer"
+      ],
+      "suggestedRemediation": [
+        "Pass a non-nil output.Writer to WriterEmitFunc"
+      ]
+    },
+    {
+      "code": "meshsync-1039",
+      "moniker": "ErrNilDynamicClientCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1039",
+      "severity": "alert",
+      "shortDescription": "Dynamic Kubernetes client is nil",
+      "longDescription": "MeshSync config was invoked with a nil dynamic.Interface client",
+      "probableCause": [
+        "The dynamic Kubernetes client was not initialized before reading or watching the MeshSync custom resource"
+      ],
+      "suggestedRemediation": [
+        "Initialize a non-nil dynamic.Interface client before calling GetMeshsyncCRD or WatchMeshsyncCR"
+      ]
+    },
+    {
+      "code": "meshsync-1040",
+      "moniker": "ErrWatchCRDsCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1040"
+    },
+    {
+      "code": "meshsync-1041",
+      "moniker": "ErrNilEmitFuncCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1041",
+      "severity": "alert",
+      "shortDescription": "Emit function is nil",
+      "longDescription": "emitFuncWriter was invoked with a nil receiver or nil emit function",
+      "probableCause": [
+        "Discovery emit adapter was not initialized with a non-nil EmitFunc"
+      ],
+      "suggestedRemediation": [
+        "Supply a non-nil discovery.EmitFunc before writing"
       ]
     }
   ],
