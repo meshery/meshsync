@@ -33,3 +33,12 @@ func GenerateUniqueFileNameForSnapshot(format string) (string, error) {
 	}
 	return name, nil
 }
+
+// RequireEmpty returns an error if filename exists and has content.
+func RequireEmpty(filename string) error {
+	info, err := os.Stat(filename)
+	if err == nil && info.Size() > 0 {
+		return ErrOutputFileNotEmpty(filename)
+	}
+	return nil
+}

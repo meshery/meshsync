@@ -14,6 +14,7 @@ import (
 	"github.com/meshery/meshsync/internal/discovery"
 	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/internal/output"
+	"github.com/meshery/meshsync/internal/pipeline"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
@@ -73,10 +74,18 @@ type Handler struct {
 	DebounceDuration  time.Duration
 	InformerUpdater   func() error
 	DiscoveryStarter  func(pipelineCh chan struct{})
+	QueueConfig       output.QueueConfig
+	DisableQueue      bool
 	lifecycleMu       sync.Mutex
 	currentPipelineCh chan struct{}
+	currentQueue      *output.QueuingWriter
+	currentEmit       discovery.EmitFunc
 	discoveryWg       sync.WaitGroup
 	stopped           bool
+
+	// Snapshot makes Run a one-shot run that returns once discovery has loaded
+	// and written everything; nil means continuous discovery.
+	Snapshot *pipeline.Snapshot
 
 	// Tier-3 conditional pipeline tracking (guarded by tier3Mu)
 	tier3Mu        sync.Mutex

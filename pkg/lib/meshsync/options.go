@@ -32,6 +32,10 @@ type Options struct {
 	// Run looks for the resource there first and then in "meshery", where it
 	// has always looked. Empty means "meshery" only.
 	MeshsyncCRNamespace string
+
+	// Set together by WithExitAfterSync.
+	exitAfterSync bool
+	syncTimeout   time.Duration
 }
 
 // DefaultOptions are the options Run starts from before applying the
@@ -106,6 +110,19 @@ func WithStopAfterDuration(value time.Duration) OptionsSetter {
 	}
 }
 
+// WithExitAfterSync makes Run take one snapshot: it returns once every resource
+// is loaded and written, or after syncTimeout at the latest. Run returns an
+// *IncompleteSyncError when the snapshot is not complete.
+//
+// It needs the file output mode and a positive syncTimeout, and cannot be
+// combined with WithStopAfterDuration.
+func WithExitAfterSync(syncTimeout time.Duration) OptionsSetter {
+	return func(o *Options) {
+		o.exitAfterSync = true
+		o.syncTimeout = syncTimeout
+	}
+}
+
 // value here is all what is good to pass to github.com/meshery/meshkit/utils/kubernetes/client.go:DetectKubeConfig
 func WithKubeConfig(value []byte) OptionsSetter {
 	return func(o *Options) {
@@ -131,6 +148,8 @@ func WithBrokerHandler(value broker.Handler) OptionsSetter {
 	}
 }
 
+// WithContext sets the cancellation context for Run. A nil value is treated as
+// context.Background().
 func WithContext(value context.Context) OptionsSetter {
 	return func(o *Options) {
 		o.Context = value

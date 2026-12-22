@@ -369,6 +369,38 @@ func TestWhiteListEventsDoNotAliasBackingSlices(t *testing.T) {
 	}
 }
 
+// TestBlackListTrimsEntriesAndClonesDefaultEvents verifies that blacklist
+// matching ignores surrounding whitespace (matching whitelist handling) and
+// that each resolved pipeline config gets its own clone of DefaultEvents.
+func TestBlackListTrimsEntriesAndClonesDefaultEvents(t *testing.T) {
+	defaultSnapshot := slices.Clone(DefaultEvents)
+
+	cfg, err := PopulateConfigsFromMap(map[string]string{
+		testBlacklistKey: `[" namespaces.v1. ", "  pods.v1.  "]`,
+	})
+	if err != nil {
+		t.Fatalf("PopulateConfigsFromMap returned unexpected error: %v", err)
+	}
+
+	if _, found := pipelineByName(cfg.Pipelines[GlobalResourceKey], testNamespacesPipeline); found {
+		t.Fatalf("trimmed blacklist entry failed to exclude %s", testNamespacesPipeline)
+	}
+	if _, found := pipelineByName(cfg.Pipelines[LocalResourceKey], testPodsPipeline); found {
+		t.Fatalf("trimmed blacklist entry failed to exclude %s", testPodsPipeline)
+	}
+
+	if len(cfg.Pipelines[LocalResourceKey]) < 2 {
+		t.Fatal("expected at least two remaining local pipelines after blacklist filtering")
+	}
+	cfg.Pipelines[LocalResourceKey][0].Events[0] = "MUTATED"
+	if !reflect.DeepEqual(DefaultEvents, defaultSnapshot) {
+		t.Fatalf("DefaultEvents mutated to %v, want %v", DefaultEvents, defaultSnapshot)
+	}
+	if !reflect.DeepEqual(cfg.Pipelines[LocalResourceKey][1].Events, defaultSnapshot) {
+		t.Fatalf("second pipeline Events mutated to %v, want %v", cfg.Pipelines[LocalResourceKey][1].Events, defaultSnapshot)
+	}
+}
+
 func TestGetMeshsyncCRDNilClient(t *testing.T) {
 	var typedNil *dynamicfake.FakeDynamicClient
 	for _, tc := range []struct {

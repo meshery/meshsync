@@ -17,10 +17,86 @@ package meshsync
 import (
 	"fmt"
 
+	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/discovery"
+	"github.com/meshery/meshsync/internal/output"
 	"github.com/meshery/meshsync/internal/pipeline"
+	"github.com/meshery/meshsync/pkg/model"
 	"k8s.io/client-go/tools/cache"
 )
+
+// emitFuncWriter adapts a discovery.EmitFunc back to output.Writer so each
+// discovery run can wrap h.emit behind output.QueuingWriter without changing
+// the discovery.EmitFunc seam used by pipeline.New.
+type emitFuncWriter struct {
+	emit      discovery.EmitFunc
+	clusterID string
+}
+
+func (w *emitFuncWriter) Write(
+	obj model.KubernetesResource,
+	evtype broker.EventType,
+	cfg config.PipelineConfig,
+) error {
+	if w == nil || w.emit == nil {
+		return ErrNilEmitFunc()
+	}
+	return w.emit(model.NewKubernetesDiscoveredResource(obj, w.clusterID), evtype, cfg)
+}
+
+func (h *Handler) prepareRunEmit() discovery.EmitFunc {
+	h.lifecycleMu.Lock()
+	baseEmit := h.emit
+	disableQueue := h.DisableQueue
+	queueCfg := h.QueueConfig
+	clusterID := h.clusterID
+	h.lifecycleMu.Unlock()
+
+	var nextQueue *output.QueuingWriter
+	nextEmit := baseEmit
+	if baseEmit != nil && !disableQueue {
+		nextQueue = output.NewQueuingWriter(
+			&emitFuncWriter{emit: baseEmit, clusterID: clusterID},
+			h.Log,
+			queueCfg,
+		)
+		nextEmit = discovery.WriterEmitFunc(nextQueue)
+	}
+
+	h.lifecycleMu.Lock()
+	prev := h.currentQueue
+	h.currentQueue = nextQueue
+	h.currentEmit = nextEmit
+	h.lifecycleMu.Unlock()
+
+	if prev != nil {
+		prev.Shutdown(true)
+	}
+	return nextEmit
+}
+
+func (h *Handler) activeEmit() discovery.EmitFunc {
+	h.lifecycleMu.Lock()
+	emit := h.currentEmit
+	if emit == nil {
+		emit = h.emit
+	}
+	h.lifecycleMu.Unlock()
+	return emit
+}
+
+func (h *Handler) drainCurrentQueue() {
+	h.lifecycleMu.Lock()
+	qw := h.currentQueue
+	h.currentQueue = nil
+	h.currentEmit = nil
+	h.lifecycleMu.Unlock()
+
+	if qw != nil {
+		qw.Shutdown(true)
+	}
+}
 
 func (h *Handler) loadPipelineConfigs() (map[string]config.PipelineConfigs, error) {
 	if h.Config == nil {
@@ -38,7 +114,7 @@ func (h *Handler) loadPipelineConfigs() (map[string]config.PipelineConfigs, erro
 func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	pipelineConfigs, err := h.loadPipelineConfigs()
 	if err != nil {
-		h.logError(err)
+		h.failDiscovery(err)
 		return
 	}
 
@@ -50,15 +126,19 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 		return
 	}
 
+	emit := h.prepareRunEmit()
 	h.logDebugf("Pipeline started")
-	pl := pipeline.New(h.Log, inf, h.emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration)
+	pipelineConfigs = h.Snapshot.Admit(pipelineConfigs, h.outputFiltration.ResourceSet)
+	pl := pipeline.New(h.Log, inf, emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot))
 	result := pl.Run()
 	if result == nil {
-		h.logError(ErrNewPipeline(ErrNilPipelineResult()))
+		h.drainCurrentQueue()
+		h.failDiscovery(ErrNewPipeline(ErrNilPipelineResult()))
 		return
 	}
 	if result.Error != nil {
-		h.logError(ErrNewPipeline(result.Error))
+		h.drainCurrentQueue()
+		h.failDiscovery(ErrNewPipeline(result.Error))
 		return
 	}
 
@@ -69,22 +149,32 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 		h.setStores(map[string]cache.Store{})
 		h.reconcileDelegatedInfra(nil)
 		h.ShutdownTier3Pipelines()
+		h.drainCurrentQueue()
 		return
 	}
 	data, ok := result.Data.(map[string]cache.Store)
 	if !ok || data == nil {
 		// handle error: type mismatch or nil
-		h.logError(ErrNewPipeline(fmt.Errorf("unexpected type or nil data for result.Data")))
+		h.drainCurrentQueue()
+		h.failDiscovery(ErrNewPipeline(fmt.Errorf("unexpected type or nil data for result.Data")))
 		return
 	}
 
 	h.setStores(data)
 	if discoveryCfg := h.loadDiscoveryConfig(); discoveryCfg != nil {
 		h.runInfraDetectionAndTier3(discoveryCfg, data)
+		h.waitForSnapshotTier3()
 		return
 	}
 	h.reconcileDelegatedInfra(nil)
 	h.ShutdownTier3Pipelines()
+}
+
+// failDiscovery logs an error that ended a discovery run and reports it to the
+// one-shot run, if there is one.
+func (h *Handler) failDiscovery(err error) {
+	h.logError(err)
+	h.Snapshot.Fail(err)
 }
 
 func (h *Handler) setStores(data map[string]cache.Store) {
