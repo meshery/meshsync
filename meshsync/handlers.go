@@ -516,6 +516,14 @@ func (h *Handler) handleInformerStoreRequest(request *broker.Message) {
 		h.logError(err)
 		return
 	}
+	if strings.TrimSpace(payload.Reply) == "" {
+		h.Log.Error(ErrInvalidRequest)
+		return
+	}
+	if h.Broker == nil {
+		h.Log.Warnf("Skipping informer-store reply: broker is nil")
+		return
+	}
 
 	stopCh := h.stopSignal()
 	if stopChannelClosed(stopCh) {
@@ -953,6 +961,13 @@ func (h *Handler) applyCRDToPipelinesLocked(
 // given [1,2,3,4,5,6,7,5,4,4] and 3 as its arguments, it would
 // return [[1,2,3], [4,5,6], [7,5,4], [4]]
 func splitIntoMultipleSlices(s []model.KubernetesResource, maxItmsPerSlice int) []([]model.KubernetesResource) {
+	if maxItmsPerSlice <= 0 {
+		if len(s) == 0 {
+			return make([]([]model.KubernetesResource), 0)
+		}
+		return []([]model.KubernetesResource){s}
+	}
+
 	result := make([]([]model.KubernetesResource), 0)
 	temp := make([]model.KubernetesResource, 0)
 
