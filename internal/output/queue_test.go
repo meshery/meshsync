@@ -909,3 +909,113 @@ func TestQueuingWriter_FailedAddDoesNotBlockDeleteAcceptedDuringBackoff(t *testi
 	assert.Equal(t, "backoff-doomed", writes[0].obj.KubernetesResourceMeta.Name)
 	assert.Equal(t, "2", writes[0].obj.KubernetesResourceMeta.ResourceVersion)
 }
+
+func TestQueuingWriter_ParkedDeleteIsNotOvertakenByLaterAdd(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount:        1,
+		QueueSize:          1,
+		DeleteBlockTimeout: time.Minute,
+	}, false)
+
+	timerCh := make(chan time.Time, 1)
+	waiterRegistered := make(chan struct{})
+	qw.newDeleteWaitTimer = func(_ time.Duration) (<-chan time.Time, func()) {
+		close(waiterRegistered)
+		return timerCh, func() {}
+	}
+
+	cfg := testQueuePipelineConfig()
+	blocker := queueTestResource("v1", testQueueKindPod, "default", "blocker", "1")
+	require.NoError(t, qw.Write(blocker, broker.Add, cfg))
+
+	const (
+		uidOld = "uid-parked-old"
+		uidNew = "uid-parked-new"
+	)
+	oldDel := queueTestResource("v1", testQueueKindPod, "default", "recreated", "1")
+	oldDel.KubernetesResourceMeta.UID = uidOld
+	newAdd := queueTestResource("v1", testQueueKindPod, "default", "recreated", "2")
+	newAdd.KubernetesResourceMeta.UID = uidNew
+
+	// Park Delete(uid-old) while QueueSize=1 is full.
+	delErrCh := make(chan error, 1)
+	go func() {
+		delErrCh <- qw.Write(oldDel, broker.Delete, cfg)
+	}()
+	<-waiterRegistered
+
+	// Free the blocker slot so Add(uid-new) can enqueue before Delete(uid-old)
+	// wakes up and finishes waitForDeleteSlotLocked.
+	blockerEv, _, stopped := qw.popNextEvent(queuedKeyFor(blocker))
+	require.False(t, stopped)
+	require.NotNil(t, blockerEv)
+	qw.mu.Lock()
+	qw.inFlight--
+	qw.mu.Unlock()
+
+	require.NoError(t, qw.Write(newAdd, broker.Add, cfg))
+
+	// Wait until the waiter has re-locked or is still holding its barrier:
+	// popNextEvent must not dispatch Add(uid-new) ahead of parked Delete(uid-old).
+	recreatedKey := queuedKeyFor(newAdd)
+	qw.mu.Lock()
+	hasBarrier := len(qw.waitingDeletes[recreatedKey]) > 0
+	qw.mu.Unlock()
+	if hasBarrier {
+		ev, _, isStopped := qw.popNextEvent(recreatedKey)
+		require.False(t, isStopped)
+		assert.Nil(t, ev, "Add(uid-new) must not dispatch while earlier Delete(uid-old) is parked")
+	}
+
+	timerCh <- time.Now()
+	require.NoError(t, <-delErrCh)
+
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 2)
+	assert.Equal(t, broker.Delete, writes[0].evtype)
+	assert.Equal(t, uidOld, writes[0].obj.KubernetesResourceMeta.UID)
+	assert.Equal(t, broker.Add, writes[1].evtype)
+	assert.Equal(t, uidNew, writes[1].obj.KubernetesResourceMeta.UID)
+}
+
+func TestQueuingWriter_ShutdownWakesUpsertBlockedBehindWaitingDelete(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount:        1,
+		QueueSize:          1,
+		DeleteBlockTimeout: time.Minute,
+	}, false)
+
+	cfg := testQueuePipelineConfig()
+	target := queueTestResource("v1", testQueueKindPod, "default", "wake-pod", "1")
+	require.NoError(t, qw.Write(target, broker.Add, cfg))
+
+	// Simulate an earlier Delete reservation holding back the queued Add.
+	key := queuedKeyFor(target)
+	qw.mu.Lock()
+	qw.addWaitingDeleteLocked(key, 0)
+	qw.mu.Unlock()
+
+	ev, _, stopped := qw.popNextEvent(key)
+	require.False(t, stopped)
+	assert.Nil(t, ev)
+
+	qw.mu.Lock()
+	qw.removeWaitingDeleteLocked(key, 0, true)
+	qw.mu.Unlock()
+
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 1)
+	assert.Equal(t, broker.Add, writes[0].evtype)
+}
