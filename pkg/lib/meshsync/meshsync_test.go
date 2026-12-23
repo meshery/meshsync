@@ -327,6 +327,32 @@ func TestRunAndWaitForShutdownNilContext(t *testing.T) {
 	})
 }
 
+func TestNilKubeClientInCRDHelpers(t *testing.T) {
+	t.Run("determineUseCRDFlag returns false for nil kubeClient", func(t *testing.T) {
+		var got bool
+		require.NotPanics(t, func() {
+			got = determineUseCRDFlag(Options{OutputMode: config.OutputModeBroker}, nil, nil)
+		})
+		assert.False(t, got)
+	})
+
+	t.Run("getMeshsyncCRDConfigs returns error for nil kubeClient when useCRDFlag is true", func(t *testing.T) {
+		var cfg *config.MeshsyncConfig
+		var err error
+		require.NotPanics(t, func() {
+			cfg, err = getMeshsyncCRDConfigs(true, nil)
+		})
+		assert.Nil(t, cfg)
+		require.Error(t, err)
+	})
+
+	t.Run("getMeshsyncCRDConfigs falls back to local config when useCRDFlag is false", func(t *testing.T) {
+		cfg, err := getMeshsyncCRDConfigs(false, nil)
+		require.NoError(t, err)
+		assert.NotNil(t, cfg)
+	})
+}
+
 func newCRDWatchListKubeConfig(t *testing.T, crdWatchListJSON string, onCRDGet func()) []byte {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
