@@ -31,11 +31,13 @@ import (
 	"github.com/meshery/meshsync/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -44,6 +46,8 @@ const (
 	testIstioGroup     = "networking.istio.io"
 	testIstioVSPlural  = "virtualservices"
 	testIstioVSVersion = "v1beta1"
+	testIstioVSList    = "VirtualServiceList"
+	testIstioGWPlural  = "gateways"
 	testPromGroup      = "monitoring.coreos.com"
 	testPromPlural     = "prometheuses"
 	testPromVersion    = "v1"
@@ -420,7 +424,7 @@ func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {
 	}
 	scheme := runtime.NewScheme()
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
-		vsGVR: "VirtualServiceList",
+		vsGVR: testIstioVSList,
 	})
 	inf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynClient, 0, "", nil)
 
@@ -518,7 +522,7 @@ func TestTier3_RestartManagerWhenMatchedCRDsChange(t *testing.T) {
 	expandedStores := map[string]cache.Store{
 		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
 			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
-			struct{ group, plural, version string }{testIstioGroup, "gateways", testIstioVSVersion},
+			struct{ group, plural, version string }{testIstioGroup, testIstioGWPlural, testIstioVSVersion},
 		),
 	}
 	h.runInfraDetectionAndTier3(discoveryCfg, expandedStores)
@@ -745,7 +749,7 @@ func TestTier3_DelegatedInfraPublishesOnceAndTracksTransitions(t *testing.T) {
 	expandedStores := map[string]cache.Store{
 		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
 			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
-			struct{ group, plural, version string }{testIstioGroup, "gateways", testIstioVSVersion},
+			struct{ group, plural, version string }{testIstioGroup, testIstioGWPlural, testIstioVSVersion},
 		),
 	}
 	h.runInfraDetectionAndTier3(cfg, expandedStores)
@@ -843,7 +847,7 @@ func newTier3SnapshotTestHandler(t *testing.T, objects ...runtime.Object) (*Hand
 	}
 	scheme := runtime.NewScheme()
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
-		vsGVR: "VirtualServiceList",
+		vsGVR: testIstioVSList,
 	}, objects...)
 	inf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynClient, 0, "", nil)
 
@@ -919,6 +923,37 @@ func TestTier3_SnapshotIncludesTier3AndHonorsNamespaceFilter(t *testing.T) {
 	require.NotNil(t, istioStore)
 
 	h.setStores(map[string]cache.Store{testIstioVSName: istioStore})
+	assert.Equal(t, []string{testReviewsVSName}, snapshotNames(h.listStoreObjects()))
+}
+
+// TestTier3_SnapshotServesStoresWhileACacheCannotSync is the Tier-3 counterpart
+// of TestStartDiscoveryServesStoresWhileACacheCannotSync.
+func TestTier3_SnapshotServesStoresWhileACacheCannotSync(t *testing.T) {
+	h, crdStores := newTier3SnapshotTestHandler(t)
+	require.NoError(t, h.Config.SetObject(config.ResourcesKey, map[string]config.PipelineConfigs{
+		infra.InfraIstio: {
+			{Name: testIstioVSName, Events: config.DefaultEvents, Tier: config.Tier3},
+			{Name: testIstioGWName, Events: config.DefaultEvents, Tier: config.Tier3},
+		},
+	}))
+
+	vsGVR := schema.GroupVersionResource{Group: testIstioGroup, Version: testIstioVSVersion, Resource: testIstioVSPlural}
+	gwGVR := schema.GroupVersionResource{Group: testIstioGroup, Version: testIstioVSVersion, Resource: testIstioGWPlural}
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{vsGVR: testIstioVSList, gwGVR: "GatewayList"},
+		newTestVirtualService(testReviewsVSName, "default"),
+	)
+	client.PrependReactor("list", gwGVR.Resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(gwGVR.GroupResource(), "")
+	})
+	h.informer = dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, "", nil)
+
+	h.runInfraDetectionAndTier3(&config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}, crdStores)
+
+	require.Eventually(t, func() bool {
+		return len(h.listStoreObjects()) == 1
+	}, testWaitTimeout, 20*time.Millisecond, "want the listed VirtualService while the gateways cache can't sync")
 	assert.Equal(t, []string{testReviewsVSName}, snapshotNames(h.listStoreObjects()))
 }
 

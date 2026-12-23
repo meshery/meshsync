@@ -10,11 +10,13 @@ import (
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -222,5 +224,68 @@ func TestRunDrainsAndClearsCurrentQueueOnShutdown(t *testing.T) {
 	mu.Unlock()
 	if gotCount != 2 {
 		t.Fatalf("emitted count = %d, want 2 (%v)", gotCount, emitted)
+	}
+}
+
+// TestStartDiscoveryServesStoresWhileACacheCannotSync covers a watched resource
+// the API server doesn't list. Informer-store requests must be answered from the
+// other stores while discovery still waits for that cache.
+func TestStartDiscoveryServesStoresWhileACacheCannotSync(t *testing.T) {
+	const promPipeline = testPromPlural + "." + testPromVersion + "." + testPromGroup
+	h := newWatchListTestHandler(t, &config.MeshsyncConfig{
+		Pipelines: map[string]config.PipelineConfigs{
+			config.GlobalResourceKey: {
+				{Name: testPodsPipeline, PublishTo: config.DefaultPublishingSubject, Events: config.DefaultEvents},
+				{Name: promPipeline, PublishTo: config.DefaultPublishingSubject, Events: config.DefaultEvents},
+			},
+		},
+	})
+	h.SetEmitFunc(func(model.DiscoveredResource, broker.EventType, config.PipelineConfig) error { return nil })
+
+	pod := &unstructured.Unstructured{
+		Object: map[string]interface{}{
+			k8sKeyAPIVersion: "v1",
+			k8sKeyKind:       testPodKind,
+			k8sKeyMetadata: map[string]interface{}{
+				k8sKeyName:      "listed-pod",
+				k8sKeyNamespace: testLogNamespace,
+			},
+		},
+	}
+	podsGVR, _ := schema.ParseResourceArg(testPodsPipeline)
+	promGVR, _ := schema.ParseResourceArg(promPipeline)
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{*podsGVR: "PodList", *promGVR: "PrometheusList"},
+		pod,
+	)
+	client.PrependReactor("list", promGVR.Resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(promGVR.GroupResource(), "")
+	})
+	h.informer = GetDynamicInformer(h.Config, client, func(*metav1.ListOptions) {})
+
+	pipelineCh := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.startDiscovery(pipelineCh)
+	}()
+	defer func() {
+		close(pipelineCh)
+		<-done
+		h.ShutdownInformer()
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for len(h.listStoreObjects()) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatalf("informer-store objects = %d, want the listed Pod while the prometheuses cache can't sync", len(h.listStoreObjects()))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case <-done:
+		t.Fatal("startDiscovery returned: the prometheuses cache was expected to hold it")
+	default:
 	}
 }
