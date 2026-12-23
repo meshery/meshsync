@@ -241,6 +241,18 @@ func TestHandleMeshsyncCREvent(t *testing.T) {
 			wantResync: true,
 			wantNames:  podsNames,
 		},
+		{
+			name:    "typed tierConfig change",
+			startup: &unstructured.Unstructured{Object: map[string]interface{}{k8sKeySpec: map[string]interface{}{}}},
+			event: watch.Event{
+				Type: watch.Modified,
+				Object: &unstructured.Unstructured{Object: map[string]interface{}{k8sKeySpec: map[string]interface{}{
+					"tierConfig": map[string]interface{}{"mode": "tiered"},
+				}}},
+			},
+			wantResync: true,
+			wantNames:  defaultLocalPipelineNames(t),
+		},
 	}
 
 	for _, tc := range tests {
