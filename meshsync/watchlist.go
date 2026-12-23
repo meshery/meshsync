@@ -154,7 +154,7 @@ func (h *Handler) applyWatchList(newCfg *config.MeshsyncConfig) (changed bool, e
 	}
 	global := resources[config.GlobalResourceKey]
 	for _, name := range slices.Sorted(maps.Keys(h.knownCRDs)) {
-		if global.Contains(name) || slices.Contains(newCfg.BlackList, name) {
+		if global.Contains(name) || isBlacklisted(newCfg.BlackList, name) || h.isTier3ManagedCRD(newCfg.Discovery, name) {
 			continue
 		}
 		global = global.Add(crdPipelineConfigFor(newCfg, name))
