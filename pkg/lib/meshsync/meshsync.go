@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -94,8 +95,9 @@ func runWithPlatformRegistry(
 		return err
 	}
 
-	config.Server["version"] = options.Version
-	err = cfg.SetObject(config.ServerKey, config.Server)
+	serverCfg := maps.Clone(config.Server)
+	serverCfg["version"] = options.Version
+	err = cfg.SetObject(config.ServerKey, serverCfg)
 	if err != nil {
 		return err
 	}
@@ -106,8 +108,10 @@ func runWithPlatformRegistry(
 	// controller and can roll the Deployment to the reporter's own version.
 	// The running version is still advertised over the broker (meshsync-meta).
 
-	// pass configs from crd to default configs
+	// Keep package-level defaults immutable so concurrent embedded Run calls
+	// neither race on globals nor overwrite another cluster's watch list.
 	pipelines := config.Pipelines
+	listeners := config.Listeners
 	if crdConfigs != nil {
 		// Use the CRD-derived pipelines whenever a config was produced, even
 		// if the watch-list filtered down to zero pipelines: an explicit
@@ -123,7 +127,7 @@ func runWithPlatformRegistry(
 		pipelines = crdConfigs.Pipelines
 
 		if len(crdConfigs.Listeners) > 0 {
-			config.Listeners = crdConfigs.Listeners
+			listeners = crdConfigs.Listeners
 		}
 	}
 
@@ -134,7 +138,7 @@ func runWithPlatformRegistry(
 		return err
 	}
 
-	err = cfg.SetObject(config.ListenersKey, config.Listeners)
+	err = cfg.SetObject(config.ListenersKey, listeners)
 	if err != nil {
 		return err
 	}
@@ -546,22 +550,24 @@ func determineUseCRDFlag(
 	// theoretically CRD could be present even in file output mode.
 	// hence check if CRD are present in the cluster,
 	// and only skip them if it is not present.
-	for _, crNamespace := range meshsyncCRNamespaces(options.MeshsyncCRNamespace) {
-		crd, errGetMeshsyncCRD := config.GetMeshsyncCRD(kubeClient.DynamicKubeClient, crNamespace)
-		if crd != nil && errGetMeshsyncCRD == nil {
-			logDebugf(
-				log,
-				"meshsync: running in %s output mode and meshsync CRD is present in the cluster (namespace %s)",
-				options.OutputMode,
-				crNamespace,
-			)
-			return true, crNamespace
-		}
-		// A missing CR is the expected case and needs no warning. Any other
-		// error (RBAC, an unreachable API server) would otherwise hide behind
-		// the next namespace or the default watch-list.
-		if errGetMeshsyncCRD != nil && !apierrors.IsNotFound(errGetMeshsyncCRD) {
-			logWarnf(log, "meshsync: could not read the MeshSync CR in namespace %s: %v", crNamespace, errGetMeshsyncCRD)
+	if kubeClient != nil {
+		for _, crNamespace := range meshsyncCRNamespaces(options.MeshsyncCRNamespace) {
+			crd, errGetMeshsyncCRD := config.GetMeshsyncCRD(kubeClient.DynamicKubeClient, crNamespace)
+			if crd != nil && errGetMeshsyncCRD == nil {
+				logDebugf(
+					log,
+					"meshsync: running in %s output mode and meshsync CRD is present in the cluster (namespace %s)",
+					options.OutputMode,
+					crNamespace,
+				)
+				return true, crNamespace
+			}
+			// A missing CR is the expected case and needs no warning. Any other
+			// error (RBAC, an unreachable API server) would otherwise hide behind
+			// the next namespace or the default watch-list.
+			if errGetMeshsyncCRD != nil && !apierrors.IsNotFound(errGetMeshsyncCRD) {
+				logWarnf(log, "meshsync: could not read the MeshSync CR in namespace %s: %v", crNamespace, errGetMeshsyncCRD)
+			}
 		}
 	}
 	logDebugf(
@@ -587,6 +593,9 @@ func meshsyncCRNamespaces(crNamespace string) []string {
 func getMeshsyncCRDConfigs(useCRDFlag bool, kubeClient *mesherykube.Client, crNamespace string) (*config.MeshsyncConfig, error) {
 	if useCRDFlag {
 		// get configs from meshsync crd if available
+		if kubeClient == nil {
+			return config.GetMeshsyncCRDConfigs(nil, crNamespace)
+		}
 		return config.GetMeshsyncCRDConfigs(kubeClient.DynamicKubeClient, crNamespace)
 	}
 	// get configs from local variable
