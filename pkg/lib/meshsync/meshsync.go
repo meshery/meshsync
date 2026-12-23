@@ -541,6 +541,13 @@ func natsBrokerOptions(brokerURL string) nats.Options {
 // determineUseCRDFlag reports whether the MeshSync CR can be read, and the
 // namespace it was read from: options.MeshsyncCRNamespace first, then
 // config.DefaultMeshsyncCRNamespace.
+//
+// A read that fails for any reason other than NotFound is logged as a
+// warning, in either namespace. The default namespace is still tried after
+// such a failure in the first one, as it is when the CR is simply not there:
+// MeshSync has always read its CR in the default namespace, so a failed read
+// in the new first namespace must not leave an install whose CR is still in
+// the default namespace worse off than before.
 func determineUseCRDFlag(
 	options Options,
 	log logger.Handler,
