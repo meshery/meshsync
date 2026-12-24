@@ -560,20 +560,23 @@ func (h *Handler) publishInformerStore(reply string, stopCh <-chan struct{}) {
 		return
 	}
 
-	objects := splitIntoMultipleSlices(parsedObjects, 5) //  performance of NATS is bound to degrade if huge messages are sent
 	h.logDebugf("Publishing the data from informer stores to the subject: %s", reply)
 
-	for _, batch := range objects {
+	for len(parsedObjects) > 0 {
 		if stopChannelClosed(stopCh) {
 			h.logDebugf("Aborting informer-store snapshot publish: stop signal received")
 			return
 		}
+		n := nextBatchLen(parsedObjects)
+		batch := parsedObjects[:n:n]
+		parsedObjects = parsedObjects[n:]
 		// broker.Handler.Publish takes no context: MeshKit's NATS Publish writes
 		// into the client outbound buffer without waiting for the server, and
 		// ChannelBrokerHandler.Publish bounds waits via PublishToChannelDelay.
 		// A custom blocking Publish cannot be interrupted mid-call by stopCh.
 		if err := h.Broker.Publish(reply, &broker.Message{Object: batch}); err != nil {
 			h.logError(err)
+			h.logWarnf("Snapshot is missing: %s", resourceNames(batch))
 		}
 	}
 }
@@ -979,27 +982,38 @@ func (h *Handler) applyCRDToPipelinesLocked(
 	}
 }
 
-// TODO: move this to meshkit
-// given [1,2,3,4,5,6,7,5,4,4] and 3 as its arguments, it would
-// return [[1,2,3], [4,5,6], [7,5,4], [4]]
-func splitIntoMultipleSlices(s []model.KubernetesResource, maxItmsPerSlice int) []([]model.KubernetesResource) {
-	result := make([]([]model.KubernetesResource), 0)
-	temp := make([]model.KubernetesResource, 0)
+const (
+	snapshotBatchItems = 5
+	// NATS allows 1048576 bytes by default. The gap is room for the envelope.
+	snapshotBatchBytes = 1_000_000
+)
 
-	for idx, val := range s {
-		temp = append(temp, val)
-		if ((idx + 1) % maxItmsPerSlice) == 0 {
-			result = append(result, temp)
-			temp = nil
-		}
-		if idx+1 == len(s) {
-			if len(temp) != 0 {
-				result = append(result, temp)
-			}
+// nextBatchLen returns how many leading objects fit in one message. It is at
+// least 1, so an object that is too big is sent alone and cannot sink others.
+func nextBatchLen(objects []model.KubernetesResource) int {
+	limit := min(len(objects), snapshotBatchItems)
+	total := 0
+	for i := range limit {
+		// Measure the JSON, since escaping can make it much bigger.
+		data, err := json.Marshal(objects[i])
+		total += len(data) + 1 // comma
+		if err != nil || total > snapshotBatchBytes {
+			return max(i, 1)
 		}
 	}
+	return limit
+}
 
-	return result
+func resourceNames(objects []model.KubernetesResource) string {
+	names := make([]string, 0, len(objects))
+	for _, obj := range objects {
+		name := obj.Kind
+		if meta := obj.KubernetesResourceMeta; meta != nil {
+			name = fmt.Sprintf("%s %s/%s", obj.Kind, meta.Namespace, meta.Name)
+		}
+		names = append(names, name)
+	}
+	return strings.Join(names, ", ")
 }
 
 // TODO: this is temp fix, original is here
