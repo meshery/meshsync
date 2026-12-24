@@ -167,6 +167,10 @@ func crResyncSignaled(t *testing.T, h *Handler, event watch.Event) (bool, error)
 func TestHandleMeshsyncCREvent(t *testing.T) {
 	pods := meshsyncCRObject(podsWhitelist, "", "")
 	podsNames := []string{testPodsPipeline}
+	crWithSpec := func(spec map[string]interface{}) *unstructured.Unstructured {
+		return &unstructured.Unstructured{Object: map[string]interface{}{k8sKeySpec: spec}}
+	}
+	typedTiered := crWithSpec(map[string]interface{}{"tierConfig": map[string]interface{}{"mode": "tiered"}})
 
 	tests := []struct {
 		name       string
@@ -174,6 +178,7 @@ func TestHandleMeshsyncCREvent(t *testing.T) {
 		event      watch.Event
 		wantResync bool
 		wantNames  []string
+		wantTiered bool
 	}{
 		{
 			name:       "added replay of the same watch-list",
@@ -242,14 +247,24 @@ func TestHandleMeshsyncCREvent(t *testing.T) {
 			wantNames:  podsNames,
 		},
 		{
-			name:    "typed tierConfig change",
-			startup: &unstructured.Unstructured{Object: map[string]interface{}{k8sKeySpec: map[string]interface{}{}}},
-			event: watch.Event{
-				Type: watch.Modified,
-				Object: &unstructured.Unstructured{Object: map[string]interface{}{k8sKeySpec: map[string]interface{}{
-					"tierConfig": map[string]interface{}{"mode": "tiered"},
-				}}},
-			},
+			name:       "typed tierConfig added",
+			startup:    crWithSpec(map[string]interface{}{}),
+			event:      watch.Event{Type: watch.Modified, Object: typedTiered},
+			wantResync: true,
+			wantNames:  defaultLocalPipelineNames(t),
+			wantTiered: true,
+		},
+		{
+			name:       "typed tierConfig removed returns to legacy discovery",
+			startup:    typedTiered,
+			event:      watch.Event{Type: watch.Modified, Object: crWithSpec(map[string]interface{}{})},
+			wantResync: true,
+			wantNames:  defaultLocalPipelineNames(t),
+		},
+		{
+			name:       "typed tierConfig set to null returns to legacy discovery",
+			startup:    typedTiered,
+			event:      watch.Event{Type: watch.Modified, Object: crWithSpec(map[string]interface{}{"tierConfig": nil})},
 			wantResync: true,
 			wantNames:  defaultLocalPipelineNames(t),
 		},
@@ -272,6 +287,10 @@ func TestHandleMeshsyncCREvent(t *testing.T) {
 			}
 			if got := allPipelineNames(t, h); !slices.Equal(got, tc.wantNames) {
 				t.Errorf("pipelines = %v, want %v", got, tc.wantNames)
+			}
+			discovery := h.loadDiscoveryConfig()
+			if tiered := discovery != nil && discovery.Mode == config.DiscoveryModeTiered; tiered != tc.wantTiered {
+				t.Errorf("tiered discovery = %v, want %v; discovery = %+v", tiered, tc.wantTiered, discovery)
 			}
 		})
 	}
