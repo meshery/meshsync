@@ -29,7 +29,7 @@ type K8SService struct {
 }
 
 func (s *K8SService) Process(data []byte, k8sresource *KubernetesResource, evtype broker.EventType) error {
-	if evtype == broker.Delete || k8sresource == nil {
+	if s == nil || evtype == broker.Delete || k8sresource == nil {
 		return nil
 	}
 
@@ -44,6 +44,9 @@ func (s *K8SService) Process(data []byte, k8sresource *KubernetesResource, evtyp
 }
 
 func (s *K8SService) extractServiceURLs(ctx context.Context, svc *v1.Service) []string {
+	if s == nil || svc == nil {
+		return []string{}
+	}
 	// Match MeshKit's GetEndpoint behavior with an empty PortSelector: iterate
 	// through all ports so the final port wins, while skipping non-positive
 	// entries so a trailing invalid port cannot drop an earlier valid one.
@@ -69,7 +72,7 @@ func (s *K8SService) extractServiceURLs(ctx context.Context, svc *v1.Service) []
 }
 
 func loadBalancerHost(svc *v1.Service) (string, bool) {
-	if len(svc.Status.LoadBalancer.Ingress) == 0 {
+	if svc == nil || len(svc.Status.LoadBalancer.Ingress) == 0 {
 		return "", false
 	}
 	ing := svc.Status.LoadBalancer.Ingress[0]
@@ -88,6 +91,9 @@ func loadBalancerHost(svc *v1.Service) (string, bool) {
 }
 
 func internalServiceHost(svc *v1.Service) string {
+	if svc == nil {
+		return ""
+	}
 	clusterIP := strings.TrimSpace(svc.Spec.ClusterIP)
 	if clusterIP == "" && svc.Spec.Type == v1.ServiceTypeExternalName {
 		return svc.Spec.ExternalName
@@ -96,6 +102,12 @@ func internalServiceHost(svc *v1.Service) string {
 }
 
 func (s *K8SService) isEndpointReachable(ctx context.Context, host string, port int32) bool {
+	if s == nil {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	timeout := s.probeTimeout
 	if timeout <= 0 {
 		timeout = defaultServiceProbeTimeout
