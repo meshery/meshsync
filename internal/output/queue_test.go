@@ -985,3 +985,58 @@ func TestQueuingWriter_RetriesTooLargeDelete(t *testing.T) {
 	assert.Zero(t, metrics.dropCount(DropReasonTooLarge))
 	assert.Len(t, downstream.snapshot(), 1)
 }
+
+func TestIsTooLarge(t *testing.T) {
+	assert.True(t, isTooLarge(meshkitnats.ErrPublish(natsgo.ErrMaxPayload)), "MeshKit error, text only")
+	assert.True(t, isTooLarge(reworded{natsgo.ErrMaxPayload}), "wrapped, different text")
+	assert.False(t, isTooLarge(meshkitnats.ErrPublish(natsgo.ErrConnectionClosed)))
+	assert.False(t, isTooLarge(nil))
+}
+
+// reworded wraps an error without showing its text.
+type reworded struct{ err error }
+
+func (reworded) Error() string   { return "publish failed" }
+func (r reworded) Unwrap() error { return r.err }
+
+func TestQueuingWriter_ThrottlesTooLargeLogPerResource(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	downstream := &fakeQueueDownstream{
+		writeFn: func(obj model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
+			if obj.KubernetesResourceMeta.ResourceVersion == "big" {
+				return natsgo.ErrMaxPayload
+			}
+			return nil
+		},
+	}
+	var logs bytes.Buffer
+	log, err := logger.New("test", logger.Options{Output: &logs})
+	require.NoError(t, err)
+	log.SetLevel(logrus.WarnLevel)
+	metrics := newRecordingQueueMetrics()
+	qw := newQueuingWriter(downstream, log, QueueConfig{Metrics: metrics}, false)
+	defer qw.Shutdown(false)
+
+	// No workers are running, so each event is handled here, one at a time.
+	send := func(name, version string) {
+		require.NoError(t, qw.Write(
+			queueTestResource("v1", testQueueKindPod, "default", name, version), broker.Update, testQueuePipelineConfig()))
+		require.True(t, qw.processNextItem())
+	}
+	warnings := func(name string) int { return strings.Count(logs.String(), "for default/"+name+" (Pod)") }
+
+	for range defaultDropLogInterval - 1 {
+		send("a", "big")
+	}
+	assert.Equal(t, 1, warnings("a"), "only the first drop is logged")
+	send("b", "big")
+	assert.Equal(t, 1, warnings("b"), "another resource is still logged")
+	send("a", "big")
+	assert.Equal(t, 2, warnings("a"), "the 100th drop is logged")
+	assert.Equal(t, defaultDropLogInterval+1, metrics.dropCount(DropReasonTooLarge), "every drop is counted")
+
+	send("a", "small")
+	send("a", "big")
+	assert.Equal(t, 3, warnings("a"), "a successful send starts the count again")
+}

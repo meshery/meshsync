@@ -1,6 +1,7 @@
 package output
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"sync"
@@ -157,6 +158,9 @@ type QueuingWriter struct {
 	drainDeadline time.Time // single absolute deadline shared by drain, workers, and cleanup
 	stateChanged  chan struct{}
 
+	// Too large drops per resource, cleared once it is sent. Guarded by mu.
+	bigDrops map[queuedKey]uint64
+
 	workersWg    sync.WaitGroup
 	shutdownOnce sync.Once
 
@@ -192,6 +196,7 @@ func newQueuingWriter(real Writer, log logger.Handler, cfg QueueConfig, startWor
 		metrics:      normalized.Metrics,
 		queue:        q,
 		pending:      make(map[queuedKey]*keyState),
+		bigDrops:     make(map[queuedKey]uint64),
 		stateChanged: make(chan struct{}),
 	}
 
@@ -400,14 +405,13 @@ func (w *QueuingWriter) processNextItem() bool {
 		}
 
 		err := w.real.Write(ev.obj, ev.evtype, ev.config)
-		if !isDelete && isTooLarge(err) {
+		switch {
+		case err == nil:
+			w.clearBigDrops(key)
+		case !isDelete && isTooLarge(err):
 			// It will never fit, so drop it and move on to the next event.
-			w.metrics.IncDrops(DropReasonTooLarge)
-			w.logWarnf(
-				"meshsync: %s for %s (%s) is over the NATS message size limit, dropping it",
-				ev.evtype, strings.TrimPrefix(key.namespace+"/"+key.name, "/"), key.kind,
-			)
-		} else if err != nil {
+			w.recordBigDrop(key, ev.evtype)
+		default:
 			w.logWarnf(
 				"meshsync: queued write failed for %s/%s (%s, %s), will retry: %v",
 				key.namespace, key.name, key.kind, ev.evtype, err,
@@ -423,9 +427,33 @@ func (w *QueuingWriter) processNextItem() bool {
 	}
 }
 
-// isTooLarge matches on text because MeshKit does not wrap the NATS error.
+// isTooLarge also matches on text because MeshKit does not wrap the NATS error.
 func isTooLarge(err error) bool {
-	return err != nil && strings.Contains(err.Error(), nats.ErrMaxPayload.Error())
+	return err != nil && (errors.Is(err, nats.ErrMaxPayload) || strings.Contains(err.Error(), nats.ErrMaxPayload.Error()))
+}
+
+// recordBigDrop logs the first drop for each resource and then every 100th.
+func (w *QueuingWriter) recordBigDrop(key queuedKey, evtype broker.EventType) {
+	w.metrics.IncDrops(DropReasonTooLarge)
+
+	w.mu.Lock()
+	w.bigDrops[key]++
+	drops := w.bigDrops[key]
+	w.mu.Unlock()
+
+	if drops == 1 || drops%defaultDropLogInterval == 0 {
+		w.logWarnf(
+			"meshsync: %s for %s (%s) is over the NATS message size limit, dropping it (drops: %d); "+
+				"it will not be updated in Meshery until it gets smaller, or the NATS limit is raised and a resync is run",
+			evtype, strings.TrimPrefix(key.namespace+"/"+key.name, "/"), key.kind, drops,
+		)
+	}
+}
+
+func (w *QueuingWriter) clearBigDrops(key queuedKey) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.bigDrops, key)
 }
 
 // popNextEvent removes and returns the chronologically earliest pending event
