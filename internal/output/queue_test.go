@@ -1,17 +1,23 @@
 package output
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/meshery/meshkit/broker"
+	meshkitnats "github.com/meshery/meshkit/broker/nats"
 	meshkiterrors "github.com/meshery/meshkit/errors"
+	"github.com/meshery/meshkit/logger"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
+	natsgo "github.com/nats-io/nats.go"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -908,4 +914,74 @@ func TestQueuingWriter_FailedAddDoesNotBlockDeleteAcceptedDuringBackoff(t *testi
 	assert.Equal(t, broker.Delete, writes[0].evtype)
 	assert.Equal(t, "backoff-doomed", writes[0].obj.KubernetesResourceMeta.Name)
 	assert.Equal(t, "2", writes[0].obj.KubernetesResourceMeta.ResourceVersion)
+}
+
+func TestQueuingWriter_DropsTooLargeUpsert(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var tries atomic.Int64
+	downstream := &fakeQueueDownstream{
+		writeFn: func(obj model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
+			if obj.KubernetesResourceMeta.ResourceVersion == "1" {
+				tries.Add(1)
+				return meshkitnats.ErrPublish(natsgo.ErrMaxPayload)
+			}
+			return nil
+		},
+	}
+	var logs bytes.Buffer
+	log, err := logger.New("test", logger.Options{Output: &logs})
+	require.NoError(t, err)
+	log.SetLevel(logrus.WarnLevel)
+	metrics := newRecordingQueueMetrics()
+	qw := newQueuingWriter(downstream, log, QueueConfig{
+		WorkerCount: 1, Metrics: metrics, RateLimiter: fastRateLimiter(), DrainTimeout: 200 * time.Millisecond,
+	}, false)
+	cfg := testQueuePipelineConfig()
+
+	// The big Add is dropped, and the Delete behind it still goes out.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "big", "1"), broker.Add, cfg))
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "big", "2"), broker.Delete, cfg))
+	// Nothing is queued behind this one, so only the drop itself can end the retries.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "", "big-alone", "1"), broker.Update, cfg))
+
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	assert.Equal(t, int64(2), tries.Load(), "each big message is tried once")
+	assert.Equal(t, 2, metrics.dropCount(DropReasonTooLarge))
+	assert.Empty(t, qw.pending)
+	assert.Equal(t, 1, strings.Count(logs.String(), "for default/big (Pod) is over"))
+	assert.Equal(t, 1, strings.Count(logs.String(), "for big-alone (Pod) is over"))
+	writes := downstream.snapshot()
+	require.Len(t, writes, 1)
+	assert.Equal(t, broker.Delete, writes[0].evtype)
+}
+
+// Deletes are never dropped, so a too large one is still retried.
+func TestQueuingWriter_RetriesTooLargeDelete(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var tries atomic.Int64
+	downstream := &fakeQueueDownstream{
+		writeFn: func(model.KubernetesResource, broker.EventType, config.PipelineConfig) error {
+			if tries.Add(1) < 3 {
+				return meshkitnats.ErrPublish(natsgo.ErrMaxPayload)
+			}
+			return nil
+		},
+	}
+	metrics := newRecordingQueueMetrics()
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount: 1, Metrics: metrics, RateLimiter: fastRateLimiter(),
+	}, false)
+
+	require.NoError(t, qw.Write(
+		queueTestResource("v1", testQueueKindPod, "default", "big", "1"), broker.Delete, testQueuePipelineConfig()))
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	assert.Equal(t, int64(3), tries.Load())
+	assert.Zero(t, metrics.dropCount(DropReasonTooLarge))
+	assert.Len(t, downstream.snapshot(), 1)
 }

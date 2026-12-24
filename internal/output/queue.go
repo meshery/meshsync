@@ -2,6 +2,7 @@ package output
 
 import (
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -9,6 +10,7 @@ import (
 	"github.com/meshery/meshkit/logger"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
+	"github.com/nats-io/nats.go"
 	"k8s.io/client-go/util/workqueue"
 )
 
@@ -38,6 +40,9 @@ const (
 	// DropReasonQueueFull is the reason passed to QueueMetrics.IncDrops when an
 	// Add/Update event is dropped because the queue reached QueueSize.
 	DropReasonQueueFull = "queue_full"
+
+	// DropReasonTooLarge is used when an Add/Update is over the NATS size limit.
+	DropReasonTooLarge = "too_large"
 
 	defaultDropLogInterval = 100
 )
@@ -394,7 +399,15 @@ func (w *QueuingWriter) processNextItem() bool {
 			return true
 		}
 
-		if err := w.real.Write(ev.obj, ev.evtype, ev.config); err != nil {
+		err := w.real.Write(ev.obj, ev.evtype, ev.config)
+		if !isDelete && isTooLarge(err) {
+			// It will never fit, so drop it and move on to the next event.
+			w.metrics.IncDrops(DropReasonTooLarge)
+			w.logWarnf(
+				"meshsync: %s for %s (%s) is over the NATS message size limit, dropping it",
+				ev.evtype, strings.TrimPrefix(key.namespace+"/"+key.name, "/"), key.kind,
+			)
+		} else if err != nil {
 			w.logWarnf(
 				"meshsync: queued write failed for %s/%s (%s, %s), will retry: %v",
 				key.namespace, key.name, key.kind, ev.evtype, err,
@@ -408,6 +421,11 @@ func (w *QueuingWriter) processNextItem() bool {
 			return true
 		}
 	}
+}
+
+// isTooLarge matches on text because MeshKit does not wrap the NATS error.
+func isTooLarge(err error) bool {
+	return err != nil && strings.Contains(err.Error(), nats.ErrMaxPayload.Error())
 }
 
 // popNextEvent removes and returns the chronologically earliest pending event
@@ -526,8 +544,9 @@ func insertDeleteBySeq(st *keyState, ev *queuedEvent) {
 	st.pendingDeletes = slices.Insert(st.pendingDeletes, idx, ev)
 }
 
-// finishSucceededEvent marks the in-flight write complete and returns true if
-// another event for key should be drained immediately before releasing the key.
+// finishSucceededEvent marks the in-flight write complete (sent, or dropped as
+// too large) and returns true if another event for key should be drained
+// immediately before releasing the key.
 func (w *QueuingWriter) finishSucceededEvent(key queuedKey) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
