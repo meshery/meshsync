@@ -425,3 +425,58 @@ func TestLoadBalancerHostRejectsPendingSentinels(t *testing.T) {
 		})
 	}
 }
+
+func TestK8SServiceNilReceiverDoesNotPanic(t *testing.T) {
+	var s *K8SService
+	var kr KubernetesResource
+	if err := s.Process([]byte(`{}`), &kr, broker.Add); err == nil {
+		t.Fatal("nil K8SService.Process returned nil, want error")
+	}
+	if urls := s.extractServiceURLs(context.Background(), &v1.Service{}); len(urls) != 0 {
+		t.Fatalf("nil K8SService.extractServiceURLs = %v, want empty", urls)
+	}
+	if s.isEndpointReachable(context.Background(), "127.0.0.1", 80) {
+		t.Fatal("nil K8SService.isEndpointReachable = true, want false")
+	}
+	const wantURL = "http://10.96.0.20:8080"
+	if urls := s.appendValidatedURL(nil, "10.96.0.20", 8080); !slices.Equal(urls, []string{wantURL}) {
+		t.Fatalf("nil K8SService.appendValidatedURL = %v, want [%s]", urls, wantURL)
+	}
+	if u, err := s.validateURL("10.96.0.20", 8080); err != nil || u != wantURL {
+		t.Fatalf("nil K8SService.validateURL = (%q, %v), want (%q, nil)", u, err, wantURL)
+	}
+}
+
+func TestK8SServiceNilServiceDoesNotPanic(t *testing.T) {
+	s := &K8SService{}
+	if urls := s.extractServiceURLs(context.Background(), nil); len(urls) != 0 {
+		t.Fatalf("extractServiceURLs(nil) = %v, want empty", urls)
+	}
+	if host, ok := loadBalancerHost(nil); ok || host != "" {
+		t.Fatalf("loadBalancerHost(nil) = (%q, %v), want (\"\", false)", host, ok)
+	}
+	if host := internalServiceHost(nil); host != "" {
+		t.Fatalf("internalServiceHost(nil) = %q, want \"\"", host)
+	}
+}
+
+func TestK8SServiceNilContextDoesNotPanic(t *testing.T) {
+	called := false
+	s := &K8SService{
+		probeTimeout: 50 * time.Millisecond,
+		dialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			called = true
+			if ctx == nil {
+				t.Fatal("expected non-nil derived context")
+			}
+			return nil, context.DeadlineExceeded
+		},
+	}
+	//nolint:staticcheck // SA1012: intentionally verifying nil context fallback.
+	if s.isEndpointReachable(nil, "127.0.0.1", 80) {
+		t.Fatal("isEndpointReachable(nil, ...) = true, want false")
+	}
+	if !called {
+		t.Fatal("expected dialContext to be called")
+	}
+}
