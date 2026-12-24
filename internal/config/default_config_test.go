@@ -21,26 +21,26 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestDefaultPipelinesExcludeNonListableAndDuplicateEntries(t *testing.T) {
-	removed := []string{
-		// Group 2: non-listable, create-only endpoints
-		"binding.v1.",
-		"localsubjectaccessreview.v1.authorization.k8s.io",
-		"selfsubjectaccessreview.v1.authorization.k8s.io",
-		"selfsubjectreview.v1.authentication.k8s.io",
-		"selfsubjectrulesreview.v1.authorization.k8s.io",
-		"subjectaccessreview.v1.authorization.k8s.io",
-		"tokenrequest.v1.authentication.k8s.io",
-		"tokenreview.v1.authentication.k8s.io",
-		// Group 3: non-Kubernetes entries (service.apis tracked separately in #732)
-		"container.v1.core",
-		"volume.v1.",
-		// Group 4: duplicate entry superseded by nodes.v1.
-		"node.v1.",
-	}
+var removedDefaultEntries = []string{
+	// Group 2: non-listable, create-only endpoints
+	"binding.v1.",
+	"localsubjectaccessreview.v1.authorization.k8s.io",
+	"selfsubjectaccessreview.v1.authorization.k8s.io",
+	"selfsubjectreview.v1.authentication.k8s.io",
+	"selfsubjectrulesreview.v1.authorization.k8s.io",
+	"subjectaccessreview.v1.authorization.k8s.io",
+	"tokenrequest.v1.authentication.k8s.io",
+	"tokenreview.v1.authentication.k8s.io",
+	// Group 3: non-Kubernetes entries (service.apis tracked separately in #732)
+	"container.v1.core",
+	"volume.v1.",
+	// Group 4: duplicate entry superseded by nodes.v1.
+	"node.v1.",
+}
 
+func TestDefaultPipelinesExcludeNonListableAndDuplicateEntries(t *testing.T) {
 	for key, pipelines := range Pipelines {
-		for _, entry := range removed {
+		for _, entry := range removedDefaultEntries {
 			assert.False(t, pipelines.Contains(entry), "default pipelines[%q] must not contain %q", key, entry)
 		}
 	}
@@ -54,7 +54,9 @@ func TestPopulateConfigsFromMap_BlacklistRetainsNodesAndExcludesRemovedDefaults(
 	})
 	require.NoError(t, err)
 	assert.True(t, cfg.Pipelines[GlobalResourceKey].Contains("nodes.v1."))
-	assert.False(t, cfg.Pipelines[GlobalResourceKey].Contains("node.v1."))
-	assert.False(t, cfg.Pipelines[LocalResourceKey].Contains("container.v1.core"))
-	assert.False(t, cfg.Pipelines[GlobalResourceKey].Contains("tokenreview.v1.authentication.k8s.io"))
+	for key, pipelines := range cfg.Pipelines {
+		for _, entry := range removedDefaultEntries {
+			assert.False(t, pipelines.Contains(entry), "returned pipelines[%q] must not contain %q", key, entry)
+		}
+	}
 }
