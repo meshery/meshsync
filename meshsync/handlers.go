@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"reflect"
-	"slices"
 	"strings"
 	"time"
 
@@ -611,6 +610,20 @@ func (h *Handler) handleActiveExecRequest() {
 	}
 }
 
+func (h *Handler) serverVersion() string {
+	if h.Config != nil {
+		serverCfg := make(map[string]string)
+		if err := h.Config.GetObject(config.ServerKey, &serverCfg); err != nil {
+			if h.Log != nil {
+				h.Log.Debugf("falling back to default server version: %v", err)
+			}
+		} else if serverCfg["version"] != "" {
+			return serverCfg["version"]
+		}
+	}
+	return config.Server["version"]
+}
+
 func (h *Handler) publishMeshSyncMeta() {
 	h.logDebugf("Publishing MeshSync metadata to the subject")
 	if h.Broker == nil {
@@ -618,7 +631,7 @@ func (h *Handler) publishMeshSyncMeta() {
 		return
 	}
 	err := h.Broker.Publish("meshsync-meta", &broker.Message{
-		Object: config.Server["version"],
+		Object: h.serverVersion(),
 	})
 	if err != nil {
 		h.logError(err)
@@ -947,8 +960,9 @@ func (h *Handler) applyCRDToPipelinesLocked(
 		// duplicate pipeline configs - which in turn register duplicate informer
 		// event handlers and double-publish every resource. Only register (and
 		// resync for) resources we are not already watching. A CRD named in the
-		// watch-list blacklist is never registered.
-		if pipelines.Contains(name) || slices.Contains(h.BlackList, name) {
+		// watch-list blacklist or managed by Tier-3 in tiered mode is not
+		// registered in Tier-1 global pipelines.
+		if pipelines.Contains(name) || isBlacklisted(h.BlackList, name) || h.isTier3ManagedCRD(h.loadDiscoveryConfigLocked(), name) {
 			return pipelines, false
 		}
 		return pipelines.Add(crdPipelineConfigFor(h.watchList, name)), true

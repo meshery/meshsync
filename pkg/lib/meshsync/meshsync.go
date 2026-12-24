@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -93,8 +94,9 @@ func runWithPlatformRegistry(
 		return err
 	}
 
-	config.Server["version"] = options.Version
-	err = cfg.SetObject(config.ServerKey, config.Server)
+	serverCfg := maps.Clone(config.Server)
+	serverCfg["version"] = options.Version
+	err = cfg.SetObject(config.ServerKey, serverCfg)
 	if err != nil {
 		return err
 	}
@@ -105,8 +107,10 @@ func runWithPlatformRegistry(
 	// controller and can roll the Deployment to the reporter's own version.
 	// The running version is still advertised over the broker (meshsync-meta).
 
-	// pass configs from crd to default configs
+	// Keep package-level defaults immutable so concurrent embedded Run calls
+	// neither race on globals nor overwrite another cluster's watch list.
 	pipelines := config.Pipelines
+	listeners := config.Listeners
 	if crdConfigs != nil {
 		// Use the CRD-derived pipelines whenever a config was produced, even
 		// if the watch-list filtered down to zero pipelines: an explicit
@@ -122,7 +126,7 @@ func runWithPlatformRegistry(
 		pipelines = crdConfigs.Pipelines
 
 		if len(crdConfigs.Listeners) > 0 {
-			config.Listeners = crdConfigs.Listeners
+			listeners = crdConfigs.Listeners
 		}
 	}
 
@@ -133,7 +137,7 @@ func runWithPlatformRegistry(
 		return err
 	}
 
-	err = cfg.SetObject(config.ListenersKey, config.Listeners)
+	err = cfg.SetObject(config.ListenersKey, listeners)
 	if err != nil {
 		return err
 	}
@@ -539,8 +543,11 @@ func determineUseCRDFlag(
 	// theoretically CRD could be present even in file output mode.
 	// hence check if CRD are present in the cluster,
 	// and only skip them if it is not present.
-	crd, errGetMeshsyncCRD := config.GetMeshsyncCRD(kubeClient.DynamicKubeClient)
-	useCRDFlag := crd != nil && errGetMeshsyncCRD == nil
+	useCRDFlag := false
+	if kubeClient != nil {
+		crd, errGetMeshsyncCRD := config.GetMeshsyncCRD(kubeClient.DynamicKubeClient)
+		useCRDFlag = crd != nil && errGetMeshsyncCRD == nil
+	}
 	if useCRDFlag {
 		logDebugf(
 			log,
@@ -561,6 +568,9 @@ func determineUseCRDFlag(
 func getMeshsyncCRDConfigs(useCRDFlag bool, kubeClient *mesherykube.Client) (*config.MeshsyncConfig, error) {
 	if useCRDFlag {
 		// get configs from meshsync crd if available
+		if kubeClient == nil {
+			return config.GetMeshsyncCRDConfigs(nil)
+		}
 		return config.GetMeshsyncCRDConfigs(kubeClient.DynamicKubeClient)
 	}
 	// get configs from local variable

@@ -384,3 +384,26 @@ func TestInformerResyncVsFreshDiscoveryRecovery(t *testing.T) {
 		}, time.Second, 5*time.Millisecond)
 	})
 }
+
+type stubStep struct {
+	fn func(*Request) *Result
+}
+
+func (s stubStep) Exec(req *Request) *Result { return s.fn(req) }
+func (s stubStep) Cancel() error             { return nil }
+
+func TestStageRun_NilRequestDoesNotPanic(t *testing.T) {
+	st := &Stage{
+		Name: "nil-request-stage",
+		Steps: []Step{
+			stubStep{fn: func(_ *Request) *Result {
+				return &Result{Data: "ok"}
+			}},
+		},
+	}
+
+	res := st.run(nil)
+	require.NotNil(t, res)
+	require.NoError(t, res.Error)
+	assert.Equal(t, "ok", res.Data)
+}
