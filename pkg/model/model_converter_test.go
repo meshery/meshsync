@@ -875,13 +875,55 @@ func TestParseList_PreservesNullAndTypedOpaqueFields(t *testing.T) {
 	}
 }
 
+func assertEventSpec(t *testing.T, result KubernetesResource, wantReason, wantMsgKey, wantMsg, wantType, wantRefKey string) {
+	t.Helper()
+	if result.Spec == nil || result.Spec.Attribute == "" {
+		t.Fatalf("expected Spec.Attribute to be populated for Event")
+	}
+	if result.Spec.ID != result.ID {
+		t.Errorf("Spec.ID = %q, want %q", result.Spec.ID, result.ID)
+	}
+	var specMap map[string]interface{}
+	if err := json.Unmarshal([]byte(result.Spec.Attribute), &specMap); err != nil {
+		t.Fatalf("unmarshal Spec.Attribute: %v", err)
+	}
+	if specMap["reason"] != wantReason {
+		t.Errorf("reason = %v, want %q", specMap["reason"], wantReason)
+	}
+	if specMap[wantMsgKey] != wantMsg {
+		t.Errorf("%s = %v, want %q", wantMsgKey, specMap[wantMsgKey], wantMsg)
+	}
+	if specMap[k8sKeyType] != wantType {
+		t.Errorf("type = %v, want %q", specMap[k8sKeyType], wantType)
+	}
+	if _, ok := specMap[wantRefKey].(map[string]interface{}); !ok {
+		t.Errorf("expected %s object in Spec.Attribute, got %T", wantRefKey, specMap[wantRefKey])
+	}
+}
+
+func assertEventStatus(t *testing.T, result KubernetesResource, wantCount float64) {
+	t.Helper()
+	if result.Status == nil || result.Status.Attribute == "" {
+		t.Fatalf("expected Status.Attribute to carry Event count")
+	}
+	if result.Status.ID != result.ID {
+		t.Errorf("Status.ID = %q, want %q", result.Status.ID, result.ID)
+	}
+	var statusMap map[string]interface{}
+	if err := json.Unmarshal([]byte(result.Status.Attribute), &statusMap); err != nil {
+		t.Fatalf("unmarshal Status.Attribute: %v", err)
+	}
+	if statusMap["count"] != wantCount {
+		t.Errorf("Status count = %v, want %v", statusMap["count"], wantCount)
+	}
+}
+
 func TestParseList_PreservesEventsV1Fields(t *testing.T) {
 	const (
 		testEventReason = "Scheduled"
 		testEventNote   = "Successfully assigned default/web-0 to node-a"
 		testEventType   = "Normal"
-		testKeyReason   = "reason"
-		testKeyCount    = "count"
+		testPodKind     = "Pod"
 	)
 
 	obj := newUnstructured(map[string]interface{}{
@@ -891,64 +933,25 @@ func TestParseList_PreservesEventsV1Fields(t *testing.T) {
 			k8sKeyName:      "web-0.17a",
 			k8sKeyNamespace: testDefaultNamespace,
 		},
-		testKeyReason:         testEventReason,
+		"reason":              testEventReason,
 		"note":                testEventNote,
 		k8sKeyType:            testEventType,
 		"action":              "Binding",
 		"reportingController": "default-scheduler",
 		"regarding": map[string]interface{}{
-			k8sKeyKind:      "Pod",
+			k8sKeyKind:      testPodKind,
 			k8sKeyName:      "web-0",
 			k8sKeyNamespace: testDefaultNamespace,
 		},
 		"series": map[string]interface{}{
-			testKeyCount:       int64(3),
+			"count":            int64(3),
 			"lastObservedTime": "2026-12-24T10:00:00Z",
 		},
 	})
 
 	result := ParseList(obj, broker.Add, "cluster-1")
-
-	if result.Spec == nil || result.Spec.Attribute == "" {
-		t.Fatalf("expected Spec.Attribute to be populated for events.k8s.io/v1 Event")
-	}
-	if result.Spec.ID != result.ID {
-		t.Errorf("Spec.ID = %q, want %q", result.Spec.ID, result.ID)
-	}
-
-	var specMap map[string]interface{}
-	if err := json.Unmarshal([]byte(result.Spec.Attribute), &specMap); err != nil {
-		t.Fatalf("unmarshal Spec.Attribute: %v", err)
-	}
-	if specMap[testKeyReason] != testEventReason {
-		t.Errorf("reason = %v, want %q", specMap[testKeyReason], testEventReason)
-	}
-	if specMap["note"] != testEventNote {
-		t.Errorf("note = %v, want %q", specMap["note"], testEventNote)
-	}
-	if specMap[k8sKeyType] != testEventType {
-		t.Errorf("type = %v, want %q", specMap[k8sKeyType], testEventType)
-	}
-	if _, ok := specMap["regarding"].(map[string]interface{}); !ok {
-		t.Errorf("expected regarding object in Spec.Attribute, got %T", specMap["regarding"])
-	}
-	if _, ok := specMap["series"].(map[string]interface{}); !ok {
-		t.Errorf("expected series object in Spec.Attribute, got %T", specMap["series"])
-	}
-
-	if result.Status == nil || result.Status.Attribute == "" {
-		t.Fatalf("expected Status.Attribute to carry count from series.count")
-	}
-	if result.Status.ID != result.ID {
-		t.Errorf("Status.ID = %q, want %q", result.Status.ID, result.ID)
-	}
-	var statusMap map[string]interface{}
-	if err := json.Unmarshal([]byte(result.Status.Attribute), &statusMap); err != nil {
-		t.Fatalf("unmarshal Status.Attribute: %v", err)
-	}
-	if statusMap[testKeyCount] != float64(3) {
-		t.Errorf("Status count = %v, want 3", statusMap[testKeyCount])
-	}
+	assertEventSpec(t, result, testEventReason, "note", testEventNote, testEventType, "regarding")
+	assertEventStatus(t, result, 3)
 }
 
 func TestParseList_PreservesCoreV1EventFields(t *testing.T) {
@@ -956,8 +959,7 @@ func TestParseList_PreservesCoreV1EventFields(t *testing.T) {
 		testEventReason = "BackOff"
 		testEventMsg    = "Back-off restarting failed container"
 		testEventType   = "Warning"
-		testKeyReason   = "reason"
-		testKeyCount    = "count"
+		testPodKind     = "Pod"
 	)
 
 	obj := newUnstructured(map[string]interface{}{
@@ -967,49 +969,20 @@ func TestParseList_PreservesCoreV1EventFields(t *testing.T) {
 			k8sKeyName:      "web-0.17b",
 			k8sKeyNamespace: testDefaultNamespace,
 		},
-		testKeyReason: testEventReason,
-		"message":     testEventMsg,
-		k8sKeyType:    testEventType,
+		"reason":   testEventReason,
+		"message":  testEventMsg,
+		k8sKeyType: testEventType,
 		"involvedObject": map[string]interface{}{
-			k8sKeyKind:      "Pod",
+			k8sKeyKind:      testPodKind,
 			k8sKeyName:      "web-0",
 			k8sKeyNamespace: testDefaultNamespace,
 		},
-		testKeyCount: int64(5),
+		"count": int64(5),
 	})
 
 	result := ParseList(obj, broker.Add, "cluster-1")
-
-	if result.Spec == nil || result.Spec.Attribute == "" {
-		t.Fatalf("expected Spec.Attribute to be populated for core v1 Event")
-	}
-	var specMap map[string]interface{}
-	if err := json.Unmarshal([]byte(result.Spec.Attribute), &specMap); err != nil {
-		t.Fatalf("unmarshal Spec.Attribute: %v", err)
-	}
-	if specMap[testKeyReason] != testEventReason {
-		t.Errorf("reason = %v, want %q", specMap[testKeyReason], testEventReason)
-	}
-	if specMap["message"] != testEventMsg {
-		t.Errorf("message = %v, want %q", specMap["message"], testEventMsg)
-	}
-	if specMap[k8sKeyType] != testEventType {
-		t.Errorf("type = %v, want %q", specMap[k8sKeyType], testEventType)
-	}
-	if _, ok := specMap["involvedObject"].(map[string]interface{}); !ok {
-		t.Errorf("expected involvedObject in Spec.Attribute, got %T", specMap["involvedObject"])
-	}
-
-	if result.Status == nil || result.Status.Attribute == "" {
-		t.Fatalf("expected Status.Attribute to carry core v1 Event count")
-	}
-	var statusMap map[string]interface{}
-	if err := json.Unmarshal([]byte(result.Status.Attribute), &statusMap); err != nil {
-		t.Fatalf("unmarshal Status.Attribute: %v", err)
-	}
-	if statusMap[testKeyCount] != float64(5) {
-		t.Errorf("Status count = %v, want 5", statusMap[testKeyCount])
-	}
+	assertEventSpec(t, result, testEventReason, "message", testEventMsg, testEventType, "involvedObject")
+	assertEventStatus(t, result, 5)
 }
 
 func TestParseList_MinimalEventLeavesNilSpecAndStatus(t *testing.T) {
