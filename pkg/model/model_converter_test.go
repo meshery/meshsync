@@ -30,6 +30,8 @@ const (
 	k8sKeyManager     = "manager"
 	k8sKeyOperation   = "operation"
 	k8sKeyApp         = "app"
+	testKeyReason     = "reason"
+	testKeyCount      = "count"
 
 	testDefaultNamespace     = "default"
 	testConfigMapKind        = "ConfigMap"
@@ -933,7 +935,7 @@ func TestParseList_PreservesEventsV1Fields(t *testing.T) {
 			k8sKeyName:      "web-0.17a",
 			k8sKeyNamespace: testDefaultNamespace,
 		},
-		"reason":              testEventReason,
+		testKeyReason:         testEventReason,
 		"note":                testEventNote,
 		k8sKeyType:            testEventType,
 		"action":              "Binding",
@@ -944,7 +946,7 @@ func TestParseList_PreservesEventsV1Fields(t *testing.T) {
 			k8sKeyNamespace: testDefaultNamespace,
 		},
 		"series": map[string]interface{}{
-			"count":            int64(3),
+			testKeyCount:       int64(3),
 			"lastObservedTime": "2026-12-24T10:00:00Z",
 		},
 	})
@@ -969,15 +971,15 @@ func TestParseList_PreservesCoreV1EventFields(t *testing.T) {
 			k8sKeyName:      "web-0.17b",
 			k8sKeyNamespace: testDefaultNamespace,
 		},
-		"reason":   testEventReason,
-		"message":  testEventMsg,
-		k8sKeyType: testEventType,
+		testKeyReason: testEventReason,
+		"message":     testEventMsg,
+		k8sKeyType:    testEventType,
 		"involvedObject": map[string]interface{}{
 			k8sKeyKind:      testPodKind,
 			k8sKeyName:      "web-0",
 			k8sKeyNamespace: testDefaultNamespace,
 		},
-		"count": int64(5),
+		testKeyCount: int64(5),
 	})
 
 	result := ParseList(obj, broker.Add, "cluster-1")
@@ -1013,9 +1015,9 @@ func TestParseList_CustomEventCRDNotTreatedAsK8sEvent(t *testing.T) {
 			k8sKeyName:      "custom-release-event",
 			k8sKeyNamespace: testDefaultNamespace,
 		},
-		k8sKeyType: testCustomEventType,
-		"reason":   "promoted",
-		"count":    int64(2),
+		k8sKeyType:    testCustomEventType,
+		testKeyReason: "promoted",
+		testKeyCount:  int64(2),
 	})
 
 	result := ParseList(obj, broker.Add, "cluster-1")
