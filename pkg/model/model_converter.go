@@ -310,8 +310,15 @@ func ParseList(
 	return result
 }
 
+func isKubernetesEvent(apiVersion, kind string) bool {
+	if kind != eventKind {
+		return false
+	}
+	return apiVersion == "v1" || strings.HasPrefix(apiVersion, "events.k8s.io/")
+}
+
 func populateEventAttributes(result *KubernetesResource, obj map[string]interface{}) {
-	if result == nil || result.Kind != eventKind || obj == nil {
+	if result == nil || !isKubernetesEvent(result.APIVersion, result.Kind) || obj == nil {
 		return
 	}
 	if result.Spec == nil {

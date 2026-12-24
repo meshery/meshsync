@@ -1003,3 +1003,29 @@ func TestParseList_MinimalEventLeavesNilSpecAndStatus(t *testing.T) {
 		t.Errorf("expected nil Status for minimal Event, got %+v", result.Status)
 	}
 }
+
+func TestParseList_CustomEventCRDNotTreatedAsK8sEvent(t *testing.T) {
+	const testCustomEventType = "release"
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: testWidgetAPIVersion,
+		k8sKeyKind:       eventKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "custom-release-event",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		k8sKeyType: testCustomEventType,
+		"reason":   "promoted",
+		"count":    int64(2),
+	})
+
+	result := ParseList(obj, broker.Add, "cluster-1")
+	if result.Spec != nil {
+		t.Errorf("expected nil Spec for custom CRD named Event, got %+v", result.Spec)
+	}
+	if result.Status != nil {
+		t.Errorf("expected nil Status for custom CRD named Event, got %+v", result.Status)
+	}
+	if result.Type != testCustomEventType {
+		t.Errorf("Type = %q, want %q", result.Type, testCustomEventType)
+	}
+}
