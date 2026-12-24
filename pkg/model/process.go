@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -29,7 +30,10 @@ type K8SService struct {
 }
 
 func (s *K8SService) Process(data []byte, k8sresource *KubernetesResource, evtype broker.EventType) error {
-	if s == nil || evtype == broker.Delete || k8sresource == nil {
+	if s == nil {
+		return errors.New("nil K8SService processor")
+	}
+	if evtype == broker.Delete || k8sresource == nil {
 		return nil
 	}
 
@@ -105,6 +109,7 @@ func (s *K8SService) isEndpointReachable(ctx context.Context, host string, port 
 	if s == nil {
 		return false
 	}
+	// Defensive fallback for unexported callers/tests that pass nil; Process passes context.Background().
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -144,6 +149,7 @@ func setServiceCapabilities(k8sresource *KubernetesResource, urls []string) {
 	}
 }
 
+// validateURL is nil-safe (does not access s) so appendValidatedURL and direct callers on nil *K8SService cannot panic.
 func (s *K8SService) validateURL(address string, port int32) (serviceurl string, err error) {
 	trimmed := strings.TrimSpace(address)
 	// Headless ClusterIP services set ClusterIP to "None", and ExternalName /

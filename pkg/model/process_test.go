@@ -429,14 +429,21 @@ func TestLoadBalancerHostRejectsPendingSentinels(t *testing.T) {
 func TestK8SServiceNilReceiverDoesNotPanic(t *testing.T) {
 	var s *K8SService
 	var kr KubernetesResource
-	if err := s.Process([]byte(`{}`), &kr, broker.Add); err != nil {
-		t.Fatalf("nil K8SService.Process returned error: %v", err)
+	if err := s.Process([]byte(`{}`), &kr, broker.Add); err == nil {
+		t.Fatal("nil K8SService.Process returned nil, want error")
 	}
 	if urls := s.extractServiceURLs(context.Background(), &v1.Service{}); len(urls) != 0 {
 		t.Fatalf("nil K8SService.extractServiceURLs = %v, want empty", urls)
 	}
 	if s.isEndpointReachable(context.Background(), "127.0.0.1", 80) {
 		t.Fatal("nil K8SService.isEndpointReachable = true, want false")
+	}
+	const wantURL = "http://10.96.0.20:8080"
+	if urls := s.appendValidatedURL(nil, "10.96.0.20", 8080); !slices.Equal(urls, []string{wantURL}) {
+		t.Fatalf("nil K8SService.appendValidatedURL = %v, want [%s]", urls, wantURL)
+	}
+	if u, err := s.validateURL("10.96.0.20", 8080); err != nil || u != wantURL {
+		t.Fatalf("nil K8SService.validateURL = (%q, %v), want (%q, nil)", u, err, wantURL)
 	}
 }
 
