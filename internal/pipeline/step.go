@@ -138,9 +138,12 @@ func (si *StartInformers) Exec(request *Request) *Result {
 	}
 
 	si.informer.Start(si.stopChan)
-	if si.onStarted != nil && request != nil {
+	// No data means that no informer was registered, so there is nothing to hand over.
+	if si.onStarted != nil && request != nil && request.Data != nil {
 		if stores, ok := request.Data.(map[string]cache.Store); ok {
 			si.onStarted(stores)
+		} else if si.log != nil {
+			si.log.Warnf("unexpected pipeline request data type %T (expected map[string]cache.Store); informer stores not handed over before the cache sync", request.Data)
 		}
 	}
 
