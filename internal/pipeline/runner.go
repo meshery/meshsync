@@ -35,6 +35,9 @@ func (st *Stage) run(request *Request) *Result {
 	if st == nil || len(st.Steps) == 0 {
 		return &Result{Error: ErrEmptyPipeline("stage has no steps")}
 	}
+	if request == nil {
+		request = &Request{}
+	}
 
 	res := &Result{}
 	ran := false
