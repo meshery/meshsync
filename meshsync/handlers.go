@@ -990,6 +990,7 @@ const (
 
 // nextBatchLen returns how many leading objects fit in one message. It is at
 // least 1, so an object that is too big is sent alone and cannot sink others.
+// An object that fails to marshal is also sent alone, so Publish reports the error.
 func nextBatchLen(objects []model.KubernetesResource) int {
 	limit := min(len(objects), snapshotBatchItems)
 	total := 0
@@ -1009,7 +1010,11 @@ func resourceNames(objects []model.KubernetesResource) string {
 	for _, obj := range objects {
 		name := obj.Kind
 		if meta := obj.KubernetesResourceMeta; meta != nil {
-			name = fmt.Sprintf("%s %s/%s", obj.Kind, meta.Namespace, meta.Name)
+			if meta.Namespace == "" {
+				name = fmt.Sprintf("%s %s", obj.Kind, meta.Name)
+			} else {
+				name = fmt.Sprintf("%s %s/%s", obj.Kind, meta.Namespace, meta.Name)
+			}
 		}
 		names = append(names, name)
 	}

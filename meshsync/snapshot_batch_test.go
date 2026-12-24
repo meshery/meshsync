@@ -113,3 +113,28 @@ func TestPublishInformerStoreKeepsCountLimit(t *testing.T) {
 	assert.Len(t, b.batches[1], 5)
 	assert.Len(t, b.batches[2], 2)
 }
+
+func TestNextBatchLenIsolatesUnmarshalableObject(t *testing.T) {
+	good := model.KubernetesResource{Kind: queueTestKind}
+	bad := model.KubernetesResource{ComponentMetadata: map[string]any{"bad": make(chan int)}}
+	objects := []model.KubernetesResource{good, good, bad, good, good}
+
+	var got []int
+	for len(objects) > 0 {
+		n := nextBatchLen(objects)
+		got = append(got, n)
+		objects = objects[n:]
+	}
+
+	assert.Equal(t, []int{2, 1, 2}, got)
+}
+
+func TestResourceNames(t *testing.T) {
+	objects := []model.KubernetesResource{
+		{Kind: "Node", KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{Name: "node-1"}},
+		{Kind: testPodKind, KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{Namespace: "default", Name: "web"}},
+		{Kind: "Unknown"},
+	}
+
+	assert.Equal(t, "Node node-1, Pod default/web, Unknown", resourceNames(objects))
+}
