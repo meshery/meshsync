@@ -36,6 +36,7 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 			objCasted, ok := asUnstructured(obj)
 			if !ok {
 				ri.logErrorf("RegisterInformer::AddFunc: unexpected or nil object type %T in add event; skipping", obj)
+				ri.snapshot.recordWriteFailure(ri.config.Name)
 				return
 			}
 			err := ri.publishItem(objCasted, broker.Add, ri.config)
@@ -107,7 +108,8 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 }
 
 func (ri *RegisterInformer) registerHandlers(s cache.SharedIndexInformer) {
-	s.AddEventHandler(ri.GetEventHandlers()) // nolint
+	registration, err := s.AddEventHandler(ri.GetEventHandlers())
+	ri.snapshot.track(ri.config.Name, registration, err)
 }
 
 func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype broker.EventType, config internalconfig.PipelineConfig) error {
@@ -131,11 +133,9 @@ func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype b
 
 	k8sResource := model.ParseList(*obj, evtype, ri.clusterID)
 
-	if err := ri.emit(
-		model.NewKubernetesDiscoveredResource(k8sResource, ri.clusterID),
-		evtype,
-		config,
-	); err != nil {
+	if err := ri.snapshot.write(config.Name, func() error {
+		return ri.emit(model.NewKubernetesDiscoveredResource(k8sResource, ri.clusterID), evtype, config)
+	}); err != nil {
 		ri.logError(ErrWriteOutput(config.Name, err))
 		return err
 	}

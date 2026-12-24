@@ -58,7 +58,12 @@ func ParseMeshsyncCR(crd *unstructured.Unstructured) (*MeshsyncConfig, error) {
 		return nil, err
 	}
 	if useLocalDefault {
-		return GetMeshsyncCRDConfigsLocal()
+		cfg, err := GetMeshsyncCRDConfigsLocal()
+		if err != nil {
+			return nil, err
+		}
+		applyTierConfig(cfg, configMap.Data)
+		return cfg, nil
 	}
 
 	// PopulateConfigs already returns ErrInitConfig-wrapped errors, so return it
@@ -89,7 +94,7 @@ func extractWatchListConfigMap(crd *unstructured.Unstructured) (corev1.ConfigMap
 		return corev1.ConfigMap{}, false, ErrInitConfig(err)
 	}
 	if isEmptyWatchListData(configMap.Data) {
-		return corev1.ConfigMap{}, true, nil
+		return configMap, true, nil
 	}
 	return configMap, false, nil
 }
@@ -385,17 +390,24 @@ func PopulateConfigsFromMap(data map[string]string) (*MeshsyncConfig, error) {
 		populatePipelinesFromBlackList(meshsyncConfig)
 	}
 
-	// Parse optional tier-config. A malformed tier-config is reported loudly
-	// but is intentionally non-fatal so it never takes down the existing
-	// whitelist/blacklist path.
+	applyTierConfig(meshsyncConfig, data)
+
+	return meshsyncConfig, nil
+}
+
+// applyTierConfig parses the optional tier-config key onto cfg. A malformed
+// tier-config is reported loudly but is intentionally non-fatal so it never
+// takes down the existing whitelist/blacklist path.
+func applyTierConfig(cfg *MeshsyncConfig, data map[string]string) {
+	if cfg == nil {
+		return
+	}
 	tierCfg, tierErr := populateTierConfig(data)
 	if tierErr != nil {
 		tierConfigErrorReporter(tierErr)
-	} else {
-		meshsyncConfig.Discovery = tierCfg
+		return
 	}
-
-	return meshsyncConfig, nil
+	cfg.Discovery = tierCfg
 }
 
 // Populate either whitelist or blacklist from map
