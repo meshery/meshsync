@@ -2,6 +2,12 @@ package meshsync
 
 import "context"
 
+var closedStopCh = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 // SetStopChannel registers an additional stop signal for this Handler. Every
 // Handler loop (Run, WatchCRDs, ListenToRequests and the exec/log-stream
 // sessions) stops when either this channel or the channel pool's Stop channel
@@ -12,6 +18,9 @@ import "context"
 // be called before Run, WatchCRDs or ListenToRequests; a nil stop, or the pool's
 // own Stop channel, leaves the Handler stopping on the pool channel alone.
 func (h *Handler) SetStopChannel(stop <-chan struct{}) {
+	if h == nil {
+		return
+	}
 	h.extraStop = stop
 }
 
@@ -21,6 +30,9 @@ func (h *Handler) SetStopChannel(stop <-chan struct{}) {
 // the default path starts no goroutine. With one, it is a channel closed (once)
 // as soon as either the pool's Stop channel or the additional channel closes.
 func (h *Handler) stopSignal() <-chan struct{} {
+	if h == nil {
+		return closedStopCh
+	}
 	h.stopOnce.Do(func() {
 		poolStop, _ := h.getSystemChannels()
 		var pool <-chan struct{}
@@ -51,6 +63,10 @@ func (h *Handler) stopSignal() <-chan struct{} {
 // signal closes or when the returned cancel function is called.
 func (h *Handler) stopContext() (context.Context, context.CancelFunc) {
 	ctx, cancel := context.WithCancel(context.Background())
+	if h == nil {
+		cancel()
+		return ctx, cancel
+	}
 	stopCh := h.stopSignal()
 	go func() {
 		select {
@@ -66,7 +82,7 @@ func (h *Handler) stopContext() (context.Context, context.CancelFunc) {
 // signal closes, when sessionCh closes, or when the returned cancel function
 // is called. If sessionCh is nil, it behaves like stopContext.
 func (h *Handler) sessionContext(sessionCh <-chan struct{}) (context.Context, context.CancelFunc) {
-	if sessionCh == nil {
+	if h == nil || sessionCh == nil {
 		return h.stopContext()
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -86,6 +102,9 @@ func (h *Handler) sessionContext(sessionCh <-chan struct{}) (context.Context, co
 // trackSession runs fn in a goroutine tracked by sessionsWg unless the handler
 // has already stopped.
 func (h *Handler) trackSession(fn func()) bool {
+	if h == nil {
+		return false
+	}
 	h.lifecycleMu.Lock()
 	if h.stopped {
 		h.lifecycleMu.Unlock()
