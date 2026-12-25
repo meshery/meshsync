@@ -1087,7 +1087,7 @@ func TestParsePartialObjectMetadata_SameIDAndMetadataParity(t *testing.T) {
 						},
 					},
 					k8sKeyLabels: map[string]interface{}{
-						k8sKeyApp:                                    testAppLabel,
+						k8sKeyApp: testAppLabel,
 						orchestration.ResourceSourceDesignIdLabelKey: designID,
 					},
 					k8sKeyAnnotations: map[string]interface{}{
@@ -1128,7 +1128,7 @@ func TestParsePartialObjectMetadata_SameIDAndMetadataParity(t *testing.T) {
 						},
 					},
 					Labels: map[string]string{
-						k8sKeyApp:                                    testAppLabel,
+						k8sKeyApp: testAppLabel,
 						orchestration.ResourceSourceDesignIdLabelKey: designID,
 					},
 					Annotations: map[string]string{
