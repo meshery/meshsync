@@ -300,3 +300,51 @@ func decodeWireText(t *testing.T, msg *broker.Message) string {
 	}
 	return out
 }
+
+func TestForwardChunksInvalidInputsReturnError(t *testing.T) {
+	cases := []struct {
+		name    string
+		reader  io.Reader
+		size    int
+		publish func(string)
+		wantErr string
+	}{
+		{
+			name:    "nil reader",
+			reader:  nil,
+			size:    64,
+			publish: func(string) {},
+			wantErr: "nil stream reader",
+		},
+		{
+			name:    "zero size",
+			reader:  strings.NewReader("hello"),
+			size:    0,
+			publish: func(string) {},
+			wantErr: "invalid chunk size 0",
+		},
+		{
+			name:    "negative size",
+			reader:  strings.NewReader("hello"),
+			size:    -8,
+			publish: func(string) {},
+			wantErr: "invalid chunk size -8",
+		},
+		{
+			name:    "nil publish",
+			reader:  strings.NewReader("hello"),
+			size:    64,
+			publish: nil,
+			wantErr: "nil publish callback",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := forwardChunks(tc.reader, tc.size, tc.publish)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("forwardChunks(%s) error = %v, want containing %q", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
