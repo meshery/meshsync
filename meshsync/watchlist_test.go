@@ -612,10 +612,11 @@ func TestHandleCRDEvent_Tier3EdgeCases(t *testing.T) {
 	assertCRDResync(t, disabled, crdEvent(watch.Added, testIstioGroup, testIstioVSPlural, testIstioVSVersion), false, "Added for disabled Tier-3 infra")
 	assertCRDResync(t, disabled, crdEvent(watch.Deleted, testIstioGroup, testIstioVSPlural, testIstioVSVersion), false, "Deleted for disabled Tier-3 infra")
 
-	// Blacklisted Tier-3 CRD must not resync on add.
+	// Blacklisted Tier-3 CRD must not resync on add or inactive delete.
 	blacklisted := newTieredWatchTestHandler(t, &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}, nil)
 	blacklisted.BlackList = []string{" " + testIstioVSName + " "}
 	assertCRDResync(t, blacklisted, crdEvent(watch.Added, testIstioGroup, testIstioVSPlural, testIstioVSVersion), false, "Added for blacklisted Tier-3 CRD")
+	assertCRDResync(t, blacklisted, crdEvent(watch.Deleted, testIstioGroup, testIstioVSPlural, testIstioVSVersion), false, "Deleted for inactive blacklisted Tier-3 CRD")
 
 	// Tier-3 CRD already watched in Tier-1 global does not trigger redundant resync.
 	inTier1 := newTieredWatchTestHandler(t, &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}, config.PipelineConfigs{

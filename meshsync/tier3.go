@@ -151,7 +151,7 @@ func (h *Handler) shouldResyncForTier3CRD(
 		}
 		return h.shouldResyncAddedTier3CRD(discoveryCfg, matched, name, alreadyInTier1)
 	case watch.Deleted:
-		return h.shouldResyncDeletedTier3CRD(discoveryCfg, matched, wasKnown)
+		return h.shouldResyncDeletedTier3CRD(discoveryCfg, matched, wasKnown, blacklisted)
 	default:
 		return false
 	}
@@ -193,15 +193,18 @@ func (h *Handler) shouldResyncDeletedTier3CRD(
 	discoveryCfg *config.DiscoveryConfig,
 	matched []infra.InfraSignature,
 	wasKnown bool,
+	blacklisted bool,
 ) bool {
 	h.tier3Mu.Lock()
 	defer h.tier3Mu.Unlock()
 	for _, sig := range matched {
 		sigName := strings.TrimSpace(sig.Name)
+		// Always reconcile if the infra is still active (even if disabled or
+		// blacklisted after activation) so it tears down cleanly.
 		if h.isTier3InfraActiveLocked(sig, sigName) {
 			return true
 		}
-		if wasKnown && discoveryCfg.IsInfraEnabled(sigName) {
+		if !blacklisted && wasKnown && discoveryCfg.IsInfraEnabled(sigName) {
 			return true
 		}
 	}
