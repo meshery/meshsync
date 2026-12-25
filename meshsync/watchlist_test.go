@@ -13,6 +13,7 @@ import (
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/infra"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -29,6 +30,7 @@ const (
 	podsAndNamespacesList = `[{"Resource":"pods.v1.","Events":["ADDED","MODIFIED","DELETED"]},{"Resource":"namespaces.v1.","Events":["ADDED","MODIFIED","DELETED"]}]`
 	testIssuerPipeline    = "issuers.v1.cert-manager.io"
 	testPodsPipeline      = "pods.v1."
+	testIstioGWPlural     = "gateways"
 	k8sKeySpec            = "spec"
 )
 
@@ -541,4 +543,101 @@ func TestWatchCRDsAndApplyWatchList_RespectTier3GatingAndTrimmedBlacklist(t *tes
 	if got := globalPipelines(t, h); len(got) != 0 {
 		t.Fatalf("global pipelines after tiered reload = %+v, want empty", got)
 	}
+}
+
+func newTieredWatchTestHandler(t *testing.T, disc *config.DiscoveryConfig, global config.PipelineConfigs) *Handler {
+	t.Helper()
+	h := newWatchListTestHandler(t, &config.MeshsyncConfig{
+		Discovery: disc,
+		Pipelines: map[string]config.PipelineConfigs{
+			config.GlobalResourceKey: global,
+			config.LocalResourceKey:  {{Name: testPodsPipeline, Events: config.DefaultEvents}},
+		},
+	})
+	h.tier3Managers = make(map[string]*tier3Pipeline)
+	h.tier3Delegated = make(map[string]infra.DetectedInfra)
+	return h
+}
+
+func assertCRDResync(t *testing.T, h *Handler, event watch.Event, want bool, desc string) {
+	t.Helper()
+	if got := resyncSignaled(t, h, event); got != want {
+		t.Fatalf("%s: resync signaled = %v, want %v", desc, got, want)
+	}
+}
+
+func TestHandleCRDEvent_Tier3AddDeleteLifecycle(t *testing.T) {
+	const (
+		spGroup   = "linkerd.io"
+		spPlural  = "serviceprofiles"
+		spVersion = "v1alpha2"
+	)
+	h := newTieredWatchTestHandler(t, &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}, nil)
+
+	assertCRDResync(t, h, crdEvent(watch.Added, spGroup, spPlural, spVersion), true, "first Added for enabled Tier-3 CRD")
+	if got := globalPipelines(t, h); len(got) != 0 {
+		t.Fatalf("global pipelines = %+v, want empty", got)
+	}
+	assertCRDResync(t, h, crdEvent(watch.Added, spGroup, spPlural, spVersion), false, "re-listed Added on reconnect")
+	assertCRDResync(t, h, crdEvent(watch.Modified, spGroup, spPlural, spVersion), false, "Modified for Tier-3 CRD")
+	assertCRDResync(t, h, crdEvent(watch.Deleted, spGroup, spPlural, spVersion), true, "Deleted for known enabled Tier-3 CRD")
+	assertCRDResync(t, h, crdEvent(watch.Added, spGroup, spPlural, spVersion), true, "reinstalled Added after delete")
+}
+
+func TestHandleCRDEvent_Tier3ActiveAndSiblingCRDs(t *testing.T) {
+	h := newTieredWatchTestHandler(t, &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}, nil)
+	h.tier3Managers[infra.InfraIstio] = &tier3Pipeline{
+		entries: config.PipelineConfigs{{Name: testIstioVSName}},
+	}
+
+	assertCRDResync(t, h, crdEvent(watch.Added, testIstioGroup, testIstioVSPlural, testIstioVSVersion), false, "startup Added for already-active Tier-3 CRD")
+	assertCRDResync(t, h, crdEvent(watch.Added, testIstioGroup, testIstioGWPlural, testIstioVSVersion), true, "Added for uncovered sibling Tier-3 CRD")
+	if got := globalPipelines(t, h); len(got) != 0 {
+		t.Fatalf("global pipelines = %+v, want empty", got)
+	}
+	assertCRDResync(t, h, crdEvent(watch.Added, testIstioGroup, testIstioGWPlural, testIstioVSVersion), false, "re-listed Added for sibling CRD")
+	assertCRDResync(t, h, crdEvent(watch.Deleted, testIstioGroup, testIstioVSPlural, testIstioVSVersion), true, "Deleted for active Tier-3 CRD")
+}
+
+func TestHandleCRDEvent_Tier3EdgeCases(t *testing.T) {
+	// Unknown inactive Tier-3 CRD delete is a no-op.
+	h := newTieredWatchTestHandler(t, &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}, nil)
+	assertCRDResync(t, h, crdEvent(watch.Deleted, "linkerd.io", "serviceprofiles", "v1alpha2"), false, "Deleted for unknown inactive Tier-3 CRD")
+
+	// Disabled Tier-3 infra must not resync on add or delete.
+	disabled := newTieredWatchTestHandler(t, &config.DiscoveryConfig{
+		Mode:          config.DiscoveryModeTiered,
+		DisabledInfra: []string{infra.InfraIstio},
+	}, nil)
+	assertCRDResync(t, disabled, crdEvent(watch.Added, testIstioGroup, testIstioVSPlural, testIstioVSVersion), false, "Added for disabled Tier-3 infra")
+	assertCRDResync(t, disabled, crdEvent(watch.Deleted, testIstioGroup, testIstioVSPlural, testIstioVSVersion), false, "Deleted for disabled Tier-3 infra")
+
+	// Blacklisted Tier-3 CRD must not resync on add.
+	blacklisted := newTieredWatchTestHandler(t, &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}, nil)
+	blacklisted.BlackList = []string{" " + testIstioVSName + " "}
+	assertCRDResync(t, blacklisted, crdEvent(watch.Added, testIstioGroup, testIstioVSPlural, testIstioVSVersion), false, "Added for blacklisted Tier-3 CRD")
+
+	// Tier-3 CRD already watched in Tier-1 global does not trigger redundant resync.
+	inTier1 := newTieredWatchTestHandler(t, &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}, config.PipelineConfigs{
+		{Name: "prometheuses.v1.monitoring.coreos.com", Events: config.DefaultEvents},
+	})
+	assertCRDResync(t, inTier1, crdEvent(watch.Added, testPromGroup, testPromPlural, testPromVersion), false, "Added for Tier-3 CRD already in Tier-1 global")
+}
+
+func TestHandleCRDEvent_Tier3DelegatedInfra(t *testing.T) {
+	h := newTieredWatchTestHandler(t, &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}, nil)
+	h.tier3Signatures = []infra.InfraSignature{{
+		Name:              infra.InfraIstio,
+		IndicatorCRDs:     []string{testIstioVSName, testIstioGWName},
+		DelegateToAdapter: true,
+	}}
+	h.tier3Delegated[infra.InfraIstio] = infra.DetectedInfra{
+		Name:              infra.InfraIstio,
+		MatchedCRDs:       []string{testIstioVSName},
+		DelegateToAdapter: true,
+	}
+
+	assertCRDResync(t, h, crdEvent(watch.Added, testIstioGroup, testIstioVSPlural, testIstioVSVersion), false, "Added for already-delegated CRD")
+	assertCRDResync(t, h, crdEvent(watch.Added, testIstioGroup, testIstioGWPlural, testIstioVSVersion), true, "Added for new delegated indicator CRD")
+	assertCRDResync(t, h, crdEvent(watch.Deleted, testIstioGroup, testIstioVSPlural, testIstioVSVersion), true, "Deleted for active delegated indicator CRD")
 }

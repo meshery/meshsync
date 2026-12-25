@@ -24,6 +24,7 @@ import (
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/internal/pipeline"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -98,22 +99,122 @@ func isBlacklisted(blackList []string, name string) bool {
 	})
 }
 
+// matchingTier3Signatures returns every infrastructure signature whose
+// IndicatorCRDs include name when DiscoveryModeTiered is active.
+func (h *Handler) matchingTier3Signatures(discoveryCfg *config.DiscoveryConfig, name string) []infra.InfraSignature {
+	if discoveryCfg == nil || discoveryCfg.Mode != config.DiscoveryModeTiered {
+		return nil
+	}
+	var matched []infra.InfraSignature
+	for _, sig := range h.infraSignatures() {
+		if strings.TrimSpace(sig.Name) == "" {
+			continue
+		}
+		if slices.ContainsFunc(sig.IndicatorCRDs, func(crd string) bool {
+			return strings.TrimSpace(crd) == name
+		}) {
+			matched = append(matched, sig)
+		}
+	}
+	return matched
+}
+
 // isTier3ManagedCRD reports whether name belongs to any infrastructure
 // signature's IndicatorCRDs while DiscoveryModeTiered is active. When true,
 // WatchCRDs and applyWatchList leave the CRD out of Tier-1 global pipelines so
 // Tier-3 gating (enabledInfra/disabledInfra) controls whether it is watched.
 func (h *Handler) isTier3ManagedCRD(discoveryCfg *config.DiscoveryConfig, name string) bool {
-	if discoveryCfg == nil || discoveryCfg.Mode != config.DiscoveryModeTiered {
+	return len(h.matchingTier3Signatures(discoveryCfg, name)) > 0
+}
+
+// shouldResyncForTier3CRD reports whether a CRD watch event for name needs an
+// informer resync so runInfraDetectionAndTier3 can reconcile Tier-3 pipelines
+// or delegated-infra state. Callers must not hold configMu so configMu and
+// tier3Mu are never nested.
+func (h *Handler) shouldResyncForTier3CRD(
+	eventType watch.EventType,
+	discoveryCfg *config.DiscoveryConfig,
+	name string,
+	wasKnown bool,
+	alreadyInTier1 bool,
+	blacklisted bool,
+) bool {
+	matched := h.matchingTier3Signatures(discoveryCfg, name)
+	if len(matched) == 0 {
 		return false
 	}
-	for _, sig := range h.infraSignatures() {
-		if slices.ContainsFunc(sig.IndicatorCRDs, func(crd string) bool {
-			return strings.TrimSpace(crd) == name
-		}) {
+
+	switch eventType {
+	case watch.Added:
+		if wasKnown || blacklisted {
+			return false
+		}
+		return h.shouldResyncAddedTier3CRD(discoveryCfg, matched, name, alreadyInTier1)
+	case watch.Deleted:
+		return h.shouldResyncDeletedTier3CRD(discoveryCfg, matched, wasKnown)
+	default:
+		return false
+	}
+}
+
+func (h *Handler) shouldResyncAddedTier3CRD(
+	discoveryCfg *config.DiscoveryConfig,
+	matched []infra.InfraSignature,
+	name string,
+	alreadyInTier1 bool,
+) bool {
+	h.tier3Mu.Lock()
+	defer h.tier3Mu.Unlock()
+	for _, sig := range matched {
+		sigName := strings.TrimSpace(sig.Name)
+		if !discoveryCfg.IsInfraEnabled(sigName) {
+			continue
+		}
+		if !h.tier3CoversCRDLocked(sig, sigName, name, alreadyInTier1) {
 			return true
 		}
 	}
 	return false
+}
+
+func (h *Handler) tier3CoversCRDLocked(sig infra.InfraSignature, sigName, name string, alreadyInTier1 bool) bool {
+	if sig.DelegateToAdapter {
+		d, ok := h.tier3Delegated[sigName]
+		return ok && slices.Contains(d.MatchedCRDs, name)
+	}
+	if alreadyInTier1 {
+		return true
+	}
+	mgr, ok := h.tier3Managers[sigName]
+	return ok && mgr.entries.Contains(name)
+}
+
+func (h *Handler) shouldResyncDeletedTier3CRD(
+	discoveryCfg *config.DiscoveryConfig,
+	matched []infra.InfraSignature,
+	wasKnown bool,
+) bool {
+	h.tier3Mu.Lock()
+	defer h.tier3Mu.Unlock()
+	for _, sig := range matched {
+		sigName := strings.TrimSpace(sig.Name)
+		if h.isTier3InfraActiveLocked(sig, sigName) {
+			return true
+		}
+		if wasKnown && discoveryCfg.IsInfraEnabled(sigName) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) isTier3InfraActiveLocked(sig infra.InfraSignature, sigName string) bool {
+	if sig.DelegateToAdapter {
+		_, active := h.tier3Delegated[sigName]
+		return active
+	}
+	_, active := h.tier3Managers[sigName]
+	return active
 }
 
 func (h *Handler) infraSignatures() []infra.InfraSignature {
