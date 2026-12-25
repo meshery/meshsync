@@ -19,6 +19,9 @@ import (
 // created=true. If a session already exists for id, the existing channel is
 // returned with created=false so the caller does not start a duplicate.
 func (h *Handler) addSession(id string) (ch channels.StopChannel, created bool) {
+	if h == nil {
+		return nil, false
+	}
 	h.sessionsMu.Lock()
 	defer h.sessionsMu.Unlock()
 	// Defensive: a Handler constructed outside New has a nil map; writing to it
@@ -38,6 +41,9 @@ func (h *Handler) addSession(id string) (ch channels.StopChannel, created bool) 
 
 // getSession returns the session channel for id, if present.
 func (h *Handler) getSession(id string) (channels.StopChannel, bool) {
+	if h == nil {
+		return nil, false
+	}
 	h.sessionsMu.Lock()
 	defer h.sessionsMu.Unlock()
 	ch, ok := h.sessions[id]
@@ -47,6 +53,9 @@ func (h *Handler) getSession(id string) (channels.StopChannel, bool) {
 // stopSession closes the session channel for id (if present) so every observer
 // waiting on it wakes up. Safe to call repeatedly or for a missing id.
 func (h *Handler) stopSession(id string) {
+	if h == nil {
+		return
+	}
 	ch, ok := h.getSession(id)
 	if !ok {
 		return
@@ -57,6 +66,9 @@ func (h *Handler) stopSession(id string) {
 // deleteSession removes the session for id. It is safe to call for an id that
 // is not present.
 func (h *Handler) deleteSession(id string) {
+	if h == nil {
+		return
+	}
 	h.sessionsMu.Lock()
 	defer h.sessionsMu.Unlock()
 	delete(h.sessions, id)
@@ -64,6 +76,9 @@ func (h *Handler) deleteSession(id string) {
 
 // activeSessionIDs returns the ids of the currently active sessions.
 func (h *Handler) activeSessionIDs() []string {
+	if h == nil {
+		return nil
+	}
 	h.sessionsMu.Lock()
 	defer h.sessionsMu.Unlock()
 	ids := make([]string, 0, len(h.sessions))
