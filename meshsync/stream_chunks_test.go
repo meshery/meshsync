@@ -300,3 +300,45 @@ func decodeWireText(t *testing.T, msg *broker.Message) string {
 	}
 	return out
 }
+
+func TestForwardChunksInvalidInputsReturnError(t *testing.T) {
+	cases := []struct {
+		name    string
+		reader  io.Reader
+		size    int
+		publish func(string)
+	}{
+		{
+			name:    "nil reader",
+			reader:  nil,
+			size:    64,
+			publish: func(string) {},
+		},
+		{
+			name:    "zero size",
+			reader:  strings.NewReader("hello"),
+			size:    0,
+			publish: func(string) {},
+		},
+		{
+			name:    "negative size",
+			reader:  strings.NewReader("hello"),
+			size:    -8,
+			publish: func(string) {},
+		},
+		{
+			name:    "nil publish",
+			reader:  strings.NewReader("hello"),
+			size:    64,
+			publish: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := forwardChunks(tc.reader, tc.size, tc.publish); err == nil {
+				t.Fatalf("forwardChunks(%s) returned nil error, want non-nil", tc.name)
+			}
+		})
+	}
+}
