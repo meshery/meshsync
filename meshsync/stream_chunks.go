@@ -10,8 +10,9 @@ import (
 
 // forwardChunks reads r until Read returns an error and hands the data to
 // publish as strings. It is the read loop shared by log streams and exec
-// output. It returns nil when r ends with io.EOF (or an error wrapping it) and
-// the read error otherwise.
+// output. A nil reader, a non-positive size, or a nil publish callback returns
+// an error before anything is read or published. Otherwise it returns nil when r
+// ends with io.EOF (or an error wrapping it) and the read error otherwise.
 //
 // Two rules apply:
 //
