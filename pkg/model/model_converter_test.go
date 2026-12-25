@@ -30,6 +30,8 @@ const (
 	k8sKeyManager     = "manager"
 	k8sKeyOperation   = "operation"
 	k8sKeyApp         = "app"
+	testKeyReason     = "reason"
+	testKeyCount      = "count"
 
 	testDefaultNamespace     = "default"
 	testConfigMapKind        = "ConfigMap"
@@ -872,5 +874,160 @@ func TestParseList_PreservesNullAndTypedOpaqueFields(t *testing.T) {
 	}
 	if gotTyped.Type != "7" {
 		t.Errorf("Type = %q, want %q", gotTyped.Type, "7")
+	}
+}
+
+func assertEventSpec(t *testing.T, result KubernetesResource, wantReason, wantMsgKey, wantMsg, wantType, wantRefKey string) {
+	t.Helper()
+	if result.Spec == nil || result.Spec.Attribute == "" {
+		t.Fatalf("expected Spec.Attribute to be populated for Event")
+	}
+	if result.Spec.ID != result.ID {
+		t.Errorf("Spec.ID = %q, want %q", result.Spec.ID, result.ID)
+	}
+	var specMap map[string]interface{}
+	if err := json.Unmarshal([]byte(result.Spec.Attribute), &specMap); err != nil {
+		t.Fatalf("unmarshal Spec.Attribute: %v", err)
+	}
+	if specMap["reason"] != wantReason {
+		t.Errorf("reason = %v, want %q", specMap["reason"], wantReason)
+	}
+	if specMap[wantMsgKey] != wantMsg {
+		t.Errorf("%s = %v, want %q", wantMsgKey, specMap[wantMsgKey], wantMsg)
+	}
+	if specMap[k8sKeyType] != wantType {
+		t.Errorf("type = %v, want %q", specMap[k8sKeyType], wantType)
+	}
+	if _, ok := specMap[wantRefKey].(map[string]interface{}); !ok {
+		t.Errorf("expected %s object in Spec.Attribute, got %T", wantRefKey, specMap[wantRefKey])
+	}
+}
+
+func assertEventStatus(t *testing.T, result KubernetesResource, wantCount float64) {
+	t.Helper()
+	if result.Status == nil || result.Status.Attribute == "" {
+		t.Fatalf("expected Status.Attribute to carry Event count")
+	}
+	if result.Status.ID != result.ID {
+		t.Errorf("Status.ID = %q, want %q", result.Status.ID, result.ID)
+	}
+	var statusMap map[string]interface{}
+	if err := json.Unmarshal([]byte(result.Status.Attribute), &statusMap); err != nil {
+		t.Fatalf("unmarshal Status.Attribute: %v", err)
+	}
+	if statusMap["count"] != wantCount {
+		t.Errorf("Status count = %v, want %v", statusMap["count"], wantCount)
+	}
+}
+
+func TestParseList_PreservesEventsV1Fields(t *testing.T) {
+	const (
+		testEventReason = "Scheduled"
+		testEventNote   = "Successfully assigned default/web-0 to node-a"
+		testEventType   = "Normal"
+		testPodKind     = "Pod"
+	)
+
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "events.k8s.io/v1",
+		k8sKeyKind:       eventKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "web-0.17a",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		testKeyReason:         testEventReason,
+		"note":                testEventNote,
+		k8sKeyType:            testEventType,
+		"action":              "Binding",
+		"reportingController": "default-scheduler",
+		"regarding": map[string]interface{}{
+			k8sKeyKind:      testPodKind,
+			k8sKeyName:      "web-0",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		"series": map[string]interface{}{
+			testKeyCount:       int64(3),
+			"lastObservedTime": "2026-12-24T10:00:00Z",
+		},
+	})
+
+	result := ParseList(obj, broker.Add, "cluster-1")
+	assertEventSpec(t, result, testEventReason, "note", testEventNote, testEventType, "regarding")
+	assertEventStatus(t, result, 3)
+}
+
+func TestParseList_PreservesCoreV1EventFields(t *testing.T) {
+	const (
+		testEventReason = "BackOff"
+		testEventMsg    = "Back-off restarting failed container"
+		testEventType   = "Warning"
+		testPodKind     = "Pod"
+	)
+
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       eventKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "web-0.17b",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		testKeyReason: testEventReason,
+		"message":     testEventMsg,
+		k8sKeyType:    testEventType,
+		"involvedObject": map[string]interface{}{
+			k8sKeyKind:      testPodKind,
+			k8sKeyName:      "web-0",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		testKeyCount: int64(5),
+	})
+
+	result := ParseList(obj, broker.Add, "cluster-1")
+	assertEventSpec(t, result, testEventReason, "message", testEventMsg, testEventType, "involvedObject")
+	assertEventStatus(t, result, 5)
+}
+
+func TestParseList_MinimalEventLeavesNilSpecAndStatus(t *testing.T) {
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "events.k8s.io/v1",
+		k8sKeyKind:       eventKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "empty-event",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+	})
+
+	result := ParseList(obj, broker.Add, "cluster-1")
+	if result.Spec != nil {
+		t.Errorf("expected nil Spec for minimal Event, got %+v", result.Spec)
+	}
+	if result.Status != nil {
+		t.Errorf("expected nil Status for minimal Event, got %+v", result.Status)
+	}
+}
+
+func TestParseList_CustomEventCRDNotTreatedAsK8sEvent(t *testing.T) {
+	const testCustomEventType = "release"
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: testWidgetAPIVersion,
+		k8sKeyKind:       eventKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "custom-release-event",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		k8sKeyType:    testCustomEventType,
+		testKeyReason: "promoted",
+		testKeyCount:  int64(2),
+	})
+
+	result := ParseList(obj, broker.Add, "cluster-1")
+	if result.Spec != nil {
+		t.Errorf("expected nil Spec for custom CRD named Event, got %+v", result.Spec)
+	}
+	if result.Status != nil {
+		t.Errorf("expected nil Status for custom CRD named Event, got %+v", result.Status)
+	}
+	if result.Type != testCustomEventType {
+		t.Errorf("Type = %q, want %q", result.Type, testCustomEventType)
 	}
 }
