@@ -60,11 +60,23 @@ func (p PipelineConfigs) Delete(pc PipelineConfig) PipelineConfigs {
 }
 
 type PipelineConfig struct {
-	Name      string   `json:"name" yaml:"name"`
-	PublishTo string   `json:"publish-to" yaml:"publish-to"`
-	Events    []string `json:"events" yaml:"events"`
-	Tier      Tier     `json:"tier,omitempty" yaml:"tier,omitempty"`
+	Name      string         `json:"name" yaml:"name"`
+	PublishTo string         `json:"publish-to" yaml:"publish-to"`
+	Events    []string       `json:"events" yaml:"events"`
+	Tier      Tier           `json:"tier,omitempty" yaml:"tier,omitempty"`
+	Depth     DiscoveryDepth `json:"depth,omitempty" yaml:"depth,omitempty"`
 }
+
+// DiscoveryDepth controls how much of each Kubernetes object MeshSync fetches
+// and caches for a watched resource kind.
+type DiscoveryDepth string
+
+const (
+	// DiscoveryDepthFull watches whole objects via dynamic informers (default).
+	DiscoveryDepthFull DiscoveryDepth = "full"
+	// DiscoveryDepthShallow watches metadata only via PartialObjectMetadata informers.
+	DiscoveryDepthShallow DiscoveryDepth = "shallow"
+)
 
 // DiscoveryMode describes how discovery configuration was supplied.
 type DiscoveryMode string
@@ -87,15 +99,29 @@ const (
 	Tier3           Tier = 3
 )
 
-// DiscoveryConfig controls tiered discovery and conditional Tier-3
-// infrastructure gating. Presence of a non-nil DiscoveryConfig on
-// MeshsyncConfig (parsed from the CR's tier-config key) gates Tier-3 behavior;
-// when nil, MeshSync falls through to the legacy whitelist/blacklist path
-// unchanged.
+// DiscoveryConfig controls tiered discovery, conditional Tier-3
+// infrastructure gating, and per-kind discovery depth. Presence of a non-nil
+// DiscoveryConfig on MeshsyncConfig (parsed from the CR's tier-config key)
+// gates Tier-3 behavior and per-kind depth; when nil, MeshSync falls through
+// to the legacy full-object whitelist/blacklist path unchanged.
 type DiscoveryConfig struct {
-	Mode          DiscoveryMode `json:"mode,omitempty" yaml:"mode,omitempty"`
-	EnabledInfra  []string      `json:"enabledInfra,omitempty" yaml:"enabledInfra,omitempty"`
-	DisabledInfra []string      `json:"disabledInfra,omitempty" yaml:"disabledInfra,omitempty"`
+	Mode          DiscoveryMode             `json:"mode,omitempty" yaml:"mode,omitempty"`
+	EnabledInfra  []string                  `json:"enabledInfra,omitempty" yaml:"enabledInfra,omitempty"`
+	DisabledInfra []string                  `json:"disabledInfra,omitempty" yaml:"disabledInfra,omitempty"`
+	Depth         map[string]DiscoveryDepth `json:"depth,omitempty" yaml:"depth,omitempty"`
+}
+
+// DepthFor returns the effective discovery depth for the named resource
+// (for example, "configmaps.v1."). A nil receiver, omitted resource, or empty
+// depth defaults to DiscoveryDepthFull.
+func (c *DiscoveryConfig) DepthFor(name string) DiscoveryDepth {
+	if c == nil || len(c.Depth) == 0 {
+		return DiscoveryDepthFull
+	}
+	if depth, ok := c.Depth[strings.TrimSpace(name)]; ok && depth == DiscoveryDepthShallow {
+		return DiscoveryDepthShallow
+	}
+	return DiscoveryDepthFull
 }
 
 // IsInfraEnabled reports whether Tier-3 discovery is enabled for the named

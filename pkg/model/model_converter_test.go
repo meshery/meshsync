@@ -5,11 +5,15 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/orchestration"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 const (
@@ -35,6 +39,11 @@ const (
 
 	testDefaultNamespace     = "default"
 	testConfigMapKind        = "ConfigMap"
+	testMetaAPIVersion       = "meta.k8s.io/v1"
+	testAppsV1APIVersion     = "apps/v1"
+	k8sKeyResourceVersion    = "resourceVersion"
+	k8sKeyFinalizers         = "finalizers"
+	k8sKeyImmutable          = "immutable"
 	testWidgetAPIVersion     = "example.com/v1"
 	testWidgetKind           = "Widget"
 	testLogLevelKey          = "log_level"
@@ -265,7 +274,7 @@ func newSecretWithLastApplied(annotation string) unstructured.Unstructured {
 			testSecretKeyPassword: testSecretPasswordBase64,
 		},
 	})
-	obj.SetAnnotations(map[string]string{lastAppliedConfigAnnotation: annotation, "team": "payments"})
+	obj.SetAnnotations(map[string]string{LastAppliedConfigAnnotation: annotation, "team": "payments"})
 	return obj
 }
 
@@ -286,7 +295,7 @@ func TestParseList_SecretRedactionCoversLastAppliedConfiguration(t *testing.T) {
 	t.Setenv(redactSecretsEnvKey, "true")
 
 	annotations := annotationValues(ParseList(newSecretWithLastApplied(testSecretLastApplied), broker.Add, "cluster-1"))
-	got := annotations[lastAppliedConfigAnnotation]
+	got := annotations[LastAppliedConfigAnnotation]
 
 	for _, secret := range []string{testSecretPasswordBase64, testSecretPlaintextToken, "YmluYXJ5"} {
 		if strings.Contains(got, secret) {
@@ -313,7 +322,7 @@ func TestParseList_SecretRedactionReplacesUnparseableLastApplied(t *testing.T) {
 	t.Setenv(redactSecretsEnvKey, "true")
 
 	annotations := annotationValues(ParseList(newSecretWithLastApplied(`not json, password=hunter2`), broker.Add, "cluster-1"))
-	if got := annotations[lastAppliedConfigAnnotation]; got != redactedSecretPlaceholder {
+	if got := annotations[LastAppliedConfigAnnotation]; got != redactedSecretPlaceholder {
 		t.Errorf("got %q, want %q", got, redactedSecretPlaceholder)
 	}
 }
@@ -322,7 +331,7 @@ func TestParseList_LastAppliedUnchangedWithoutRedaction(t *testing.T) {
 	t.Setenv(redactSecretsEnvKey, "")
 
 	annotations := annotationValues(ParseList(newSecretWithLastApplied(testSecretLastApplied), broker.Add, "cluster-1"))
-	if got := annotations[lastAppliedConfigAnnotation]; got != testSecretLastApplied {
+	if got := annotations[LastAppliedConfigAnnotation]; got != testSecretLastApplied {
 		t.Errorf("annotation should pass through unchanged, got %q", got)
 	}
 }
@@ -340,10 +349,10 @@ func TestParseList_RedactionLeavesConfigMapLastAppliedUntouched(t *testing.T) {
 		},
 		k8sKeyData: map[string]interface{}{testLogLevelKey: testLogLevelDebug},
 	})
-	obj.SetAnnotations(map[string]string{lastAppliedConfigAnnotation: cmLastApplied})
+	obj.SetAnnotations(map[string]string{LastAppliedConfigAnnotation: cmLastApplied})
 
 	annotations := annotationValues(ParseList(obj, broker.Add, "cluster-1"))
-	if got := annotations[lastAppliedConfigAnnotation]; got != cmLastApplied {
+	if got := annotations[LastAppliedConfigAnnotation]; got != cmLastApplied {
 		t.Errorf("ConfigMap annotation should pass through unchanged, got %q", got)
 	}
 }
@@ -1029,5 +1038,284 @@ func TestParseList_CustomEventCRDNotTreatedAsK8sEvent(t *testing.T) {
 	}
 	if result.Type != testCustomEventType {
 		t.Errorf("Type = %q, want %q", result.Type, testCustomEventType)
+	}
+}
+
+func TestParsePartialObjectMetadata_SameIDAndMetadataParity(t *testing.T) {
+	const (
+		clusterID     = "cluster-meta-1"
+		designID      = "11111111-2222-3333-4444-555555555555"
+		createdRFC    = "2026-12-10T10:00:00Z"
+		deletedRFC    = "2026-12-10T12:00:00Z"
+		replicaSetGVK = "ReplicaSet"
+	)
+
+	createdAt := mustParseTestTime(t, createdRFC)
+	deletedAt := mustParseTestTime(t, deletedRFC)
+	grace := int64(30)
+
+	cases := []struct {
+		name string
+		gvk  schema.GroupVersionKind
+		full unstructured.Unstructured
+		pom  *metav1.PartialObjectMetadata
+	}{
+		{
+			name: testConfigMapKind,
+			gvk:  schema.GroupVersionKind{Group: "", Version: "v1", Kind: testConfigMapKind},
+			full: newUnstructured(map[string]interface{}{
+				k8sKeyAPIVersion: "v1",
+				k8sKeyKind:       testConfigMapKind,
+				k8sKeyMetadata: map[string]interface{}{
+					k8sKeyName:                   "app-cfg",
+					"generateName":               "app-cfg-",
+					k8sKeyNamespace:              testDefaultNamespace,
+					"selfLink":                   "/api/v1/namespaces/default/configmaps/app-cfg",
+					k8sKeyUID:                    "uid-cm-1",
+					k8sKeyResourceVersion:        "42",
+					"generation":                 int64(3),
+					"creationTimestamp":          createdRFC,
+					"deletionTimestamp":          deletedRFC,
+					"deletionGracePeriodSeconds": grace,
+					k8sKeyFinalizers:             []interface{}{"finalizer.example.io/cleanup"},
+					"ownerReferences": []interface{}{
+						map[string]interface{}{
+							k8sKeyAPIVersion: testAppsV1APIVersion,
+							k8sKeyKind:       discoveredResourceTestKind,
+							k8sKeyName:       "web",
+							k8sKeyUID:        "uid-deploy-1",
+						},
+					},
+					k8sKeyLabels: map[string]interface{}{
+						k8sKeyApp:                                    testAppLabel,
+						orchestration.ResourceSourceDesignIdLabelKey: designID,
+					},
+					k8sKeyAnnotations: map[string]interface{}{
+						"custom.io/note": "keep-me",
+					},
+				},
+				k8sKeyImmutable: true,
+				k8sKeyData: map[string]interface{}{
+					testLogLevelKey: testLogLevelDebug,
+				},
+				k8sKeyBinaryData: map[string]interface{}{
+					"blob": "AQID",
+				},
+			}),
+			pom: &metav1.PartialObjectMetadata{
+				TypeMeta: metav1.TypeMeta{
+					APIVersion: testMetaAPIVersion,
+					Kind:       partialObjectMetadataKind,
+				},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:                       "app-cfg",
+					GenerateName:               "app-cfg-",
+					Namespace:                  testDefaultNamespace,
+					SelfLink:                   "/api/v1/namespaces/default/configmaps/app-cfg", //nolint:staticcheck // parity test for deprecated field
+					UID:                        types.UID("uid-cm-1"),
+					ResourceVersion:            "42",
+					Generation:                 3,
+					CreationTimestamp:          metav1.NewTime(createdAt),
+					DeletionTimestamp:          &metav1.Time{Time: deletedAt},
+					DeletionGracePeriodSeconds: &grace,
+					Finalizers:                 []string{"finalizer.example.io/cleanup"},
+					OwnerReferences: []metav1.OwnerReference{
+						{
+							APIVersion: testAppsV1APIVersion,
+							Kind:       discoveredResourceTestKind,
+							Name:       "web",
+							UID:        types.UID("uid-deploy-1"),
+						},
+					},
+					Labels: map[string]string{
+						k8sKeyApp:                                    testAppLabel,
+						orchestration.ResourceSourceDesignIdLabelKey: designID,
+					},
+					Annotations: map[string]string{
+						"custom.io/note": "keep-me",
+					},
+					ManagedFields: []metav1.ManagedFieldsEntry{{Manager: "kubectl"}},
+				},
+			},
+		},
+		{
+			name: replicaSetGVK,
+			gvk:  schema.GroupVersionKind{Group: "apps", Version: "v1", Kind: replicaSetGVK},
+			full: newUnstructured(map[string]interface{}{
+				k8sKeyAPIVersion: testAppsV1APIVersion,
+				k8sKeyKind:       replicaSetGVK,
+				k8sKeyMetadata: map[string]interface{}{
+					k8sKeyName:            "web-abc123",
+					k8sKeyNamespace:       testDefaultNamespace,
+					k8sKeyUID:             "uid-rs-1",
+					k8sKeyResourceVersion: "99",
+					k8sKeyLabels:          map[string]interface{}{k8sKeyApp: testAppLabel},
+				},
+				k8sKeySpec:   map[string]interface{}{"replicas": int64(3)},
+				k8sKeyStatus: map[string]interface{}{"readyReplicas": int64(3)},
+			}),
+			pom: &metav1.PartialObjectMetadata{
+				TypeMeta: metav1.TypeMeta{
+					APIVersion: testMetaAPIVersion,
+					Kind:       partialObjectMetadataKind,
+				},
+				ObjectMeta: metav1.ObjectMeta{
+					Name:            "web-abc123",
+					Namespace:       testDefaultNamespace,
+					UID:             types.UID("uid-rs-1"),
+					ResourceVersion: "99",
+					Labels:          map[string]string{k8sKeyApp: testAppLabel},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fullRes := ParseList(tc.full, broker.Add, clusterID)
+			shallowRes := ParsePartialObjectMetadata(tc.pom, tc.gvk, broker.Add, clusterID)
+			assertPartialParity(t, fullRes, shallowRes)
+		})
+	}
+}
+
+func mustParseTestTime(t *testing.T, raw string) time.Time {
+	t.Helper()
+	parsed, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		t.Fatalf("parse time %q: %v", raw, err)
+	}
+	return parsed
+}
+
+func assertPartialParity(t *testing.T, fullRes, shallowRes KubernetesResource) {
+	t.Helper()
+	if shallowRes.ID != fullRes.ID {
+		t.Fatalf("ID mismatch: shallow=%q full=%q", shallowRes.ID, fullRes.ID)
+	}
+	if shallowRes.APIVersion != fullRes.APIVersion || shallowRes.Kind != fullRes.Kind {
+		t.Fatalf("GVK mismatch: shallow=%s/%s full=%s/%s", shallowRes.APIVersion, shallowRes.Kind, fullRes.APIVersion, fullRes.Kind)
+	}
+	assertShallowFieldsEmpty(t, shallowRes)
+	assertMetadataJSONEqual(t, fullRes.KubernetesResourceMeta, shallowRes.KubernetesResourceMeta)
+	if (fullRes.PatternResource == nil) != (shallowRes.PatternResource == nil) ||
+		(fullRes.PatternResource != nil && *fullRes.PatternResource != *shallowRes.PatternResource) {
+		t.Errorf("PatternResource mismatch: shallow=%v full=%v", shallowRes.PatternResource, fullRes.PatternResource)
+	}
+}
+
+func assertShallowFieldsEmpty(t *testing.T, shallowRes KubernetesResource) {
+	t.Helper()
+	if shallowRes.Spec != nil || shallowRes.Status != nil {
+		t.Errorf("shallow resource must omit Spec and Status; got spec=%+v status=%+v", shallowRes.Spec, shallowRes.Status)
+	}
+	if shallowRes.Data != "" || shallowRes.BinaryData != "" || shallowRes.StringData != "" || shallowRes.Immutable != "" || shallowRes.Type != "" {
+		t.Errorf("shallow resource must omit data/opaque fields; got data=%q binary=%q string=%q immutable=%q type=%q",
+			shallowRes.Data, shallowRes.BinaryData, shallowRes.StringData, shallowRes.Immutable, shallowRes.Type)
+	}
+}
+
+func assertMetadataJSONEqual(t *testing.T, fullMeta, shallowMeta *KubernetesResourceObjectMeta) {
+	t.Helper()
+	if shallowMeta == nil || fullMeta == nil {
+		t.Fatalf("expected non-nil metadata on both resources")
+	}
+	if shallowMeta.ManagedFields != "" {
+		t.Errorf("expected empty ManagedFields, got %q", shallowMeta.ManagedFields)
+	}
+	fullMetaJSON, err := json.Marshal(fullMeta)
+	if err != nil {
+		t.Fatalf("marshal full meta: %v", err)
+	}
+	shallowMetaJSON, err := json.Marshal(shallowMeta)
+	if err != nil {
+		t.Fatalf("marshal shallow meta: %v", err)
+	}
+	if string(shallowMetaJSON) != string(fullMetaJSON) {
+		t.Errorf("metadata JSON mismatch:\nshallow: %s\nfull:    %s", shallowMetaJSON, fullMetaJSON)
+	}
+}
+
+func TestParsePartialObjectMetadata_DropsLastAppliedConfigurationWithoutMutatingInput(t *testing.T) {
+	grace := int64(15)
+	secretManifest := `{"apiVersion":"v1","kind":"Secret","metadata":{"name":"db-creds"},"data":{"password":"` + testSecretPasswordBase64 + `"}}`
+	pom := &metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: testMetaAPIVersion,
+			Kind:       partialObjectMetadataKind,
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:                       testSecretName,
+			Namespace:                  testDefaultNamespace,
+			UID:                        types.UID("uid-sec-1"),
+			DeletionGracePeriodSeconds: &grace,
+			Annotations: map[string]string{
+				LastAppliedConfigAnnotation: secretManifest,
+				"app.kubernetes.io/part-of": "meshery",
+			},
+		},
+	}
+
+	got := ParsePartialObjectMetadata(pom, schema.GroupVersionKind{Version: "v1", Kind: secretKind}, broker.Add, "cluster-1")
+	if got.KubernetesResourceMeta == nil {
+		t.Fatal("expected non-nil metadata")
+	}
+	if len(got.KubernetesResourceMeta.Annotations) != 1 {
+		t.Fatalf("expected 1 annotation after dropping last-applied-configuration, got %+v", got.KubernetesResourceMeta.Annotations)
+	}
+	if got.KubernetesResourceMeta.Annotations[0].Key != "app.kubernetes.io/part-of" {
+		t.Errorf("kept annotation key = %q, want app.kubernetes.io/part-of", got.KubernetesResourceMeta.Annotations[0].Key)
+	}
+	if got.KubernetesResourceMeta.Annotations[0].UniqueID == "" {
+		t.Errorf("expected deterministic UniqueID on kept annotation")
+	}
+
+	// Input PartialObjectMetadata must never be mutated (informer caches share pointers).
+	if _, ok := pom.Annotations[LastAppliedConfigAnnotation]; !ok {
+		t.Error("input PartialObjectMetadata.Annotations was mutated")
+	}
+	*got.KubernetesResourceMeta.DeletionGracePeriodSeconds = 999
+	if *pom.DeletionGracePeriodSeconds != 15 {
+		t.Error("input PartialObjectMetadata.DeletionGracePeriodSeconds was aliased and mutated")
+	}
+}
+
+func TestParsePartialObjectMetadata_PreStampedGVKAndNilSafety(t *testing.T) {
+	if got := ParsePartialObjectMetadata(nil, schema.GroupVersionKind{Version: "v1", Kind: testConfigMapKind}, broker.Add, "cluster-1"); got.ID != "" || got.KubernetesResourceMeta != nil {
+		t.Fatalf("expected empty KubernetesResource for nil input, got %+v", got)
+	}
+
+	stamped := &metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: "v1",
+			Kind:       testConfigMapKind,
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pre-stamped",
+			Namespace: testDefaultNamespace,
+		},
+	}
+	gotStamped := ParsePartialObjectMetadata(stamped, schema.GroupVersionKind{}, broker.Add, "cluster-1")
+	if gotStamped.APIVersion != "v1" || gotStamped.Kind != testConfigMapKind {
+		t.Fatalf("pre-stamped GVK = %s/%s, want v1/%s", gotStamped.APIVersion, gotStamped.Kind, testConfigMapKind)
+	}
+	wantID := base64.StdEncoding.EncodeToString([]byte("cluster-1.ConfigMap.v1.default.pre-stamped"))
+	if gotStamped.ID != wantID {
+		t.Errorf("pre-stamped ID = %q, want %q", gotStamped.ID, wantID)
+	}
+
+	unstamped := &metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{
+			APIVersion: testMetaAPIVersion,
+			Kind:       partialObjectMetadataKind,
+		},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "no-gvk",
+			Namespace: testDefaultNamespace,
+		},
+	}
+	gotUnstamped := ParsePartialObjectMetadata(unstamped, schema.GroupVersionKind{}, broker.Add, "cluster-1")
+	if gotUnstamped.Kind == partialObjectMetadataKind || gotUnstamped.APIVersion == testMetaAPIVersion {
+		t.Errorf("must not leak PartialObjectMetadata envelope into output: got %s/%s", gotUnstamped.APIVersion, gotUnstamped.Kind)
 	}
 }

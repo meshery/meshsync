@@ -220,6 +220,44 @@ func TestParseMeshsyncCR_MalformedTierConfigWithBlankListsIsNonFatal(t *testing.
 	assert.Equal(t, ErrInvalidTierConfigCode, meshkiterrors.GetCode(reported[0]))
 }
 
+func TestParseMeshsyncCR_DepthWithBlankLists(t *testing.T) {
+	cr := &unstructured.Unstructured{Object: map[string]interface{}{
+		testSpecKey: map[string]interface{}{
+			testWatchListKey: map[string]interface{}{
+				testDataKey: map[string]interface{}{
+					TierConfigKey: testShallowConfigMapsTier,
+				},
+			},
+		},
+	}}
+
+	cfg, err := ParseMeshsyncCR(cr)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Discovery)
+	cmDepth, ok := pipelineDepthByName(cfg, testConfigMapsPipeline)
+	require.True(t, ok)
+	assert.Equal(t, DiscoveryDepthShallow, cmDepth)
+	podDepth, ok := pipelineDepthByName(cfg, testPodsPipeline)
+	require.True(t, ok)
+	assert.Empty(t, podDepth)
+}
+
+func TestParseMeshsyncCR_InvalidDepthWithBlankListsRejected(t *testing.T) {
+	cr := &unstructured.Unstructured{Object: map[string]interface{}{
+		testSpecKey: map[string]interface{}{
+			testWatchListKey: map[string]interface{}{
+				testDataKey: map[string]interface{}{
+					TierConfigKey: `{"mode":"whitelist-blacklist","depth":{"pods.v1.":"shallow"}}`,
+				},
+			},
+		},
+	}}
+
+	_, err := ParseMeshsyncCR(cr)
+	require.Error(t, err)
+	assert.Equal(t, ErrInitConfigCode, meshkiterrors.GetCode(err))
+}
+
 // TestParseMeshsyncCR_ErrorDetailsAndNoDoubleWrap verifies that malformed or
 // conflicting watch-list configs surface the underlying cause in
 // LongDescription under ErrInitConfigCode without double-wrapping.

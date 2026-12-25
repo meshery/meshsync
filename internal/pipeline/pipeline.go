@@ -7,6 +7,7 @@ import (
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
 	"k8s.io/client-go/dynamic/dynamicinformer"
+	"k8s.io/client-go/metadata/metadatainformer"
 )
 
 var Name = internalconfig.PipelineNameKey
@@ -15,7 +16,9 @@ var Name = internalconfig.PipelineNameKey
 type Option func(*options)
 
 type options struct {
-	snapshot *Snapshot
+	snapshot         *Snapshot
+	metadataInformer metadatainformer.SharedInformerFactory
+	kindResolver     KindResolver
 }
 
 // WithSnapshot makes the pipeline report to snapshot and wait on its deadline,
@@ -23,6 +26,23 @@ type options struct {
 func WithSnapshot(snapshot *Snapshot) Option {
 	return func(o *options) {
 		o.snapshot = snapshot
+	}
+}
+
+// WithMetadataInformer supplies the metadata-only informer factory used for
+// pipelines configured with shallow discovery depth.
+func WithMetadataInformer(informer metadatainformer.SharedInformerFactory) Option {
+	return func(o *options) {
+		o.metadataInformer = informer
+	}
+}
+
+// WithKindResolver overrides the GVR-to-GVK resolver used to restore real Kind
+// and APIVersion on PartialObjectMetadata objects. When unset, DefaultKindResolver
+// is used.
+func WithKindResolver(resolver KindResolver) Option {
+	return func(o *options) {
+		o.kindResolver = resolver
 	}
 }
 
@@ -45,14 +65,15 @@ func New(
 	// on each resync, so stages/steps never retain shut-down informer factories
 	// or closed stop channels across runs, and Run executes entirely per-instance
 	// without shared global state.
-	gdstage := newRegisterStage(internalconfig.GlobalResourceKey, log, informer, plConfigs[internalconfig.GlobalResourceKey], emit, clusterID, outputFiltration, o.snapshot)
-	ldstage := newRegisterStage(internalconfig.LocalResourceKey, log, informer, plConfigs[internalconfig.LocalResourceKey], emit, clusterID, outputFiltration, o.snapshot)
+	gdstage := newRegisterStage(internalconfig.GlobalResourceKey, log, informer, plConfigs[internalconfig.GlobalResourceKey], emit, clusterID, outputFiltration, o)
+	ldstage := newRegisterStage(internalconfig.LocalResourceKey, log, informer, plConfigs[internalconfig.LocalResourceKey], emit, clusterID, outputFiltration, o)
 
 	strtInfmrs := &Stage{
 		Name:  "StartInformers",
 		Steps: []Step{},
 	}
 	startStep := newStartInformersStep(stopChan, log, informer)
+	startStep.metadataInformer = o.metadataInformer
 	startStep.snapshot = o.snapshot
 	strtInfmrs.AddStep(startStep)
 
@@ -76,7 +97,7 @@ func newRegisterStage(
 	emit discovery.EmitFunc,
 	clusterID string,
 	outputFiltration internalconfig.OutputFiltrationContainer,
-	snapshot *Snapshot,
+	opts options,
 ) *Stage {
 	stage := &Stage{
 		Name:  stageName,
@@ -87,7 +108,9 @@ func newRegisterStage(
 			continue
 		}
 		step := newRegisterInformerStep(log, informer, cfg, emit, clusterID, outputFiltration)
-		step.snapshot = snapshot
+		step.metadataInformer = opts.metadataInformer
+		step.kindResolver = opts.kindResolver
+		step.snapshot = opts.snapshot
 		stage.AddStep(step)
 	}
 	return stage

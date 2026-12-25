@@ -120,8 +120,10 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 
 	h.lifecycleMu.Lock()
 	inf := h.informer
+	metaInf := h.metadataInformer
+	kindResolver := h.kindResolver
 	h.lifecycleMu.Unlock()
-	if inf == nil {
+	if inf == nil && metaInf == nil {
 		h.logWarnf("startDiscovery: informer is nil, skipping discovery pipeline creation")
 		return
 	}
@@ -129,7 +131,18 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	emit := h.prepareRunEmit()
 	h.logDebugf("Pipeline started")
 	pipelineConfigs = h.Snapshot.Admit(pipelineConfigs, h.outputFiltration.ResourceSet)
-	pl := pipeline.New(h.Log, inf, emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot))
+	pl := pipeline.New(
+		h.Log,
+		inf,
+		emit,
+		pipelineConfigs,
+		pipelineCh,
+		h.clusterID,
+		h.outputFiltration,
+		pipeline.WithSnapshot(h.Snapshot),
+		pipeline.WithMetadataInformer(metaInf),
+		pipeline.WithKindResolver(kindResolver),
+	)
 	result := pl.Run()
 	if result == nil {
 		h.drainCurrentQueue()

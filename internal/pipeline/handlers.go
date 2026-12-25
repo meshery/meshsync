@@ -7,13 +7,34 @@ import (
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
 	"golang.org/x/exp/slices"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/tools/cache"
 )
 
-func asUnstructured(obj interface{}) (*unstructured.Unstructured, bool) {
-	u, ok := obj.(*unstructured.Unstructured)
-	return u, ok && u != nil
+func asSupportedObject(obj interface{}) (metav1.Object, bool) {
+	switch typed := obj.(type) {
+	case *unstructured.Unstructured:
+		return typed, typed != nil
+	case *metav1.PartialObjectMetadata:
+		return typed, typed != nil
+	default:
+		return nil, false
+	}
+}
+
+func (ri *RegisterInformer) objectKind(obj metav1.Object) string {
+	switch typed := obj.(type) {
+	case *unstructured.Unstructured:
+		return typed.GroupVersionKind().Kind
+	case *metav1.PartialObjectMetadata:
+		if ri.resolvedGVK.Kind != "" {
+			return ri.resolvedGVK.Kind
+		}
+		return typed.Kind
+	default:
+		return ""
+	}
 }
 
 func unwrapTombstone(obj interface{}) interface{} {
@@ -33,20 +54,20 @@ func unwrapTombstone(obj interface{}) interface{} {
 func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 	return cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj interface{}) {
-			objCasted, ok := asUnstructured(obj)
+			objCasted, ok := asSupportedObject(obj)
 			if !ok {
 				ri.logErrorf("RegisterInformer::AddFunc: unexpected or nil object type %T in add event; skipping", obj)
 				ri.snapshot.recordWriteFailure(ri.config.Name)
 				return
 			}
-			err := ri.publishItem(objCasted, broker.Add, ri.config)
+			err := ri.publishObject(objCasted, broker.Add, ri.config)
 			if err != nil {
 				ri.logError(err)
 			}
-			ri.logDebugf("Received ADD event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
+			ri.logDebugf("Received ADD event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), ri.objectKind(objCasted))
 		},
 		UpdateFunc: func(oldObj, obj interface{}) {
-			objCasted, ok := asUnstructured(obj)
+			objCasted, ok := asSupportedObject(obj)
 			if !ok {
 				ri.logErrorf("RegisterInformer::UpdateFunc: unexpected or nil new object type %T in update event; skipping", obj)
 				return
@@ -59,18 +80,18 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 			// If oldObj is missing or unexpected, treat the prior version as unknown
 			// so a valid new object is still published.
 			newRV := objCasted.GetResourceVersion()
-			oldObjCasted, oldOK := asUnstructured(oldObj)
+			oldObjCasted, oldOK := asSupportedObject(oldObj)
 			if !oldOK {
 				ri.logDebugf("RegisterInformer::UpdateFunc: unexpected or nil old object type %T in update event; publishing new object", oldObj)
 			}
 
 			if !oldOK || oldObjCasted.GetResourceVersion() != newRV {
-				err := ri.publishItem(objCasted, broker.Update, ri.config)
+				err := ri.publishObject(objCasted, broker.Update, ri.config)
 
 				if err != nil {
 					ri.logError(err)
 				}
-				ri.logDebugf("Received UPDATE event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
+				ri.logDebugf("Received UPDATE event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), ri.objectKind(objCasted))
 			} else {
 				ri.logDebug(fmt.Sprintf(
 					"Skipping UPDATE event for: %s => [No changes detected]: resourceVersion %s",
@@ -80,29 +101,29 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 			}
 		},
 		DeleteFunc: func(obj interface{}) {
-			// obj is expected to be one of two types: *unstructured.Unstructured or
-			// cache.DeletedFinalStateUnknown. The latter is a tombstone the informer
-			// delivers after a watch gap/resync when it missed the final delete state,
-			// so its wrapped object may be `stale`. Anything else is handled
-			// defensively below rather than assumed away.
+			// obj is expected to be *unstructured.Unstructured,
+			// *metav1.PartialObjectMetadata, or cache.DeletedFinalStateUnknown.
+			// The latter is a tombstone the informer delivers after a watch
+			// gap/resync when it missed the final delete state, so its wrapped
+			// object may be `stale`. Anything else is handled defensively below
+			// rather than assumed away.
 
 			// refer 'https://pkg.go.dev/k8s.io/client-go/tools/cache#ResourceEventHandler.OnDelete'
 
-			// Unwrap the tombstone first (value or pointer form). Asserting *unstructured.Unstructured directly
-			// on a cache.DeletedFinalStateUnknown would panic and crash this goroutine.
+			// Unwrap the tombstone first (value or pointer form).
 			obj = unwrapTombstone(obj)
 
-			objCasted, ok := asUnstructured(obj)
+			objCasted, ok := asSupportedObject(obj)
 			if !ok {
 				ri.logErrorf("RegisterInformer::DeleteFunc: unexpected or nil object type %T in delete event; skipping", obj)
 				return
 			}
 
-			err := ri.publishItem(objCasted, broker.Delete, ri.config)
+			err := ri.publishObject(objCasted, broker.Delete, ri.config)
 			if err != nil {
 				ri.logError(err)
 			}
-			ri.logDebugf("Received DELETE event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
+			ri.logDebugf("Received DELETE event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), ri.objectKind(objCasted))
 		},
 	}
 }
@@ -114,7 +135,14 @@ func (ri *RegisterInformer) registerHandlers(s cache.SharedIndexInformer) {
 
 func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype broker.EventType, config internalconfig.PipelineConfig) error {
 	if obj == nil {
-		// skip nik resource
+		ri.logDebug("RegisterInformer::publishItem: skipping nil resource for even type ", evtype)
+		return nil
+	}
+	return ri.publishObject(obj, evtype, config)
+}
+
+func (ri *RegisterInformer) publishObject(obj metav1.Object, evtype broker.EventType, config internalconfig.PipelineConfig) error {
+	if obj == nil {
 		ri.logDebug("RegisterInformer::publishItem: skipping nil resource for even type ", evtype)
 		return nil
 	}
@@ -124,14 +152,17 @@ func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype b
 		return nil
 	}
 	// Filter before converting: the skip check reads only the namespace off the
-	// unstructured object, so a resource that will be dropped must not pay for
-	// the full model.ParseList conversion.
+	// object, so a resource that will be dropped must not pay for full model
+	// conversion.
 	if ri.checkMustSkip(obj) {
-		ri.logDebugf("RegisterInformer::publishItem: skipping resource: %s/%s of kind: %s", obj.GetName(), obj.GetNamespace(), obj.GetKind())
+		ri.logDebugf("RegisterInformer::publishItem: skipping resource: %s/%s of kind: %s", obj.GetName(), obj.GetNamespace(), ri.objectKind(obj))
 		return nil
 	}
 
-	k8sResource := model.ParseList(*obj, evtype, ri.clusterID)
+	k8sResource, ok := ri.convertObject(obj, evtype)
+	if !ok {
+		return nil
+	}
 
 	if err := ri.snapshot.write(config.Name, func() error {
 		return ri.emit(model.NewKubernetesDiscoveredResource(k8sResource, ri.clusterID), evtype, config)
@@ -143,7 +174,18 @@ func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype b
 	return nil
 }
 
-func (ri *RegisterInformer) checkMustSkip(obj *unstructured.Unstructured) bool {
+func (ri *RegisterInformer) convertObject(obj metav1.Object, evtype broker.EventType) (model.KubernetesResource, bool) {
+	switch typed := obj.(type) {
+	case *unstructured.Unstructured:
+		return model.ParseList(*typed, evtype, ri.clusterID), true
+	case *metav1.PartialObjectMetadata:
+		return model.ParsePartialObjectMetadata(typed, ri.resolvedGVK, evtype, ri.clusterID), true
+	default:
+		return model.KubernetesResource{}, false
+	}
+}
+
+func (ri *RegisterInformer) checkMustSkip(obj metav1.Object) bool {
 	return obj == nil || !ri.outputFiltration.NamespaceSet.Allows(obj.GetNamespace())
 }
 
@@ -156,6 +198,12 @@ func (ri *RegisterInformer) logError(err error) {
 func (ri *RegisterInformer) logErrorf(format string, args ...any) {
 	if ri.log != nil {
 		ri.log.Errorf(format, args...)
+	}
+}
+
+func (ri *RegisterInformer) logWarnf(format string, args ...any) {
+	if ri.log != nil {
+		ri.log.Warnf(format, args...)
 	}
 }
 

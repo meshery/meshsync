@@ -542,3 +542,78 @@ func TestWatchCRDsAndApplyWatchList_RespectTier3GatingAndTrimmedBlacklist(t *tes
 		t.Fatalf("global pipelines after tiered reload = %+v, want empty", got)
 	}
 }
+
+func meshsyncCRObjectWithTierConfig(whitelist, blacklist, tierConfig string) *unstructured.Unstructured {
+	cr := meshsyncCRObject(whitelist, blacklist, "")
+	spec := cr.Object[k8sKeySpec].(map[string]interface{})
+	wl := spec["watch-list"].(map[string]interface{})
+	data := wl["data"].(map[string]interface{})
+	data[config.TierConfigKey] = tierConfig
+	return cr
+}
+
+func pipelineDepth(t *testing.T, h *Handler, name string) config.DiscoveryDepth {
+	t.Helper()
+	existing := make(map[string]config.PipelineConfigs)
+	if err := h.Config.GetObject(config.ResourcesKey, &existing); err != nil {
+		t.Fatalf("GetObject: %v", err)
+	}
+	for _, pipelines := range existing {
+		for _, p := range pipelines {
+			if p.Name == name {
+				return p.Depth
+			}
+		}
+	}
+	t.Fatalf("pipeline %q not found in %+v", name, existing)
+	return ""
+}
+
+func assertDepthCREvent(
+	t *testing.T,
+	h *Handler,
+	wl, tierConfig string,
+	wantResync bool,
+	pipelineName string,
+	wantDepth config.DiscoveryDepth,
+) {
+	t.Helper()
+	cr := meshsyncCRObjectWithTierConfig(wl, "", tierConfig)
+	signaled, err := crResyncSignaled(t, h, watch.Event{Type: watch.Modified, Object: cr})
+	if err != nil {
+		t.Fatalf("handleMeshsyncCREvent(%s): %v", tierConfig, err)
+	}
+	if signaled != wantResync {
+		t.Fatalf("tierConfig %s: signaled=%v, want %v", tierConfig, signaled, wantResync)
+	}
+	if got := pipelineDepth(t, h, pipelineName); got != wantDepth {
+		t.Fatalf("tierConfig %s: pipeline %s depth = %q, want %q", tierConfig, pipelineName, got, wantDepth)
+	}
+}
+
+// TestHandleMeshsyncCREvent_DepthOnlyChangeReloadsInPlace verifies that
+// changing only DiscoveryConfig.Depth triggers an in-process informer resync
+// without a pod restart, equivalent full/omitted depths do not resync, and an
+// invalid depth fails safe while keeping the active shallow configuration.
+func TestHandleMeshsyncCREvent_DepthOnlyChangeReloadsInPlace(t *testing.T) {
+	const (
+		cmPipeline = "configmaps.v1."
+		wl         = `[{"Resource":"pods.v1.","Events":["ADDED","MODIFIED","DELETED"]},{"Resource":"configmaps.v1.","Events":["ADDED","MODIFIED","DELETED"]},{"Resource":"secrets.v1.","Events":["ADDED","MODIFIED","DELETED"]}]`
+	)
+
+	startupCR := meshsyncCRObjectWithTierConfig(wl, "", `{"mode":"whitelist-blacklist"}`)
+	h := newWatchListTestHandler(t, parseCR(t, startupCR))
+	if got := pipelineDepth(t, h, cmPipeline); got != "" {
+		t.Fatalf("startup configmaps depth = %q, want empty (full)", got)
+	}
+
+	assertDepthCREvent(t, h, wl, `{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":"shallow"}}`, true, cmPipeline, config.DiscoveryDepthShallow)
+	if got := pipelineDepth(t, h, testPodsPipeline); got != "" {
+		t.Fatalf("pods depth after shallow reload = %q, want empty (full)", got)
+	}
+
+	assertDepthCREvent(t, h, wl, `{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":"shallow","secrets.v1.":"full"}}`, false, cmPipeline, config.DiscoveryDepthShallow)
+	assertDepthCREvent(t, h, wl, `{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":"bogus"}}`, false, cmPipeline, config.DiscoveryDepthShallow)
+	assertDepthCREvent(t, h, wl, `{"mode":"whitelist-blacklist","depth":{"pods.v1.":"shallow"}}`, false, cmPipeline, config.DiscoveryDepthShallow)
+	assertDepthCREvent(t, h, wl, `{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":"full"}}`, true, cmPipeline, "")
+}

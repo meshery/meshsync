@@ -5,14 +5,15 @@ import (
 )
 
 const (
-	ErrInitConfigCode           = "1000"
-	ErrNilMeshsyncCRCode        = "1025"
-	ErrInvalidMeshsyncSpecCode  = "1026"
-	ErrEmptyWatchListCode       = "1027"
-	ErrConflictingWatchListCode = "1028"
-	ErrInvalidTierConfigCode    = "1029"
-	ErrNilDynamicClientCode     = "1039"
-	ErrInvalidExitAfterSyncCode = "meshsync-1042"
+	ErrInitConfigCode            = "1000"
+	ErrNilMeshsyncCRCode         = "1025"
+	ErrInvalidMeshsyncSpecCode   = "1026"
+	ErrEmptyWatchListCode        = "1027"
+	ErrConflictingWatchListCode  = "1028"
+	ErrInvalidTierConfigCode     = "1029"
+	ErrNilDynamicClientCode      = "1039"
+	ErrInvalidExitAfterSyncCode  = "meshsync-1042"
+	ErrInvalidDiscoveryDepthCode = "1046"
 )
 
 func ErrInitConfig(err error) error {
@@ -100,5 +101,16 @@ func ErrInvalidExitAfterSync(reason string) error {
 		[]string{reason},
 		[]string{"Exit-after-sync was combined with an option it does not support"},
 		[]string{"Use exit-after-sync in file output mode, with a positive sync timeout and without a stop-after duration"},
+	)
+}
+
+func ErrInvalidDiscoveryDepth(reason string) error {
+	return errors.New(
+		ErrInvalidDiscoveryDepthCode,
+		errors.Alert,
+		[]string{"Invalid discovery depth in MeshSync watch-list configuration"},
+		[]string{reason},
+		[]string{"An unsupported depth value, malformed resource key, or disallowed shallow kind (pods.v1., services.v1., or a custom resource) was provided in tier-config depth"},
+		[]string{"Use full or shallow for MeshSync's built-in resource kinds only; pods.v1., services.v1. and custom resources must stay full"},
 	)
 }

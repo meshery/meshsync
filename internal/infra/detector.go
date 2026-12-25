@@ -15,9 +15,11 @@
 package infra
 
 import (
+	"reflect"
 	"sort"
 	"strings"
 
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/tools/cache"
 )
@@ -182,15 +184,23 @@ func hasMatchingNamespaceLabel(nsStore cache.Store, selector map[string]string) 
 		return false
 	}
 	for _, obj := range nsStore.List() {
-		u, ok := obj.(*unstructured.Unstructured)
-		if !ok {
+		metaObj, ok := obj.(metav1.Object)
+		if !ok || isNilMetaObject(metaObj) {
 			continue
 		}
-		if labelsMatch(u.GetLabels(), selector) {
+		if labelsMatch(metaObj.GetLabels(), selector) {
 			return true
 		}
 	}
 	return false
+}
+
+func isNilMetaObject(obj metav1.Object) bool {
+	if obj == nil {
+		return true
+	}
+	v := reflect.ValueOf(obj)
+	return v.Kind() == reflect.Pointer && v.IsNil()
 }
 
 func labelsMatch(labels, selector map[string]string) bool {
