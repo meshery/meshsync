@@ -251,7 +251,7 @@ func TestPopulateConfigsFromMap_DiscoveryDepth(t *testing.T) {
 		ignored := captureIgnoredDepth(t)
 		cfg, err := PopulateConfigsFromMap(map[string]string{
 			testWhitelistKey: testDepthWhitelist,
-			TierConfigKey:    `{"mode":"whitelist-blacklist","depth":{" configmaps.v1. ":"shallow","secrets.v1.":"shallow","replicasets.v1.apps":"full","pods.v1.":"","widgets.v1.example.com":"full"}}`,
+			TierConfigKey:    `{"mode":"whitelist-blacklist","depth":{" configmaps.v1. ":"shallow","secrets.v1.":"shallow","replicasets.v1.apps":"full","pods.v1.":"full","widgets.v1.example.com":"full"}}`,
 		})
 		require.NoError(t, err)
 		require.NotNil(t, cfg.Discovery)
@@ -370,8 +370,9 @@ func captureIgnoredDepth(t *testing.T) *[]string {
 }
 
 // TestPopulateConfigsFromMap_InvalidDiscoveryDepthRejected verifies that any
-// invalid depth configuration is rejected via ErrInitConfig like an invalid
-// watch-list rather than silently falling back to full discovery.
+// invalid depth configuration, and any error in a tier-config that declares
+// depth, is rejected via ErrInitConfig like an invalid watch-list rather than
+// silently falling back to full discovery.
 func TestPopulateConfigsFromMap_InvalidDiscoveryDepthRejected(t *testing.T) {
 	cases := []struct {
 		name       string
@@ -386,10 +387,22 @@ func TestPopulateConfigsFromMap_InvalidDiscoveryDepthRejected(t *testing.T) {
 		{name: "duplicate trimmed resource key", tierConfig: `{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":"shallow"," configmaps.v1. ":"full"}}`},
 		{name: "pods cannot be shallow", tierConfig: `{"mode":"whitelist-blacklist","depth":{"pods.v1.":"shallow"}}`},
 		{name: "services cannot be shallow", tierConfig: `{"mode":"whitelist-blacklist","depth":{"services.v1.":"shallow"}}`},
+		{name: "CRD definitions cannot be shallow", tierConfig: `{"mode":"tiered","depth":{"customresourcedefinitions.v1.apiextensions.k8s.io":"shallow"}}`},
 		{name: "non-object depth field", tierConfig: `{"mode":"whitelist-blacklist","depth":"shallow"}`},
 		{name: "non-string depth value", tierConfig: `{"mode":"tiered","enabledInfra":["istio"],"depth":{"configmaps.v1.":5}}`},
 		{name: "non-string depth value under mixed-case key", tierConfig: `{"mode":"whitelist-blacklist","Depth":{"configmaps.v1.":true}}`},
 		{name: "custom resource cannot be shallow", tierConfig: `{"mode":"whitelist-blacklist","depth":{"widgets.v1.example.com":"shallow"}}`},
+		{name: "empty depth value", tierConfig: `{"mode":"tiered","depth":{"configmaps.v1.":""}}`},
+		{name: "null depth value", tierConfig: `{"mode":"tiered","depth":{"configmaps.v1.":null}}`},
+		{name: "duplicate identical resource key", tierConfig: `{"mode":"tiered","depth":{"configmaps.v1.":"shallow","configmaps.v1.":"full"}}`},
+		{name: "resource key repeated across depth objects", tierConfig: `{"mode":"tiered","depth":{"configmaps.v1.":"shallow"},"Depth":{"configmaps.v1.":"full"}}`},
+		// Decoding and validation stop at the first error, so depth errors
+		// behind a mode or infra error must not be skipped, and a valid depth
+		// must not be dropped along with the rest of an invalid tier-config.
+		{name: "invalid depth behind unsupported mode", tierConfig: `{"mode":"bogus","depth":{"configmaps.v1.":"deep"}}`},
+		{name: "depth type error behind mode type error", tierConfig: `{"mode":5,"depth":{"configmaps.v1.":false}}`},
+		{name: "valid depth with duplicate enabledInfra entry", tierConfig: `{"mode":"tiered","enabledInfra":["istio","istio"],"depth":{"configmaps.v1.":"shallow"}}`},
+		{name: "valid depth in malformed json", tierConfig: `{"mode":"tiered","depth":{"configmaps.v1.":"shallow"}`},
 	}
 
 	for _, tc := range cases {

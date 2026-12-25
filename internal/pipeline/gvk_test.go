@@ -190,11 +190,12 @@ func TestNewDiscoveryKindResolver_FallbackAndCaching(t *testing.T) {
 	assertUnresolvedGVR(t, resolve, schema.GroupVersionResource{Group: testPipelineGroup, Version: "v1", Resource: testWidgetsResource + "/status"})
 	assertHitCount(t, &hits, 2)
 
-	// 404 NotFound caches negative lookup so repeated misses do not hammer the API server.
+	// 404 NotFound is not cached: a GroupVersion that is not served yet must be
+	// looked up again, so it resolves on a later resync once it is served.
 	missingGVR := schema.GroupVersionResource{Group: "missing.io", Version: "v1", Resource: "things"}
 	assertUnresolvedGVR(t, resolve, missingGVR)
 	assertUnresolvedGVR(t, resolve, missingGVR)
-	assertHitCount(t, &hits, 3)
+	assertHitCount(t, &hits, 4)
 
 	// Nil REST client falls back cleanly to DefaultKindResolver.
 	assertResolvedGVK(t, NewDiscoveryKindResolver(nil), schema.GroupVersionResource{Version: "v1", Resource: "secrets"}, schema.GroupVersionKind{Version: "v1", Kind: testKindSecret})

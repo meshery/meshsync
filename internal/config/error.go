@@ -110,7 +110,7 @@ func ErrInvalidDiscoveryDepth(reason string) error {
 		errors.Alert,
 		[]string{"Invalid discovery depth in MeshSync watch-list configuration"},
 		[]string{reason},
-		[]string{"An unsupported depth value, malformed resource key, or disallowed shallow kind (pods.v1., services.v1., or a custom resource) was provided in tier-config depth"},
-		[]string{"Use full or shallow for MeshSync's built-in resource kinds only; pods.v1., services.v1. and custom resources must stay full"},
+		[]string{"An unsupported or missing depth value, a malformed or duplicate resource key, or a disallowed shallow kind (pods.v1., services.v1., customresourcedefinitions.v1.apiextensions.k8s.io, or a custom resource) was provided in tier-config depth, or a tier-config that declares depth has another error"},
+		[]string{"Use full or shallow for MeshSync's built-in resource kinds only; pods.v1., services.v1., customresourcedefinitions.v1.apiextensions.k8s.io and custom resources must stay full. A tier-config that declares depth must be valid as a whole"},
 	)
 }

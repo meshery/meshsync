@@ -140,7 +140,7 @@ func New(
 	kindResolver := pipeline.DefaultKindResolver()
 	if kubeClient != nil {
 		dynamicKubeClient = kubeClient.DynamicKubeClient
-		metadataClient, metaErr := metadata.NewForConfig(&kubeClient.RestConfig)
+		metadataClient, metaErr := newMetadataClient(&kubeClient.RestConfig)
 		if metaErr != nil {
 			// Not fatal: full-depth kinds still work. Shallow kinds are skipped
 			// until a resync recreates the informer factories.
@@ -195,6 +195,10 @@ func (h *Handler) SetEmitFunc(emit discovery.EmitFunc) {
 func GetDynamicInformer(config config.Handler, dynamicKubeClient dynamic.Interface, listOptionsFunc func(*v1.ListOptions)) dynamicinformer.DynamicSharedInformerFactory {
 	return dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynamicKubeClient, 0, v1.NamespaceAll, listOptionsFunc)
 }
+
+// newMetadataClient creates the client behind the metadata-only informers of
+// shallow kinds. Tests replace it to simulate a failure.
+var newMetadataClient = metadata.NewForConfig
 
 func GetMetadataInformer(config config.Handler, metadataClient metadata.Interface, listOptionsFunc func(*v1.ListOptions)) metadatainformer.SharedInformerFactory {
 	if metadataClient == nil {

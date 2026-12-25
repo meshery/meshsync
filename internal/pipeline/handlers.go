@@ -201,12 +201,6 @@ func (ri *RegisterInformer) logErrorf(format string, args ...any) {
 	}
 }
 
-func (ri *RegisterInformer) logWarnf(format string, args ...any) {
-	if ri.log != nil {
-		ri.log.Warnf(format, args...)
-	}
-}
-
 func (ri *RegisterInformer) logDebug(args ...any) {
 	if ri.log != nil {
 		ri.log.Debug(args...)

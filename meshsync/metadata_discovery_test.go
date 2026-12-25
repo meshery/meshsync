@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/meshery/meshkit/broker"
+	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -17,12 +18,42 @@ import (
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	"k8s.io/client-go/metadata"
 	metadatafake "k8s.io/client-go/metadata/fake"
 	"k8s.io/client-go/metadata/metadatainformer"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 )
 
 const testOwnerLabel = "meshery"
+
+// TestUpdateInformer_MetadataClientFailureIsNotFatal verifies that a resync
+// treats a metadata client failure the way New does: the resync goes ahead
+// with a dynamic informer factory for full-depth kinds, and shallow kinds are
+// left without a metadata informer factory, so they are skipped and reported.
+func TestUpdateInformer_MetadataClientFailureIsNotFatal(t *testing.T) {
+	original := newMetadataClient
+	t.Cleanup(func() { newMetadataClient = original })
+	newMetadataClient = func(*rest.Config) (metadata.Interface, error) {
+		return nil, ErrNilClient()
+	}
+
+	previous := metadatainformer.NewSharedInformerFactory(metadatafake.NewSimpleMetadataClient(metadatafake.NewTestScheme()), 0)
+	h := &Handler{
+		Log:              newTestLogger(t),
+		kubeClient:       &mesherykube.Client{RestConfig: rest.Config{Host: "https://localhost:6443"}},
+		metadataInformer: previous,
+	}
+	if err := h.UpdateInformer(); err != nil {
+		t.Fatalf("UpdateInformer() error = %v, want nil so full-depth kinds are still discovered", err)
+	}
+	if h.informer == nil {
+		t.Error("UpdateInformer() created no dynamic informer factory")
+	}
+	if h.metadataInformer != nil {
+		t.Error("UpdateInformer() kept a metadata informer factory although the metadata client could not be created")
+	}
+}
 
 func TestInformerStoreSnapshot_IncludesShallowPartialObjectMetadata(t *testing.T) {
 	const clusterID = "cluster-store-1"

@@ -127,13 +127,16 @@ func (ri *RegisterInformer) registerMetadataInformer(gvr schema.GroupVersionReso
 	if !ok {
 		return nil, ErrResolveResourceKind(ri.config.Name)
 	}
-	ri.resolvedGVK = gvk
 
 	iclient := ri.metadataInformer.ForResource(gvr)
 	informer := iclient.Informer()
 	if err := informer.SetTransform(metadataTransformFunc(gvk)); err != nil {
-		ri.logWarnf("RegisterInformer::registerMetadataInformer: cache transform not set for %s, so its cached objects keep %s and managedFields: %v", ri.config.Name, model.LastAppliedConfigAnnotation, err)
+		// Without the transform the cache would keep last-applied-configuration
+		// and managedFields, which can hold whole Secret manifests, so the kind
+		// is skipped like any other shallow registration failure.
+		return nil, ErrSetMetadataTransform(ri.config.Name, err)
 	}
+	ri.resolvedGVK = gvk
 	ri.registerHandlers(informer)
 	return informer.GetStore(), nil
 }

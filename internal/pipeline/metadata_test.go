@@ -319,6 +319,50 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
+// newFallbackProbeFactory returns a dynamic informer factory whose fake client
+// can list both test resources, so a fallback informer would start cleanly and
+// show up in WaitForCacheSync instead of panicking.
+func newFallbackProbeFactory(t *testing.T) dynamicinformer.DynamicSharedInformerFactory {
+	t.Helper()
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		{Version: "v1", Resource: testConfigMapsResource}: "ConfigMapList",
+		widgetGVR: testWidgetListKind,
+	})
+	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, metav1.NamespaceAll, nil)
+	t.Cleanup(factory.Shutdown)
+	return factory
+}
+
+// assertNoFullInformer fails the test if factory has any informer registered,
+// which would mean a shallow kind fell back to full-object discovery and could
+// cache whole objects, Secret values included.
+func assertNoFullInformer(t *testing.T, factory dynamicinformer.DynamicSharedInformerFactory) {
+	t.Helper()
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	factory.Start(stopCh)
+	if started := factory.WaitForCacheSync(stopCh); len(started) != 0 {
+		t.Errorf("shallow kind fell back to full dynamic informers: %v", started)
+	}
+}
+
+// startMetadataInformer starts factory's informer for gvr and waits for it to
+// sync. client-go then refuses to change the informer's cache transform.
+func startMetadataInformer(t *testing.T, factory metadatainformer.SharedInformerFactory, gvr schema.GroupVersionResource) {
+	t.Helper()
+	factory.ForResource(gvr).Informer()
+	stopCh := make(chan struct{})
+	// Registered after the caller's factory.Shutdown cleanup, so it runs first
+	// and Shutdown does not wait on a running informer.
+	t.Cleanup(func() { close(stopCh) })
+	factory.Start(stopCh)
+	for started, synced := range factory.WaitForCacheSync(stopCh) {
+		if !synced {
+			t.Fatalf("metadata informer for %v did not sync", started)
+		}
+	}
+}
+
 // TestRegisterInformer_ShallowRegistrationFailureSkipsKind verifies that a
 // shallow kind that cannot be registered is logged and skipped instead of
 // returning an error, because the runner stops at the first step error and
@@ -326,19 +370,23 @@ func (b *syncBuffer) String() string {
 // store and is never watched in full.
 func TestRegisterInformer_ShallowRegistrationFailureSkipsKind(t *testing.T) {
 	cases := []struct {
-		name     string
-		resource string
-		withMeta bool
-		wantCode string
+		name        string
+		resource    string
+		withMeta    bool
+		startedMeta bool
+		wantCode    string
 	}{
 		{name: "nil metadata informer factory", resource: testConfigMapsPipeline, wantCode: ErrNilMetadataInformerFactoryCode},
 		{name: "unresolvable shallow GVR", resource: testWidgetsResource + ".v1." + testPipelineGroup, withMeta: true, wantCode: ErrResolveResourceKindCode},
+		{name: "cache transform rejected by started informer", resource: testConfigMapsPipeline, withMeta: true, startedMeta: true, wantCode: ErrSetMetadataTransformCode},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			log, logged := newCapturingLogger(t)
+			dynFactory := newFallbackProbeFactory(t)
 			ri := &RegisterInformer{
-				log: log,
+				log:      log,
+				informer: dynFactory,
 				config: internalconfig.PipelineConfig{
 					Name:   tc.resource,
 					Events: internalconfig.DefaultEvents,
@@ -348,6 +396,9 @@ func TestRegisterInformer_ShallowRegistrationFailureSkipsKind(t *testing.T) {
 			if tc.withMeta {
 				metaFactory := newTestMetadataFactory()
 				t.Cleanup(metaFactory.Shutdown)
+				if tc.startedMeta {
+					startMetadataInformer(t, metaFactory, schema.GroupVersionResource{Version: "v1", Resource: testConfigMapsResource})
+				}
 				ri.metadataInformer = metaFactory
 			}
 
@@ -362,6 +413,7 @@ func TestRegisterInformer_ShallowRegistrationFailureSkipsKind(t *testing.T) {
 			if !strings.Contains(logged.String(), tc.wantCode) {
 				t.Errorf("error log %q does not contain code %s", logged.String(), tc.wantCode)
 			}
+			assertNoFullInformer(t, dynFactory)
 		})
 	}
 }

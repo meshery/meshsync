@@ -6,7 +6,6 @@ import (
 	"sync"
 	"time"
 
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -154,7 +153,8 @@ func registerExplicitBuiltInGVRs(table map[schema.GroupVersionResource]schema.Gr
 // NewDiscoveryKindResolver returns a KindResolver that checks the compiled-in
 // DefaultKindResolver first (zero network calls for built-in types) and falls
 // back to querying the Kubernetes API server's group-version discovery endpoint
-// when needed, caching successful per-GroupVersion results in memory.
+// when needed, caching successful per-GroupVersion results in memory. Failed
+// lookups, NotFound included, are retried on the next call.
 func NewDiscoveryKindResolver(client rest.Interface) KindResolver {
 	fallback := DefaultKindResolver()
 	if client == nil {
@@ -203,10 +203,10 @@ func fetchGroupVersionKinds(client rest.Interface, gv schema.GroupVersion) (map[
 
 	list := &metav1.APIResourceList{}
 	err := client.Get().AbsPath(path...).Do(ctx).Into(list)
-	if apierrors.IsNotFound(err) {
-		return map[string]schema.GroupVersionKind{}, true
-	}
 	if err != nil {
+		// Failures are not cached, NotFound included: the resolver lives as long
+		// as the process, and a GroupVersion that is not served yet (an alpha API
+		// behind a feature gate) must resolve on a later resync once it is.
 		return nil, false
 	}
 

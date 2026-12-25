@@ -1,6 +1,7 @@
 package config
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	stderrors "errors"
@@ -15,6 +16,7 @@ import (
 	"github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/logger"
 	"github.com/meshery/meshkit/utils"
+	"github.com/meshery/meshsync/internal/infra"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -350,8 +352,17 @@ func validateDiscoveryMode(mode DiscoveryMode) (DiscoveryMode, error) {
 	return mode, nil
 }
 
+// isFullOnlyResource reports whether name must stay at full discovery depth
+// because its spec is read downstream: Meshery Server reads Pod specs,
+// MeshSync builds connection URLs from Service specs, and Tier-3 infra
+// detection finds installed infrastructure from CustomResourceDefinition specs.
 func isFullOnlyResource(name string) bool {
-	return name == podsResourceName || name == servicesResourceName
+	switch name {
+	case podsResourceName, servicesResourceName, infra.CRDDefinitionsStoreKey, infra.LegacyCRDDefinitionsStoreKey:
+		return true
+	default:
+		return false
+	}
 }
 
 func isBuiltInPipeline(name string) bool {
@@ -382,7 +393,11 @@ func validateDepthEntry(rawKey string, rawDepth DiscoveryDepth) (string, Discove
 		return "", "", ErrInvalidDiscoveryDepth(fmt.Sprintf("invalid resource key %q in depth config (expected resource.version.group)", rawKey))
 	}
 	switch rawDepth {
-	case "", DiscoveryDepthFull:
+	case "":
+		// JSON null decodes to "" too, so neither may stand in for full: a
+		// cleared value must not silently undo a shallow setting.
+		return "", "", ErrInvalidDiscoveryDepth(fmt.Sprintf("missing discovery depth for %q (expected full or shallow; an empty string or null is not accepted)", name))
+	case DiscoveryDepthFull:
 		return name, DiscoveryDepthFull, nil
 	case DiscoveryDepthShallow:
 		if isFullOnlyResource(name) {
@@ -429,7 +444,65 @@ func decodeTierConfig(trimmed string) (DiscoveryConfig, error) {
 		}
 		return cfg, ErrInvalidTierConfig(err)
 	}
+	if key, repeated := repeatedDepthKey(trimmed); repeated {
+		return cfg, ErrInvalidDiscoveryDepth(fmt.Sprintf("duplicate resource key %q in depth config", key))
+	}
 	return cfg, nil
+}
+
+// repeatedDepthKey returns a resource key that appears more than once in the
+// tier-config depth map. encoding/json keeps only the last value of a repeated
+// key, and merges repeated depth objects, so decoding alone would drop the
+// earlier depth without a message. It is called only on JSON that has already
+// decoded cleanly.
+func repeatedDepthKey(trimmed string) (string, bool) {
+	decoder := json.NewDecoder(strings.NewReader(trimmed))
+	if _, err := decoder.Token(); err != nil { // the opening brace
+		return "", false
+	}
+	seen := make(map[string]struct{})
+	for decoder.More() {
+		field, err := decoder.Token()
+		if err != nil {
+			return "", false
+		}
+		var value json.RawMessage
+		if err := decoder.Decode(&value); err != nil {
+			return "", false
+		}
+		// JSON keys match struct fields case-insensitively, as in isDepthField.
+		if name, _ := field.(string); strings.EqualFold(name, "depth") {
+			if key, repeated := firstRepeatedKey(value, seen); repeated {
+				return key, true
+			}
+		}
+	}
+	return "", false
+}
+
+// firstRepeatedKey records the keys of the JSON object raw in seen and returns
+// the first one already there. A raw value that is not an object, such as
+// null, has no keys.
+func firstRepeatedKey(raw json.RawMessage, seen map[string]struct{}) (string, bool) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	if tok, err := decoder.Token(); err != nil || tok != json.Delim('{') {
+		return "", false
+	}
+	for decoder.More() {
+		tok, err := decoder.Token()
+		if err != nil {
+			return "", false
+		}
+		key, _ := tok.(string)
+		if _, repeated := seen[key]; repeated {
+			return key, true
+		}
+		seen[key] = struct{}{}
+		if err := decoder.Decode(&json.RawMessage{}); err != nil {
+			return "", false
+		}
+	}
+	return "", false
 }
 
 func normalizeInfraList(names []string) ([]string, error) {
@@ -515,9 +588,10 @@ func PopulateConfigsFromMap(data map[string]string) (*MeshsyncConfig, error) {
 
 // applyTierConfig parses the optional tier-config key onto cfg. Malformed
 // tier-config (mode/infra/JSON) is reported loudly and stays non-fatal so it
-// never takes down legacy discovery, whereas an invalid depth specification is
-// returned via ErrInitConfig like any other invalid watch-list so reloads keep
-// the active config instead of silently reverting shallow kinds to full.
+// never takes down legacy discovery. An invalid depth specification, or any
+// error in a tier-config that declares depth, is returned via ErrInitConfig
+// like any other invalid watch-list instead: dropping that tier-config would
+// silently revert its shallow kinds to full, so reloads keep the active config.
 func applyTierConfig(cfg *MeshsyncConfig, data map[string]string) error {
 	if cfg == nil {
 		return nil
@@ -527,6 +601,12 @@ func applyTierConfig(cfg *MeshsyncConfig, data map[string]string) error {
 		if errors.GetCode(tierErr) == ErrInvalidDiscoveryDepthCode {
 			return ErrInitConfig(tierErr)
 		}
+		if declaresDepth(data[TierConfigKey]) {
+			return ErrInitConfig(ErrInvalidDiscoveryDepth(fmt.Sprintf(
+				"tier-config declares depth but is invalid, so the watch-list is rejected rather than the tier-config ignored, which would revert shallow kinds to full: %s",
+				errors.GetLDescription(tierErr),
+			)))
+		}
 		tierConfigErrorReporter(tierErr)
 		return nil
 	}
@@ -535,9 +615,18 @@ func applyTierConfig(cfg *MeshsyncConfig, data map[string]string) error {
 	return nil
 }
 
+// declaresDepth reports whether the tier-config text names a depth key. It is
+// consulted only after the tier-config failed to parse, when the decoded value
+// cannot be trusted (decoding stops at the first error, which may come before
+// depth), so it looks at the text itself. A stray match only makes an already
+// invalid tier-config fatal instead of non-fatal.
+func declaresDepth(raw string) bool {
+	return strings.Contains(strings.ToLower(raw), `"depth"`)
+}
+
 // applyDepthToPipelines propagates configured shallow depths onto built-in
 // whitelisted pipelines. Blacklist-configured pipelines and full-only kinds
-// (pods.v1. and services.v1.) always remain at full depth.
+// (see isFullOnlyResource) always remain at full depth.
 //
 // A shallow entry that changes no pipeline (its kind is not whitelisted, or a
 // blacklist is in use) is reported and removed from cfg.Discovery.Depth, so

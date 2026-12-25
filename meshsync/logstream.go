@@ -177,6 +177,12 @@ func (h *Handler) logDebugf(format string, args ...any) {
 	}
 }
 
+func (h *Handler) logWarn(err error) {
+	if h.Log != nil {
+		h.Log.Warn(err)
+	}
+}
+
 func (h *Handler) logWarnf(format string, args ...any) {
 	if h.Log != nil {
 		h.Log.Warnf(format, args...)

@@ -21,7 +21,6 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
-	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -253,9 +252,12 @@ func (h *Handler) UpdateInformer() error {
 	if err != nil {
 		return ErrNewInformer(err)
 	}
-	metadataClient, err := metadata.NewForConfig(&h.kubeClient.RestConfig)
-	if err != nil {
-		return ErrNewInformer(err)
+	metadataClient, metaErr := newMetadataClient(&h.kubeClient.RestConfig)
+	if metaErr != nil {
+		// Not fatal, as in New: full-depth kinds keep working, and shallow kinds
+		// are skipped and reported until a later resync creates the client.
+		h.logWarn(ErrNewInformer(metaErr))
+		metadataClient = nil
 	}
 	listOptionsFunc, err := GetListOptionsFunc(h.Config)
 	if err != nil {
