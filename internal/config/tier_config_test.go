@@ -403,6 +403,11 @@ func TestPopulateConfigsFromMap_InvalidDiscoveryDepthRejected(t *testing.T) {
 		{name: "depth type error behind mode type error", tierConfig: `{"mode":5,"depth":{"configmaps.v1.":false}}`},
 		{name: "valid depth with duplicate enabledInfra entry", tierConfig: `{"mode":"tiered","enabledInfra":["istio","istio"],"depth":{"configmaps.v1.":"shallow"}}`},
 		{name: "valid depth in malformed json", tierConfig: `{"mode":"tiered","depth":{"configmaps.v1.":"shallow"}`},
+		// JSON escapes in a key decode before matching, so "d\u0065pth" is depth.
+		{name: "escaped depth key behind unsupported mode", tierConfig: `{"mode":"bogus","d\u0065pth":{"configmaps.v1.":"deep"}}`},
+		{name: "escaped mixed-case depth key behind mode type error", tierConfig: `{"mode":5,"D\u0045PTH":{"configmaps.v1.":"shallow"}}`},
+		{name: "escaped depth key with duplicate enabledInfra entry", tierConfig: `{"mode":"tiered","enabledInfra":["istio","istio"],"\u0064epth":{"configmaps.v1.":"shallow"}}`},
+		{name: "escaped depth key after a syntax error", tierConfig: `{"mode":"tiered",,"d\u0065pth":{"configmaps.v1.":"shallow"}}`},
 	}
 
 	for _, tc := range cases {

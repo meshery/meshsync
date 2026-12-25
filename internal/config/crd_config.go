@@ -10,6 +10,7 @@ import (
 	stdlog "log"
 	"maps"
 	"reflect"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -615,13 +616,25 @@ func applyTierConfig(cfg *MeshsyncConfig, data map[string]string) error {
 	return nil
 }
 
-// declaresDepth reports whether the tier-config text names a depth key. It is
+// jsonStringLiteral matches a double-quoted JSON string, escapes included.
+var jsonStringLiteral = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
+
+// declaresDepth reports whether the tier-config names a depth key. It is
 // consulted only after the tier-config failed to parse, when the decoded value
 // cannot be trusted (decoding stops at the first error, which may come before
-// depth), so it looks at the text itself. A stray match only makes an already
+// depth), so it decodes every string literal in the text the way the JSON
+// decoder would: an escaped name such as "d\u0065pth" counts as depth even
+// after a syntax error. Keys match struct fields case-insensitively, as in
+// isDepthField. A stray match, such as a "depth" value, only makes an already
 // invalid tier-config fatal instead of non-fatal.
 func declaresDepth(raw string) bool {
-	return strings.Contains(strings.ToLower(raw), `"depth"`)
+	for _, literal := range jsonStringLiteral.FindAllString(raw, -1) {
+		var name string
+		if json.Unmarshal([]byte(literal), &name) == nil && strings.EqualFold(name, "depth") {
+			return true
+		}
+	}
+	return false
 }
 
 // applyDepthToPipelines propagates configured shallow depths onto built-in
