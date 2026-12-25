@@ -2,6 +2,9 @@ package meshsync
 
 import "context"
 
+// closedStopCh is a shared, read-only closed channel returned by stopSignal
+// for a nil *Handler. Callers must only receive from it; a nil Handler is
+// treated as already stopped so stop helpers return closed/canceled values.
 var closedStopCh = func() chan struct{} {
 	ch := make(chan struct{})
 	close(ch)
@@ -17,6 +20,8 @@ var closedStopCh = func() chan struct{} {
 // closes it exactly once, so there is no double-close risk. SetStopChannel must
 // be called before Run, WatchCRDs or ListenToRequests; a nil stop, or the pool's
 // own Stop channel, leaves the Handler stopping on the pool channel alone.
+// On a nil *Handler, SetStopChannel is a no-op and drops the registration
+// (matching the nil-Handler contract that nil means already stopped).
 func (h *Handler) SetStopChannel(stop <-chan struct{}) {
 	if h == nil {
 		return
