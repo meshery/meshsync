@@ -15,6 +15,7 @@
 package meshsync
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/meshery/meshkit/broker"
@@ -111,14 +112,17 @@ func (h *Handler) loadPipelineConfigs() (map[string]config.PipelineConfigs, erro
 	return pipelineConfigs, nil
 }
 
-// abortIfPipelineCanceled returns true when pipelineCh is closed. It leaves
-// currentQueue open on cancellation so lifecycle callers (Run and
-// restartDiscovery) drain it only after shutting down the informer, preventing
-// an in-flight informer callback (such as DELETE) from losing its event.
+// abortIfPipelineCanceled returns true when pipelineCh is closed. It marks any
+// active one-shot snapshot failed with context.Canceled so Finish() does not
+// report Complete=true after skipping store updates and Tier-3 discovery. It
+// leaves currentQueue open so lifecycle callers (Run and restartDiscovery)
+// drain it only after shutting down the informer, preventing an in-flight
+// informer callback (such as DELETE) from losing its event.
 func (h *Handler) abortIfPipelineCanceled(pipelineCh <-chan struct{}) bool {
 	if !stopChannelClosed(pipelineCh) {
 		return false
 	}
+	h.Snapshot.Fail(context.Canceled)
 	h.logDebugf("startDiscovery: pipeline canceled before completing sync, keeping previous stores")
 	return true
 }

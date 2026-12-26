@@ -20,6 +20,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 func newTestSnapshot(resources ...string) *pipeline.Snapshot {
@@ -166,4 +167,42 @@ func TestOneShotRunReportsDiscoveryFailure(t *testing.T) {
 	h.Snapshot = newTestSnapshot()
 	waitClosed(t, runInBackground(h), 3*time.Second, "one-shot Run did not return")
 	require.Error(t, h.Snapshot.Result().Err)
+}
+
+func TestOneShotRunMarksCanceledDiscoveryIncomplete(t *testing.T) {
+	t.Run("canceled before start", func(t *testing.T) {
+		h, _, _ := newQueueWiringTestHandler(t, newQueueTestClient(newQueueTestResource("cm", "1")), (&emitRecorder{}).emit)
+		h.DisableQueue = true
+		h.Snapshot = newTestSnapshot(queueTestResourceName)
+
+		pipelineCh := make(chan struct{})
+		close(pipelineCh)
+		h.runDiscovery(pipelineCh)
+
+		res := h.Snapshot.Result()
+		assert.False(t, res.Complete)
+		assert.ErrorIs(t, res.Err, context.Canceled)
+	})
+
+	t.Run("canceled during sync after primary admit", func(t *testing.T) {
+		client := newQueueTestClient(newQueueTestResource("cm", "1"))
+		pipelineCh := make(chan struct{})
+		var closeOnce sync.Once
+		client.PrependReactor("list", queueTestResourceName, func(_ k8stesting.Action) (bool, runtime.Object, error) {
+			closeOnce.Do(func() { close(pipelineCh) })
+			return false, nil, nil
+		})
+
+		h, _, _ := newQueueWiringTestHandler(t, client, (&emitRecorder{}).emit)
+		h.DisableQueue = true
+		h.Snapshot = newTestSnapshot(queueTestResourceName)
+		h.Snapshot.Begin(pipelineCh)
+		defer h.ShutdownInformer()
+
+		h.runDiscovery(pipelineCh)
+
+		res := h.Snapshot.Result()
+		assert.False(t, res.Complete)
+		assert.ErrorIs(t, res.Err, context.Canceled)
+	})
 }
