@@ -1090,6 +1090,76 @@ func TestStreamSessionStopsWhenStdinPipeBlocks(t *testing.T) {
 	})
 }
 
+// TestExecSessionStopCancelsStalledSPDYUpgrade verifies that an explicit
+// per-session stop closes the request connection while client-go is waiting
+// for the SPDY upgrade response. StreamWithContext cannot interrupt that read
+// itself, so the connection must be closed when the session context ends.
+func TestExecSessionStopCancelsStalledSPDYUpgrade(t *testing.T) {
+	ignoreCurrent := goleak.IgnoreCurrent()
+	t.Cleanup(func() { goleak.VerifyNone(t, ignoreCurrent) })
+
+	upgradeStarted := make(chan struct{})
+	upgradeCanceled := make(chan struct{})
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	var upgradeStartedOnce sync.Once
+	var upgradeCanceledOnce sync.Once
+	releaseServer := func() { releaseOnce.Do(func() { close(release) }) }
+
+	h := newExecTestHarness(t, http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		upgradeStartedOnce.Do(func() { close(upgradeStarted) })
+		select {
+		case <-r.Context().Done():
+			upgradeCanceledOnce.Do(func() { close(upgradeCanceled) })
+		case <-release:
+		}
+	}))
+	t.Cleanup(func() { waitForExecSessionDone(t, h, "exec session goroutines did not exit during cleanup") })
+	t.Cleanup(func() { h.Broker.CloseConnection() })
+	t.Cleanup(releaseServer)
+
+	req := model.ExecRequest{ID: "req-stalled-upgrade", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
+	id := execSessionID(req)
+	if err := h.processExecRequest(model.ExecRequests{"1": req}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("start session: %v", err)
+	}
+	waitForExecSignal(t, upgradeStarted, "exec request did not reach the stalled SPDY upgrade handler")
+
+	stop := req
+	stop.Stop = true
+	if err := h.processExecRequest(model.ExecRequests{testStopRequestKey: stop}, config.ListenerConfig{}); err != nil {
+		t.Fatalf("stop session: %v", err)
+	}
+
+	waitForExecSignal(t, upgradeCanceled, "per-session stop did not close the pending SPDY upgrade connection")
+
+	waitForSessionAbsent(t, h, id)
+	waitForExecSessionDone(t, h, "exec session goroutines did not exit after the SPDY upgrade was canceled")
+}
+
+func waitForExecSignal(t *testing.T, signal <-chan struct{}, message string) {
+	t.Helper()
+	select {
+	case <-signal:
+	case <-time.After(3 * time.Second):
+		t.Fatal(message)
+	}
+}
+
+func waitForExecSessionDone(t *testing.T, h *Handler, message string) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		h.sessionsWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Error(message)
+	}
+}
+
 func waitForBrokerEndpoint(t *testing.T, br broker.Handler, prefix string) {
 	t.Helper()
 	deadline := time.Now().Add(3 * time.Second)
