@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"errors"
+	"slices"
 	"testing"
 	"time"
 
@@ -276,4 +277,38 @@ func TestStepExec_NilReceiverDoesNotPanic(t *testing.T) {
 			t.Fatalf("error code = %q, want %q", got, ErrNilInformerFactoryCode)
 		}
 	})
+}
+
+// TestUnsyncedResources checks that the resources named in the "not primed"
+// log line come out sorted, not in the random order of the map they come from.
+func TestUnsyncedResources(t *testing.T) {
+	synced := map[schema.GroupVersionResource]bool{
+		{Group: "apps", Version: "v1", Resource: "deployments"}:                false,
+		{Version: "v1", Resource: "pods"}:                                      true,
+		{Group: "batch", Version: "v1", Resource: "jobs"}:                      false,
+		{Version: "v1", Resource: "configmaps"}:                                false,
+		{Group: "networking.k8s.io", Version: "v1", Resource: "ingresses"}:     true,
+		{Group: "apps", Version: "v1", Resource: "daemonsets"}:                 false,
+		{Group: "rbac.authorization.k8s.io", Version: "v1", Resource: "roles"}: false,
+	}
+	want := []string{
+		"/v1, Resource=configmaps",
+		"apps/v1, Resource=daemonsets",
+		"apps/v1, Resource=deployments",
+		"batch/v1, Resource=jobs",
+		"rbac.authorization.k8s.io/v1, Resource=roles",
+	}
+	// Map order changes from one range loop to the next, so one lucky run must not pass.
+	for range 20 {
+		if got := unsyncedResources(synced); !slices.Equal(got, want) {
+			t.Fatalf("unsyncedResources() = %q, want %q", got, want)
+		}
+	}
+
+	if got := unsyncedResources(nil); len(got) != 0 {
+		t.Fatalf("unsyncedResources() with no caches = %q, want none", got)
+	}
+	if got := unsyncedResources(map[schema.GroupVersionResource]bool{{Version: "v1", Resource: "pods"}: true}); len(got) != 0 {
+		t.Fatalf("unsyncedResources() with every cache synced = %q, want none", got)
+	}
 }

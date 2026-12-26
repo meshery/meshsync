@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/meshery/meshkit/logger"
@@ -167,12 +168,7 @@ func (si *StartInformers) waitForCaches() {
 	ctx, cancel := context.WithTimeout(wait.ContextForChannel(si.stopChan), si.timeout)
 	defer cancel()
 
-	var unsynced []string
-	for gvr, ok := range si.informer.WaitForCacheSync(ctx.Done()) {
-		if !ok {
-			unsynced = append(unsynced, gvr.String())
-		}
-	}
+	unsynced := unsyncedResources(si.informer.WaitForCacheSync(ctx.Done()))
 	switch {
 	case si.log == nil:
 	case len(unsynced) == 0:
@@ -187,6 +183,19 @@ func (si *StartInformers) waitForCaches() {
 		// so it does not fail the pipeline step.
 		si.log.Debugf("informer caches not primed before discovery stopped: %v", unsynced)
 	}
+}
+
+// unsyncedResources lists the resources whose caches did not sync, sorted, so
+// that the log line names them in the same order on every run.
+func unsyncedResources(synced map[schema.GroupVersionResource]bool) []string {
+	var unsynced []string
+	for gvr, ok := range synced {
+		if !ok {
+			unsynced = append(unsynced, gvr.String())
+		}
+	}
+	slices.Sort(unsynced)
+	return unsynced
 }
 
 // Cancel - step interface
