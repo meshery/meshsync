@@ -13,6 +13,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 )
 
@@ -366,6 +367,21 @@ func TestWhiteListEventsDoNotAliasBackingSlices(t *testing.T) {
 
 	if got := explicit[:2]; podEvents[1] != extra || got[0] != string(broker.Add) || got[1] != "" {
 		t.Fatalf("source whitelist Events backing array mutated: got=%v podEvents=%v", got, podEvents)
+	}
+}
+
+// TestDefaultPipelinesNameResources verifies that every default entry is a
+// <plural>.<version>.<group> name. An entry that doesn't parse ends the
+// discovery pipeline before any informer starts, so nothing is discovered when
+// a blacklist is set or the watch-list can't be used. An entry without a
+// resource or a version parses, but can never be listed.
+func TestDefaultPipelinesNameResources(t *testing.T) {
+	for key, pipelines := range Pipelines {
+		for _, p := range pipelines {
+			if gvr, _ := schema.ParseResourceArg(p.Name); gvr == nil || gvr.Resource == "" || gvr.Version == "" {
+				t.Errorf("default pipeline %q in %q is not a <plural>.<version>.<group> name", p.Name, key)
+			}
+		}
 	}
 }
 
