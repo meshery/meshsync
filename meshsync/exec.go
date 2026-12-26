@@ -241,6 +241,10 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 	// stdout reader and any in-flight stdin write, so no goroutine is left blocked.
 	done := make(chan struct{})
 	var once sync.Once
+	// inputSubscribed is only written on this goroutine before any child
+	// goroutine that can call terminate() is spawned, so reading it inside
+	// terminate() has no concurrent writer. Keep the assignment before the
+	// child goroutines start (or guard it with a mutex/atomic if reordered).
 	var inputSubscribed bool
 	terminate := func() {
 		once.Do(func() {
@@ -251,6 +255,12 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 			// without this the subscription and its goroutine would leak for the
 			// process lifetime. Unsubscribe is idempotent, so the repeated
 			// terminate() calls (defer + TTY goroutine) are safe.
+			//
+			// Skipping unsubscribe when SubscribeWithChannel returns an error
+			// relies on the broker leaving no registration behind on failure:
+			// meshkit/broker/nats.SubscribeWithChannel closes/cancels before
+			// returning on every error path, and broker/channel never returns
+			// an error.
 			if inputSubscribed {
 				h.unsubscribeSessionInput(inputSubject)
 			}
