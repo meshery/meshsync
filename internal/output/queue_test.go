@@ -909,3 +909,67 @@ func TestQueuingWriter_FailedAddDoesNotBlockDeleteAcceptedDuringBackoff(t *testi
 	assert.Equal(t, "backoff-doomed", writes[0].obj.KubernetesResourceMeta.Name)
 	assert.Equal(t, "2", writes[0].obj.KubernetesResourceMeta.ResourceVersion)
 }
+
+func TestQueuingWriter_InitialListBurstHealthyDownstream(t *testing.T) {
+	const kinds, perKind = 8, 1000
+	var delivered atomic.Int64
+	downstream := &fakeQueueDownstream{
+		writeFn: func(_ model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
+			delivered.Add(1)
+			return nil
+		},
+	}
+	metrics := newRecordingQueueMetrics()
+	qw := NewQueuingWriter(downstream, nil, QueueConfig{Metrics: metrics})
+
+	var wg sync.WaitGroup
+	for k := 0; k < kinds; k++ {
+		wg.Add(1)
+		go func(kindIdx int) {
+			defer wg.Done()
+			for i := 0; i < perKind; i++ {
+				_ = qw.Write(
+					queueTestResource("v1", fmt.Sprintf("Kind%d", kindIdx), "default", fmt.Sprintf("obj-%d", i), "1"),
+					broker.Add,
+					config.PipelineConfig{},
+				)
+			}
+		}(k)
+	}
+	wg.Wait()
+	qw.Shutdown(true)
+
+	assert.Equal(t, int64(kinds*perKind), delivered.Load())
+	assert.Equal(t, 0, metrics.dropCount(DropReasonQueueFull))
+}
+
+func TestQueuingWriter_DropsAddImmediatelyWhenDownstreamUnhealthy(t *testing.T) {
+	metrics := newRecordingQueueMetrics()
+	downstream := &fakeQueueDownstream{
+		writeFn: func(_ model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
+			return errors.New("broker unavailable")
+		},
+	}
+	qw := NewQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount:            1,
+		QueueSize:              2,
+		HealthyAddBlockTimeout: 2 * time.Second,
+		Metrics:                metrics,
+	})
+	defer qw.Shutdown(false)
+
+	cfg := config.PipelineConfig{}
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p1", "1"), broker.Add, cfg))
+	require.Eventually(t, func() bool {
+		qw.mu.Lock()
+		defer qw.mu.Unlock()
+		return qw.downstreamUnhealthy
+	}, time.Second, time.Millisecond)
+
+	// Fill remaining capacity, then verify the excess ADD drops immediately (without waiting 2s).
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p2", "1"), broker.Add, cfg))
+	start := time.Now()
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "1"), broker.Add, cfg))
+	assert.Less(t, time.Since(start), 200*time.Millisecond)
+	assert.Equal(t, 1, metrics.dropCount(DropReasonQueueFull))
+}
