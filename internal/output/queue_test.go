@@ -955,6 +955,7 @@ func TestQueuingWriter_DropsAddImmediatelyWhenDownstreamUnhealthy(t *testing.T) 
 		QueueSize:              2,
 		HealthyAddBlockTimeout: 2 * time.Second,
 		Metrics:                metrics,
+		RateLimiter:            workqueue.NewTypedItemExponentialFailureRateLimiter[queuedKey](10*time.Second, 10*time.Second),
 	})
 	defer qw.Shutdown(false)
 
@@ -966,8 +967,14 @@ func TestQueuingWriter_DropsAddImmediatelyWhenDownstreamUnhealthy(t *testing.T) 
 		return qw.downstreamUnhealthy
 	}, time.Second, time.Millisecond)
 
-	// Fill remaining capacity, then verify the excess ADD drops immediately (without waiting 2s).
+	// Fill remaining capacity and wait until p2 is restored to pending with no write in flight.
 	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p2", "1"), broker.Add, cfg))
+	require.Eventually(t, func() bool {
+		qw.mu.Lock()
+		defer qw.mu.Unlock()
+		return len(qw.pending) == 2 && qw.inFlight == 0
+	}, time.Second, time.Millisecond)
+
 	start := time.Now()
 	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "1"), broker.Add, cfg))
 	assert.Less(t, time.Since(start), 200*time.Millisecond)

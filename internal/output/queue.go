@@ -50,14 +50,14 @@ const (
 // QueueConfig tunes QueuingWriter's concurrency, capacity, and shutdown bounds.
 // Zero or negative values fall back to the package defaults.
 type QueueConfig struct {
-	Name               string
-	WorkerCount        int
-	QueueSize          int
-	DrainTimeout         time.Duration
-	DeleteBlockTimeout   time.Duration
+	Name                   string
+	WorkerCount            int
+	QueueSize              int
+	DrainTimeout           time.Duration
+	DeleteBlockTimeout     time.Duration
 	HealthyAddBlockTimeout time.Duration
-	Metrics              QueueMetrics
-	RateLimiter        workqueue.TypedRateLimiter[queuedKey]
+	Metrics                QueueMetrics
+	RateLimiter            workqueue.TypedRateLimiter[queuedKey]
 }
 
 func normalizeQueueConfig(cfg QueueConfig) QueueConfig {
@@ -151,17 +151,17 @@ type QueuingWriter struct {
 	metrics QueueMetrics
 	queue   workqueue.TypedRateLimitingInterface[queuedKey]
 
-	mu            sync.Mutex
-	pending       map[queuedKey]*keyState
-	inFlight      int
-	seq           uint64
-	dropCount     uint64
+	mu                  sync.Mutex
+	pending             map[queuedKey]*keyState
+	inFlight            int
+	seq                 uint64
+	dropCount           uint64
 	workersStarted      bool
 	downstreamUnhealthy bool
 	closed              bool      // admission closed: Write returns ErrQueueClosed
-	forcedStop    bool      // hard stop: workers stop dispatching further writes and retries
-	drainDeadline time.Time // single absolute deadline shared by drain, workers, and cleanup
-	stateChanged  chan struct{}
+	forcedStop          bool      // hard stop: workers stop dispatching further writes and retries
+	drainDeadline       time.Time // single absolute deadline shared by drain, workers, and cleanup
+	stateChanged        chan struct{}
 
 	workersWg    sync.WaitGroup
 	shutdownOnce sync.Once
@@ -192,11 +192,11 @@ func newQueuingWriter(real Writer, log logger.Handler, cfg QueueConfig, startWor
 	)
 
 	w := &QueuingWriter{
-		real:         real,
-		log:          log,
-		cfg:          normalized,
-		metrics:      normalized.Metrics,
-		queue:        q,
+		real:           real,
+		log:            log,
+		cfg:            normalized,
+		metrics:        normalized.Metrics,
+		queue:          q,
 		pending:        make(map[queuedKey]*keyState),
 		stateChanged:   make(chan struct{}),
 		workersStarted: startWorkers,
@@ -226,9 +226,12 @@ func (w *QueuingWriter) startWorkers() {
 // rule):
 //   - Existing keys already in w.pending always succeed (coalescing adds no
 //     new map entry).
-//   - New ADD/UPDATE keys when len(w.pending) >= QueueSize are dropped
-//     immediately with a metric increment and rate-limited warning so informer
-//     goroutines never stall under broker outage or rollout bursts.
+//   - New ADD/UPDATE keys when len(w.pending) >= QueueSize wait up to
+//     HealthyAddBlockTimeout for a free slot when workers are started and the
+//     downstream writer is healthy (so initial discovery bursts do not drop
+//     events), and are dropped immediately with a metric increment and
+//     rate-limited warning when the downstream is unhealthy, workers are not
+//     started, or the wait expires.
 //   - DELETE events are NEVER dropped: a lost delete causes permanent state
 //     divergence in Meshery Server. At capacity, a new DELETE waits up to
 //     DeleteBlockTimeout for a slot to open and is accepted anyway if the
@@ -275,25 +278,29 @@ func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.Event
 	}
 
 	if evtype != broker.Delete {
-		if w.workersStarted && !w.downstreamUnhealthy {
-			if err := w.waitForHealthyAddSlotLocked(key); err != nil {
-				return err, false
-			}
-			if _, exists := w.pending[key]; exists || len(w.pending) < w.cfg.QueueSize {
-				return nil, false
-			}
-		}
-		w.dropCount++
-		if w.dropCount == 1 || w.dropCount%defaultDropLogInterval == 0 {
-			w.logWarnf(
-				"meshsync: output work queue full (%d/%d); dropping %s event for %s/%s (%s) (total drops: %d)",
-				len(w.pending), w.cfg.QueueSize, evtype, key.namespace, key.name, key.kind, w.dropCount,
-			)
-		}
-		return nil, true
+		return w.enforceUpsertCapacityLocked(key, evtype)
 	}
 
 	return w.waitForDeleteSlotLocked(key), false
+}
+
+func (w *QueuingWriter) enforceUpsertCapacityLocked(key queuedKey, evtype broker.EventType) (error, bool) {
+	if w.workersStarted && !w.downstreamUnhealthy {
+		if err := w.waitForHealthyAddSlotLocked(key); err != nil {
+			return err, false
+		}
+		if _, exists := w.pending[key]; exists || len(w.pending) < w.cfg.QueueSize {
+			return nil, false
+		}
+	}
+	w.dropCount++
+	if w.dropCount == 1 || w.dropCount%defaultDropLogInterval == 0 {
+		w.logWarnf(
+			"meshsync: output work queue full (%d/%d); dropping %s event for %s/%s (%s) (total drops: %d)",
+			len(w.pending), w.cfg.QueueSize, evtype, key.namespace, key.name, key.kind, w.dropCount,
+		)
+	}
+	return nil, true
 }
 
 func (w *QueuingWriter) waitForHealthyAddSlotLocked(key queuedKey) error {
