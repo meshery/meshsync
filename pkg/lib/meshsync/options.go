@@ -28,6 +28,14 @@ type Options struct {
 	PingEndpoint          string
 	MeshkitConfigProvider string
 
+	// MeshsyncCRNamespace is the namespace of the MeshSync custom resource.
+	// Run looks for the resource there first and then in "meshery", where it
+	// has always looked. It goes on to "meshery" when the resource is not
+	// there, and also when that read fails for another reason (RBAC, an
+	// unreachable API server), which it logs as a warning first.
+	// Empty means "meshery" only.
+	MeshsyncCRNamespace string
+
 	// Set together by WithExitAfterSync.
 	exitAfterSync bool
 	syncTimeout   time.Duration
@@ -178,5 +186,13 @@ func WithPingEndpoint(value string) OptionsSetter {
 func WithMeshkitConfigProvider(value string) OptionsSetter {
 	return func(o *Options) {
 		o.MeshkitConfigProvider = value
+	}
+}
+
+// WithMeshsyncCRNamespace sets the namespace of the MeshSync custom resource;
+// see Options.MeshsyncCRNamespace.
+func WithMeshsyncCRNamespace(value string) OptionsSetter {
+	return func(o *Options) {
+		o.MeshsyncCRNamespace = value
 	}
 }

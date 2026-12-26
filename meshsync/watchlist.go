@@ -34,6 +34,13 @@ func (h *Handler) SetWatchList(cfg *config.MeshsyncConfig) {
 	h.watchList = cfg
 }
 
+// SetMeshsyncCRNamespace sets the namespace WatchMeshsyncCR watches the
+// MeshSync custom resource in; empty means the default namespace. It must be
+// called before WatchMeshsyncCR starts.
+func (h *Handler) SetMeshsyncCRNamespace(namespace string) {
+	h.meshsyncCRNamespace = namespace
+}
+
 // WatchMeshsyncCR watches the MeshSync custom resource and hot-reloads its
 // watch-list: a changed whitelist or blacklist is written to the discovery
 // config and followed by a resync, so the change applies without a pod
@@ -50,7 +57,7 @@ func (h *Handler) watchMeshsyncCRIteration() error {
 	if h.kubeClient == nil || h.kubeClient.DynamicKubeClient == nil {
 		return ErrNilClient()
 	}
-	crWatcher, err := config.WatchMeshsyncCR(ctx, h.kubeClient.DynamicKubeClient)
+	crWatcher, err := config.WatchMeshsyncCR(ctx, h.kubeClient.DynamicKubeClient, h.meshsyncCRNamespace)
 	if err != nil {
 		return err
 	}

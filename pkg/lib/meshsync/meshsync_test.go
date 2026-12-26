@@ -167,10 +167,11 @@ func TestDetermineUseCRDFlagAndFallbackOnNotFound(t *testing.T) {
 	})
 
 	kubeClient := &mesherykube.Client{DynamicKubeClient: dynamicClient}
-	useCRD := determineUseCRDFlag(Options{OutputMode: config.OutputModeBroker}, log, kubeClient)
+	useCRD, crNamespace := determineUseCRDFlag(Options{OutputMode: config.OutputModeBroker}, log, kubeClient)
 	assert.False(t, useCRD, "determineUseCRDFlag must return false when MeshSync CR is not found")
+	assert.Empty(t, crNamespace)
 
-	crdCfg, err := getMeshsyncCRDConfigs(useCRD, kubeClient)
+	crdCfg, err := getMeshsyncCRDConfigs(useCRD, kubeClient, crNamespace)
 	require.NoError(t, err)
 	localCfg, err := config.GetMeshsyncCRDConfigsLocal()
 	require.NoError(t, err)
@@ -330,24 +331,26 @@ func TestRunAndWaitForShutdownNilContext(t *testing.T) {
 func TestNilKubeClientInCRDHelpers(t *testing.T) {
 	t.Run("determineUseCRDFlag returns false for nil kubeClient", func(t *testing.T) {
 		var got bool
+		var crNamespace string
 		require.NotPanics(t, func() {
-			got = determineUseCRDFlag(Options{OutputMode: config.OutputModeBroker}, nil, nil)
+			got, crNamespace = determineUseCRDFlag(Options{OutputMode: config.OutputModeBroker}, nil, nil)
 		})
 		assert.False(t, got)
+		assert.Empty(t, crNamespace)
 	})
 
 	t.Run("getMeshsyncCRDConfigs returns error for nil kubeClient when useCRDFlag is true", func(t *testing.T) {
 		var cfg *config.MeshsyncConfig
 		var err error
 		require.NotPanics(t, func() {
-			cfg, err = getMeshsyncCRDConfigs(true, nil)
+			cfg, err = getMeshsyncCRDConfigs(true, nil, config.DefaultMeshsyncCRNamespace)
 		})
 		assert.Nil(t, cfg)
 		require.Error(t, err)
 	})
 
 	t.Run("getMeshsyncCRDConfigs falls back to local config when useCRDFlag is false", func(t *testing.T) {
-		cfg, err := getMeshsyncCRDConfigs(false, nil)
+		cfg, err := getMeshsyncCRDConfigs(false, nil, "")
 		require.NoError(t, err)
 		assert.NotNil(t, cfg)
 	})

@@ -130,7 +130,7 @@ func TestLibMeshsyncNilLoggerHelpersDoNotPanic(t *testing.T) {
 	waitForShutdown(ctx, osCh, nil, -1, nil)
 
 	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
-	if useCRD := determineUseCRDFlag(startingOptions(), nil, &mesherykube.Client{DynamicKubeClient: client}); useCRD {
+	if useCRD, _ := determineUseCRDFlag(startingOptions(), nil, &mesherykube.Client{DynamicKubeClient: client}); useCRD {
 		t.Fatal("expected determineUseCRDFlag to return false when no MeshSync CR exists")
 	}
 

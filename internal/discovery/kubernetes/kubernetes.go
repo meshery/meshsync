@@ -42,6 +42,9 @@ type Options struct {
 	// baseline the MeshSync CR watch compares changes against; nil when none
 	// was read.
 	WatchList *internalconfig.MeshsyncConfig
+	// MeshsyncCRNamespace is the namespace the MeshSync CR watch follows;
+	// empty means internalconfig.DefaultMeshsyncCRNamespace.
+	MeshsyncCRNamespace string
 	// ListenToRequests starts the broker request listeners (broker output
 	// mode only).
 	ListenToRequests bool
@@ -86,6 +89,7 @@ func New(opts Options) (*Discoverer, error) {
 	h.DisableQueue = opts.DisableQueue
 	h.Snapshot = opts.Snapshot
 	h.SetWatchList(opts.WatchList)
+	h.SetMeshsyncCRNamespace(opts.MeshsyncCRNamespace)
 
 	return &Discoverer{
 		handler:          h,

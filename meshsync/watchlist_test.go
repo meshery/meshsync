@@ -404,6 +404,48 @@ func TestWatchMeshsyncCR(t *testing.T) {
 	}
 }
 
+// TestWatchMeshsyncCRWatchesTheNamespaceItIsGiven checks that the MeshSync CR
+// watch follows the namespace set with SetMeshsyncCRNamespace.
+func TestWatchMeshsyncCRWatchesTheNamespaceItIsGiven(t *testing.T) {
+	h := newWatchListTestHandler(t, parseCR(t, meshsyncCRObject(podsWhitelist, "", "")))
+	stopCh := channels.NewStopChannel()
+	h.channelPool[channels.Stop] = stopCh
+	h.SetMeshsyncCRNamespace("team-a")
+
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{meshsyncGVR: "MeshSyncList"},
+	)
+	watched := make(chan k8stesting.WatchActionImpl, 1)
+	client.PrependWatchReactor("meshsyncs", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		watched <- action.(k8stesting.WatchActionImpl)
+		return true, watch.NewFake(), nil
+	})
+	h.kubeClient = &mesherykube.Client{DynamicKubeClient: client}
+
+	done := make(chan struct{})
+	go func() {
+		h.WatchMeshsyncCR()
+		close(done)
+	}()
+
+	select {
+	case action := <-watched:
+		if ns := action.GetNamespace(); ns != "team-a" {
+			t.Errorf("watch namespace = %q, want team-a", ns)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WatchMeshsyncCR did not open a watch")
+	}
+
+	close(stopCh)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WatchMeshsyncCR did not stop")
+	}
+}
+
 // TestStartDiscoveryClearsStoresWhenNothingIsWatched checks that a discovery
 // run with no informers (a reload that selects no kinds) replaces the previous
 // store snapshot instead of keeping stores for kinds no longer watched.

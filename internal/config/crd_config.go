@@ -22,17 +22,29 @@ import (
 	"k8s.io/client-go/dynamic"
 )
 
+// DefaultMeshsyncCRNamespace is the namespace MeshSync reads its custom
+// resource from when it is given no other.
+const DefaultMeshsyncCRNamespace = "meshery"
+
 var (
-	namespace = "meshery"          // Namespace for the Custom Resource
-	crName    = "meshery-meshsync" // Name of the custom resource
-	version   = "v1alpha1"         // Version of the Custom Resource
-	group     = "meshery.io"       // Group for the Custom Resource
-	resource  = "meshsyncs"        // Name of the Resource
+	crName   = "meshery-meshsync" // Name of the custom resource
+	version  = "v1alpha1"         // Version of the Custom Resource
+	group    = "meshery.io"       // Group for the Custom Resource
+	resource = "meshsyncs"        // Name of the Resource
 )
 
-func GetMeshsyncCRDConfigs(dyClient dynamic.Interface) (*MeshsyncConfig, error) {
+// meshsyncCRNamespaceOrDefault returns crNamespace, or
+// DefaultMeshsyncCRNamespace when crNamespace is empty.
+func meshsyncCRNamespaceOrDefault(crNamespace string) string {
+	if crNamespace == "" {
+		return DefaultMeshsyncCRNamespace
+	}
+	return crNamespace
+}
+
+func GetMeshsyncCRDConfigs(dyClient dynamic.Interface, crNamespace string) (*MeshsyncConfig, error) {
 	// make a call to get the custom resource
-	crd, err := GetMeshsyncCRD(dyClient)
+	crd, err := GetMeshsyncCRD(dyClient, crNamespace)
 
 	if err != nil {
 		return nil, ErrInitConfig(err)
@@ -116,19 +128,22 @@ func isNilDynamicClient(dyClient dynamic.Interface) bool {
 	}
 }
 
-func GetMeshsyncCRD(dyClient dynamic.Interface) (*unstructured.Unstructured, error) {
+// GetMeshsyncCRD reads the MeshSync custom resource from crNamespace, or from
+// DefaultMeshsyncCRNamespace when crNamespace is empty.
+func GetMeshsyncCRD(dyClient dynamic.Interface, crNamespace string) (*unstructured.Unstructured, error) {
 	if isNilDynamicClient(dyClient) {
 		return nil, ErrNilDynamicClient()
 	}
 	// initialize the group version resource to access the custom resource
 	gvr := schema.GroupVersionResource{Version: version, Group: group, Resource: resource}
-	return dyClient.Resource(gvr).Namespace(namespace).Get(context.TODO(), crName, metav1.GetOptions{})
+	return dyClient.Resource(gvr).Namespace(meshsyncCRNamespaceOrDefault(crNamespace)).Get(context.TODO(), crName, metav1.GetOptions{})
 }
 
-// WatchMeshsyncCR opens a watch on the MeshSync custom resource alone. With no
+// WatchMeshsyncCR opens a watch on the MeshSync custom resource alone, in
+// crNamespace or, when that is empty, in DefaultMeshsyncCRNamespace. With no
 // resourceVersion set, the API server first replays the current object as an
 // ADDED event, so a fresh watch never starts from a stale (410 Gone) version.
-func WatchMeshsyncCR(ctx context.Context, dyClient dynamic.Interface) (watch.Interface, error) {
+func WatchMeshsyncCR(ctx context.Context, dyClient dynamic.Interface, crNamespace string) (watch.Interface, error) {
 	if isNilDynamicClient(dyClient) {
 		return nil, ErrNilDynamicClient()
 	}
@@ -136,7 +151,7 @@ func WatchMeshsyncCR(ctx context.Context, dyClient dynamic.Interface) (watch.Int
 		ctx = context.Background()
 	}
 	gvr := schema.GroupVersionResource{Version: version, Group: group, Resource: resource}
-	return dyClient.Resource(gvr).Namespace(namespace).Watch(ctx, metav1.ListOptions{
+	return dyClient.Resource(gvr).Namespace(meshsyncCRNamespaceOrDefault(crNamespace)).Watch(ctx, metav1.ListOptions{
 		FieldSelector: fields.OneTermEqualSelector("metadata.name", crName).String(),
 	})
 }
