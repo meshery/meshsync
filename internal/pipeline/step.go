@@ -9,15 +9,21 @@ import (
 	"github.com/meshery/meshkit/logger"
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
+	"github.com/meshery/meshsync/pkg/model"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic/dynamicinformer"
+	"k8s.io/client-go/metadata/metadatainformer"
 	"k8s.io/client-go/tools/cache"
 )
 
 type RegisterInformer struct {
 	log              logger.Handler
 	informer         dynamicinformer.DynamicSharedInformerFactory
+	metadataInformer metadatainformer.SharedInformerFactory
+	kindResolver     KindResolver
+	resolvedGVK      schema.GroupVersionKind
 	config           internalconfig.PipelineConfig
 	emit             discovery.EmitFunc
 	clusterID        string
@@ -61,13 +67,6 @@ func (ri *RegisterInformer) Exec(request *Request) *Result {
 		}
 	}
 
-	if ri.informer == nil {
-		return &Result{
-			Error: ErrNilInformerFactory(),
-			Data:  nil,
-		}
-	}
-
 	// add the instance of store to the Result
 	data := make(map[string]cache.Store)
 	if request != nil && request.Data != nil {
@@ -83,6 +82,29 @@ func (ri *RegisterInformer) Exec(request *Request) *Result {
 		}
 	}
 
+	if ri.config.Depth == internalconfig.DiscoveryDepthShallow {
+		store, err := ri.registerMetadataInformer(*gvr)
+		if err != nil {
+			// Skip only this kind. The runner stops at the first step error, so
+			// returning err would leave every other kind undiscovered too.
+			// Falling back to a full informer is not an option either: it would
+			// cache whole objects, Secret values included, against the
+			// configured depth. A one-shot snapshot reports the kind as missing.
+			ri.logError(err)
+			ri.snapshot.track(ri.config.Name, nil, err)
+			return &Result{Error: nil, Data: data}
+		}
+		data[ri.config.Name] = store
+		return &Result{Error: nil, Data: data}
+	}
+
+	if ri.informer == nil {
+		return &Result{
+			Error: ErrNilInformerFactory(),
+			Data:  nil,
+		}
+	}
+
 	iclient := ri.informer.ForResource(*gvr)
 
 	ri.registerHandlers(iclient.Informer())
@@ -90,6 +112,57 @@ func (ri *RegisterInformer) Exec(request *Request) *Result {
 	return &Result{
 		Error: nil,
 		Data:  data,
+	}
+}
+
+func (ri *RegisterInformer) registerMetadataInformer(gvr schema.GroupVersionResource) (cache.Store, error) {
+	if ri.metadataInformer == nil {
+		return nil, ErrNilMetadataInformerFactory()
+	}
+	resolver := ri.kindResolver
+	if resolver == nil {
+		resolver = DefaultKindResolver()
+	}
+	gvk, ok := resolver(gvr)
+	if !ok {
+		return nil, ErrResolveResourceKind(ri.config.Name)
+	}
+
+	iclient := ri.metadataInformer.ForResource(gvr)
+	informer := iclient.Informer()
+	if err := informer.SetTransform(metadataTransformFunc(gvk)); err != nil {
+		// Without the transform the cache would keep last-applied-configuration
+		// and managedFields, which can hold whole Secret manifests, so the kind
+		// is skipped like any other shallow registration failure.
+		return nil, ErrSetMetadataTransform(ri.config.Name, err)
+	}
+	ri.resolvedGVK = gvk
+	ri.registerHandlers(informer)
+	return informer.GetStore(), nil
+}
+
+// metadataTransformFunc runs inside client-go's Reflector before objects enter
+// DeltaFIFO and cache.Store. Stripping last-applied-configuration and
+// ManagedFields here keeps Secret/ConfigMap manifest copies out of RAM, while
+// stamping real APIVersion and Kind ensures informer-store snapshots also see
+// the resource's true GVK. It is idempotent as required by cache.TransformFunc.
+func metadataTransformFunc(gvk schema.GroupVersionKind) cache.TransformFunc {
+	apiVersion := gvk.GroupVersion().String()
+	return func(obj interface{}) (interface{}, error) {
+		pom, ok := obj.(*metav1.PartialObjectMetadata)
+		if !ok || pom == nil {
+			return obj, nil
+		}
+		pom.APIVersion = apiVersion
+		pom.Kind = gvk.Kind
+		pom.ManagedFields = nil
+		if len(pom.Annotations) > 0 {
+			delete(pom.Annotations, model.LastAppliedConfigAnnotation)
+			if len(pom.Annotations) == 0 {
+				pom.Annotations = nil
+			}
+		}
+		return pom, nil
 	}
 }
 
@@ -107,11 +180,12 @@ func (ri *RegisterInformer) Cancel() error {
 const cacheSyncTimeout = 2 * time.Minute
 
 type StartInformers struct {
-	stopChan chan struct{}
-	informer dynamicinformer.DynamicSharedInformerFactory
-	log      logger.Handler
-	timeout  time.Duration
-	snapshot *Snapshot // nil unless this is a one-shot run
+	stopChan         chan struct{}
+	informer         dynamicinformer.DynamicSharedInformerFactory
+	metadataInformer metadatainformer.SharedInformerFactory
+	log              logger.Handler
+	timeout          time.Duration
+	snapshot         *Snapshot // nil unless this is a one-shot run
 }
 
 func newStartInformersStep(stopChan chan struct{}, log logger.Handler, informer dynamicinformer.DynamicSharedInformerFactory) *StartInformers {
@@ -134,14 +208,19 @@ func newStartInformersStep(stopChan chan struct{}, log logger.Handler, informer 
 // A one-shot run waits for the event handlers too, on the snapshot's deadline
 // instead of this step's timeout.
 func (si *StartInformers) Exec(request *Request) *Result {
-	if si == nil || si.informer == nil {
+	if si == nil || (si.informer == nil && si.metadataInformer == nil) {
 		return &Result{
 			Error: ErrNilInformerFactory(),
 			Data:  nil,
 		}
 	}
 
-	si.informer.Start(si.stopChan)
+	if si.informer != nil {
+		si.informer.Start(si.stopChan)
+	}
+	if si.metadataInformer != nil {
+		si.metadataInformer.Start(si.stopChan)
+	}
 
 	if si.snapshot != nil {
 		si.snapshot.waitForHandlers()
@@ -161,17 +240,18 @@ func (si *StartInformers) Exec(request *Request) *Result {
 }
 
 func (si *StartInformers) waitForCaches() {
-	if si == nil || si.informer == nil {
+	if si == nil || (si.informer == nil && si.metadataInformer == nil) {
 		return
 	}
 	ctx, cancel := context.WithTimeout(wait.ContextForChannel(si.stopChan), si.timeout)
 	defer cancel()
 
 	var unsynced []string
-	for gvr, ok := range si.informer.WaitForCacheSync(ctx.Done()) {
-		if !ok {
-			unsynced = append(unsynced, gvr.String())
-		}
+	if si.informer != nil {
+		unsynced = appendUnsyncedGVRs(unsynced, si.informer.WaitForCacheSync(ctx.Done()))
+	}
+	if si.metadataInformer != nil {
+		unsynced = appendUnsyncedGVRs(unsynced, si.metadataInformer.WaitForCacheSync(ctx.Done()))
 	}
 	switch {
 	case si.log == nil:
@@ -187,6 +267,15 @@ func (si *StartInformers) waitForCaches() {
 		// so it does not fail the pipeline step.
 		si.log.Debugf("informer caches not primed before discovery stopped: %v", unsynced)
 	}
+}
+
+func appendUnsyncedGVRs(unsynced []string, synced map[schema.GroupVersionResource]bool) []string {
+	for gvr, ok := range synced {
+		if !ok {
+			unsynced = append(unsynced, gvr.String())
+		}
+	}
+	return unsynced
 }
 
 // Cancel - step interface

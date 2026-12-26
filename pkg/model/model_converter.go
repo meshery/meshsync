@@ -7,11 +7,14 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/google/uuid"
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/orchestration"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 // redactSecretsEnvKey is the environment variable that opts MeshSync into
@@ -55,10 +58,15 @@ var eventSpecKeys = []string{
 	"deprecatedLastTimestamp",
 }
 
-// lastAppliedConfigAnnotation is the annotation kubectl apply writes with the
+// LastAppliedConfigAnnotation is the annotation kubectl apply writes with the
 // full manifest it applied. For a Secret that manifest includes data,
-// stringData and binaryData, so it has to be redacted along with them.
-const lastAppliedConfigAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
+// stringData and binaryData, so it has to be redacted in full mode and dropped
+// in shallow metadata-only mode.
+const LastAppliedConfigAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
+
+// partialObjectMetadataKind is the wrapper Kind the Kubernetes API server puts
+// on metadata-only responses (meta.k8s.io/v1 PartialObjectMetadata).
+const partialObjectMetadataKind = "PartialObjectMetadata"
 
 // redactSecretsEnabled reports whether Secret redaction has been opted into via
 // the MESHSYNC_REDACT_SECRETS environment variable. It mirrors the truthy
@@ -243,7 +251,7 @@ func ParseList(
 		if redactSecrets {
 			// kubectl stores a copy of the applied manifest in this annotation.
 			for _, annotation := range annotations {
-				if annotation.Key == lastAppliedConfigAnnotation {
+				if annotation.Key == LastAppliedConfigAnnotation {
 					annotation.Value = redactLastAppliedConfiguration(annotation.Value)
 					break
 				}
@@ -308,6 +316,125 @@ func ParseList(
 	SetID(&result)
 
 	return result
+}
+
+// ParsePartialObjectMetadata converts a metadata-only Kubernetes object
+// (*metav1.PartialObjectMetadata) into a KubernetesResource without spec,
+// status, or opaque data fields. The real APIVersion and Kind are restored
+// from gvk (or preserved from obj when already stamped by a cache transform)
+// so SetID produces the exact same deterministic ID as ParseList.
+//
+// kubectl.kubernetes.io/last-applied-configuration is always dropped because
+// it embeds a full copy of the applied manifest (including Secret values), and
+// the input object is never mutated.
+func ParsePartialObjectMetadata(
+	obj *metav1.PartialObjectMetadata,
+	gvk schema.GroupVersionKind,
+	_ broker.EventType,
+	clusterID string,
+) KubernetesResource {
+	if obj == nil {
+		return KubernetesResource{}
+	}
+
+	apiVersion, kind := resolvePartialGVK(obj, gvk)
+	meta, patternResource := buildPartialObjectMeta(obj)
+
+	result := KubernetesResource{
+		APIVersion:             apiVersion,
+		Kind:                   kind,
+		KubernetesResourceMeta: meta,
+		ClusterID:              clusterID,
+		PatternResource:        patternResource,
+	}
+	SetID(&result)
+	return result
+}
+
+func resolvePartialGVK(obj *metav1.PartialObjectMetadata, gvk schema.GroupVersionKind) (apiVersion, kind string) {
+	if gvk.Kind != "" {
+		return gvk.GroupVersion().String(), gvk.Kind
+	}
+	if obj != nil && obj.Kind != "" && obj.Kind != partialObjectMetadataKind {
+		return obj.APIVersion, obj.Kind
+	}
+	if gvk.Version != "" {
+		return gvk.GroupVersion().String(), ""
+	}
+	return "", ""
+}
+
+func buildPartialObjectMeta(obj *metav1.PartialObjectMetadata) (*KubernetesResourceObjectMeta, *uuid.UUID) {
+	labels, patternResource := extractKeyValues(obj.Labels, KindLabel)
+	annotations := extractMetadataAnnotations(obj.Annotations)
+
+	meta := &KubernetesResourceObjectMeta{
+		Name:                       obj.Name,
+		GenerateName:               obj.GenerateName,
+		Namespace:                  obj.Namespace,
+		SelfLink:                   obj.SelfLink, //nolint:staticcheck // preserved for parity with ParseList
+		UID:                        string(obj.UID),
+		ResourceVersion:            obj.ResourceVersion,
+		Generation:                 obj.Generation,
+		CreationTimestamp:          formatMetaTime(obj.CreationTimestamp),
+		DeletionTimestamp:          formatMetaTimePtr(obj.DeletionTimestamp),
+		DeletionGracePeriodSeconds: cloneInt64Ptr(obj.DeletionGracePeriodSeconds),
+		Labels:                     labels,
+		Annotations:                annotations,
+	}
+	if len(obj.Finalizers) > 0 {
+		meta.Finalizers = marshalField(obj.Finalizers)
+	}
+	// metadata.managedFields is intentionally NOT captured (see contract note).
+	if len(obj.OwnerReferences) > 0 {
+		meta.OwnerReferences = marshalField(obj.OwnerReferences)
+	}
+	return meta, patternResource
+}
+
+func extractMetadataAnnotations(raw map[string]string) []*KubernetesKeyValue {
+	if len(raw) == 0 {
+		return []*KubernetesKeyValue{}
+	}
+	keys := make([]string, 0, len(raw))
+	for k := range raw {
+		if k == LastAppliedConfigAnnotation {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	kvs := make([]*KubernetesKeyValue, 0, len(keys))
+	for _, k := range keys {
+		kvs = append(kvs, &KubernetesKeyValue{
+			Kind:  KindAnnotation,
+			Key:   k,
+			Value: raw[k],
+		})
+	}
+	return kvs
+}
+
+func formatMetaTime(t metav1.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func formatMetaTimePtr(t *metav1.Time) string {
+	if t == nil || t.IsZero() {
+		return ""
+	}
+	return t.UTC().Format(time.RFC3339)
+}
+
+func cloneInt64Ptr(v *int64) *int64 {
+	if v == nil {
+		return nil
+	}
+	copied := *v
+	return &copied
 }
 
 func isKubernetesEvent(apiVersion, kind string) bool {

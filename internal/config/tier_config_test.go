@@ -23,9 +23,16 @@ import (
 )
 
 const (
-	testTierWhitelist = `[{"Resource":"pods.v1.","Events":["ADDED"]}]`
-	testInfraIstio    = "istio"
-	testInfraLinkerd  = "linkerd"
+	testTierWhitelist         = `[{"Resource":"pods.v1.","Events":["ADDED"]}]`
+	testDepthWhitelist        = `[{"Resource":"pods.v1.","Events":["ADDED"]},{"Resource":"services.v1.","Events":["ADDED"]},{"Resource":"configmaps.v1.","Events":["ADDED"]},{"Resource":"secrets.v1.","Events":["ADDED"]},{"Resource":"replicasets.v1.apps","Events":["ADDED"]},{"Resource":"widgets.v1.example.com","Events":["ADDED"]}]`
+	testShallowConfigMapsTier = `{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":"shallow"}}`
+	testConfigMapsPipeline    = "configmaps.v1."
+	testSecretsPipeline       = "secrets.v1."
+	testReplicaSetPipeline    = "replicasets.v1.apps"
+	testServicesPipeline      = "services.v1."
+	testCustomCRDPipeline     = "widgets.v1.example.com"
+	testInfraIstio            = "istio"
+	testInfraLinkerd          = "linkerd"
 )
 
 // TestPopulateConfigsFromMap_TierConfig verifies parsing of the optional
@@ -223,4 +230,262 @@ func TestDefaultPipelinesUsePluralCRDResource(t *testing.T) {
 		assert.False(t, pipelines.Contains(singularCRD), "default pipelines in %q must not contain singular %s", key, singularCRD)
 	}
 	assert.True(t, foundPlural, "default pipelines must contain %s", pluralCRD)
+}
+
+func pipelineDepthByName(cfg *MeshsyncConfig, name string) (DiscoveryDepth, bool) {
+	for _, pipelines := range cfg.Pipelines {
+		for _, p := range pipelines {
+			if p.Name == name {
+				return p.Depth, true
+			}
+		}
+	}
+	return "", false
+}
+
+// TestPopulateConfigsFromMap_DiscoveryDepth verifies valid depth maps across
+// whitelist-blacklist and tiered modes, pipeline propagation on built-in kinds,
+// and full-depth retention for custom CRDs and blacklists.
+func TestPopulateConfigsFromMap_DiscoveryDepth(t *testing.T) {
+	t.Run("built-in whitelisted kinds receive shallow depth while custom CRDs and pods/services stay full", func(t *testing.T) {
+		ignored := captureIgnoredDepth(t)
+		cfg, err := PopulateConfigsFromMap(map[string]string{
+			testWhitelistKey: testDepthWhitelist,
+			TierConfigKey:    `{"mode":"whitelist-blacklist","depth":{" configmaps.v1. ":"shallow","secrets.v1.":"shallow","replicasets.v1.apps":"full","pods.v1.":"full","widgets.v1.example.com":"full"}}`,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, cfg.Discovery)
+		assert.Empty(t, *ignored, "every shallow entry applies to a whitelisted kind")
+		assert.Equal(t, DiscoveryModeWhitelistBlacklist, cfg.Discovery.Mode)
+		assert.Equal(t, map[string]DiscoveryDepth{
+			testConfigMapsPipeline: DiscoveryDepthShallow,
+			testSecretsPipeline:    DiscoveryDepthShallow,
+			testReplicaSetPipeline: DiscoveryDepthFull,
+			testPodsPipeline:       DiscoveryDepthFull,
+			testCustomCRDPipeline:  DiscoveryDepthFull,
+		}, cfg.Discovery.Depth)
+
+		cmDepth, ok := pipelineDepthByName(cfg, testConfigMapsPipeline)
+		require.True(t, ok)
+		assert.Equal(t, DiscoveryDepthShallow, cmDepth)
+
+		secretDepth, ok := pipelineDepthByName(cfg, testSecretsPipeline)
+		require.True(t, ok)
+		assert.Equal(t, DiscoveryDepthShallow, secretDepth)
+
+		rsDepth, ok := pipelineDepthByName(cfg, testReplicaSetPipeline)
+		require.True(t, ok)
+		assert.Empty(t, rsDepth)
+
+		podDepth, ok := pipelineDepthByName(cfg, testPodsPipeline)
+		require.True(t, ok)
+		assert.Empty(t, podDepth)
+
+		svcDepth, ok := pipelineDepthByName(cfg, testServicesPipeline)
+		require.True(t, ok)
+		assert.Empty(t, svcDepth)
+
+		crdDepth, ok := pipelineDepthByName(cfg, testCustomCRDPipeline)
+		require.True(t, ok)
+		assert.Empty(t, crdDepth, "custom resources must stay at full depth")
+	})
+
+	t.Run("tiered mode applies depth alongside enabledInfra", func(t *testing.T) {
+		cfg, err := PopulateConfigsFromMap(map[string]string{
+			testWhitelistKey: testDepthWhitelist,
+			TierConfigKey:    `{"mode":"tiered","enabledInfra":["istio"],"depth":{"configmaps.v1.":"shallow"}}`,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, cfg.Discovery)
+		assert.Equal(t, DiscoveryModeTiered, cfg.Discovery.Mode)
+		cmDepth, ok := pipelineDepthByName(cfg, testConfigMapsPipeline)
+		require.True(t, ok)
+		assert.Equal(t, DiscoveryDepthShallow, cmDepth)
+	})
+
+	t.Run("empty depth map normalizes to nil", func(t *testing.T) {
+		cfg, err := PopulateConfigsFromMap(map[string]string{
+			testWhitelistKey: testDepthWhitelist,
+			TierConfigKey:    `{"mode":"whitelist-blacklist","depth":{}}`,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, cfg.Discovery)
+		assert.Nil(t, cfg.Discovery.Depth)
+	})
+
+	t.Run("blacklist mode keeps all pipelines at full depth and reports the ignored entry", func(t *testing.T) {
+		ignored := captureIgnoredDepth(t)
+		cfg, err := PopulateConfigsFromMap(map[string]string{
+			testBlacklistKey: `["events.v1."]`,
+			TierConfigKey:    testShallowConfigMapsTier,
+		})
+		require.NoError(t, err)
+		cmDepth, ok := pipelineDepthByName(cfg, testConfigMapsPipeline)
+		require.True(t, ok)
+		assert.Empty(t, cmDepth, "blacklist pipelines must stay at full depth")
+		assert.Equal(t, []string{testConfigMapsPipeline}, *ignored)
+		require.NotNil(t, cfg.Discovery)
+		assert.Nil(t, cfg.Discovery.Depth, "an ignored shallow entry must not stay in the compared depth map")
+	})
+
+	t.Run("shallow entry for a kind missing from the whitelist is reported and dropped", func(t *testing.T) {
+		ignored := captureIgnoredDepth(t)
+		cfg, err := PopulateConfigsFromMap(map[string]string{
+			testWhitelistKey: testDepthWhitelist,
+			TierConfigKey:    `{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":"shallow","deployments.v1.apps":"shallow"}}`,
+		})
+		require.NoError(t, err)
+		require.NotNil(t, cfg.Discovery)
+		assert.Equal(t, []string{"deployments.v1.apps"}, *ignored)
+		assert.Equal(t, map[string]DiscoveryDepth{testConfigMapsPipeline: DiscoveryDepthShallow}, cfg.Discovery.Depth)
+		_, ok := pipelineDepthByName(cfg, "deployments.v1.apps")
+		assert.False(t, ok, "a non-whitelisted kind must not gain a pipeline")
+	})
+
+	t.Run("ignored entries do not change the compared watch-list", func(t *testing.T) {
+		captureIgnoredDepth(t)
+		base, err := PopulateConfigsFromMap(map[string]string{
+			testWhitelistKey: testDepthWhitelist,
+			TierConfigKey:    testShallowConfigMapsTier,
+		})
+		require.NoError(t, err)
+		withIgnored, err := PopulateConfigsFromMap(map[string]string{
+			testWhitelistKey: testDepthWhitelist,
+			TierConfigKey:    `{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":"shallow","deployments.v1.apps":"shallow"}}`,
+		})
+		require.NoError(t, err)
+		assert.True(t, SameWatchList(base, withIgnored), "a shallow entry that changes no pipeline must not trigger a resync")
+	})
+}
+
+// captureIgnoredDepth replaces ignoredDepthReporter for the test and returns
+// the names it reports.
+func captureIgnoredDepth(t *testing.T) *[]string {
+	t.Helper()
+	var names []string
+	prev := ignoredDepthReporter
+	ignoredDepthReporter = func(name, _ string) { names = append(names, name) }
+	t.Cleanup(func() { ignoredDepthReporter = prev })
+	return &names
+}
+
+// TestPopulateConfigsFromMap_InvalidDiscoveryDepthRejected verifies that any
+// invalid depth configuration, and any error in a tier-config that declares
+// depth, is rejected via ErrInitConfig like an invalid watch-list rather than
+// silently falling back to full discovery.
+func TestPopulateConfigsFromMap_InvalidDiscoveryDepthRejected(t *testing.T) {
+	cases := []struct {
+		name       string
+		tierConfig string
+	}{
+		{name: "unsupported depth value", tierConfig: `{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":"deep"}}`},
+		{name: "uppercase depth value", tierConfig: `{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":"SHALLOW"}}`},
+		{name: "padded depth value", tierConfig: `{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":" shallow "}}`},
+		{name: "blank resource key", tierConfig: `{"mode":"whitelist-blacklist","depth":{"":"shallow"}}`},
+		{name: "whitespace resource key", tierConfig: `{"mode":"whitelist-blacklist","depth":{"   ":"shallow"}}`},
+		{name: "malformed resource key", tierConfig: `{"mode":"whitelist-blacklist","depth":{"configmaps":"shallow"}}`},
+		{name: "duplicate trimmed resource key", tierConfig: `{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":"shallow"," configmaps.v1. ":"full"}}`},
+		{name: "pods cannot be shallow", tierConfig: `{"mode":"whitelist-blacklist","depth":{"pods.v1.":"shallow"}}`},
+		{name: "services cannot be shallow", tierConfig: `{"mode":"whitelist-blacklist","depth":{"services.v1.":"shallow"}}`},
+		{name: "CRD definitions cannot be shallow", tierConfig: `{"mode":"tiered","depth":{"customresourcedefinitions.v1.apiextensions.k8s.io":"shallow"}}`},
+		{name: "non-object depth field", tierConfig: `{"mode":"whitelist-blacklist","depth":"shallow"}`},
+		{name: "non-string depth value", tierConfig: `{"mode":"tiered","enabledInfra":["istio"],"depth":{"configmaps.v1.":5}}`},
+		{name: "non-string depth value under mixed-case key", tierConfig: `{"mode":"whitelist-blacklist","Depth":{"configmaps.v1.":true}}`},
+		{name: "custom resource cannot be shallow", tierConfig: `{"mode":"whitelist-blacklist","depth":{"widgets.v1.example.com":"shallow"}}`},
+		{name: "empty depth value", tierConfig: `{"mode":"tiered","depth":{"configmaps.v1.":""}}`},
+		{name: "null depth value", tierConfig: `{"mode":"tiered","depth":{"configmaps.v1.":null}}`},
+		{name: "duplicate identical resource key", tierConfig: `{"mode":"tiered","depth":{"configmaps.v1.":"shallow","configmaps.v1.":"full"}}`},
+		{name: "resource key repeated across depth objects", tierConfig: `{"mode":"tiered","depth":{"configmaps.v1.":"shallow"},"Depth":{"configmaps.v1.":"full"}}`},
+		// Decoding and validation stop at the first error, so depth errors
+		// behind a mode or infra error must not be skipped, and a valid depth
+		// must not be dropped along with the rest of an invalid tier-config.
+		{name: "invalid depth behind unsupported mode", tierConfig: `{"mode":"bogus","depth":{"configmaps.v1.":"deep"}}`},
+		{name: "depth type error behind mode type error", tierConfig: `{"mode":5,"depth":{"configmaps.v1.":false}}`},
+		{name: "valid depth with duplicate enabledInfra entry", tierConfig: `{"mode":"tiered","enabledInfra":["istio","istio"],"depth":{"configmaps.v1.":"shallow"}}`},
+		{name: "valid depth in malformed json", tierConfig: `{"mode":"tiered","depth":{"configmaps.v1.":"shallow"}`},
+		// JSON escapes in a key decode before matching, so "d\u0065pth" is depth.
+		{name: "escaped depth key behind unsupported mode", tierConfig: `{"mode":"bogus","d\u0065pth":{"configmaps.v1.":"deep"}}`},
+		{name: "escaped mixed-case depth key behind mode type error", tierConfig: `{"mode":5,"D\u0045PTH":{"configmaps.v1.":"shallow"}}`},
+		{name: "escaped depth key with duplicate enabledInfra entry", tierConfig: `{"mode":"tiered","enabledInfra":["istio","istio"],"\u0064epth":{"configmaps.v1.":"shallow"}}`},
+		{name: "escaped depth key after a syntax error", tierConfig: `{"mode":"tiered",,"d\u0065pth":{"configmaps.v1.":"shallow"}}`},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := PopulateConfigsFromMap(map[string]string{
+				testWhitelistKey: testDepthWhitelist,
+				TierConfigKey:    tc.tierConfig,
+			})
+			require.Error(t, err)
+			assert.Equal(t, ErrInitConfigCode, meshkiterrors.GetCode(err))
+		})
+	}
+}
+
+func TestDiscoveryConfigDepthFor(t *testing.T) {
+	var nilCfg *DiscoveryConfig
+	assert.Equal(t, DiscoveryDepthFull, nilCfg.DepthFor(testConfigMapsPipeline))
+
+	cfg := &DiscoveryConfig{
+		Mode: DiscoveryModeWhitelistBlacklist,
+		Depth: map[string]DiscoveryDepth{
+			testConfigMapsPipeline: DiscoveryDepthShallow,
+			testSecretsPipeline:    DiscoveryDepthFull,
+		},
+	}
+	assert.Equal(t, DiscoveryDepthShallow, cfg.DepthFor(testConfigMapsPipeline))
+	assert.Equal(t, DiscoveryDepthShallow, cfg.DepthFor(" "+testConfigMapsPipeline+" "))
+	assert.Equal(t, DiscoveryDepthFull, cfg.DepthFor(testSecretsPipeline))
+	assert.Equal(t, DiscoveryDepthFull, cfg.DepthFor(testReplicaSetPipeline))
+}
+
+func TestSameWatchListComparesDiscoveryDepth(t *testing.T) {
+	baseWL := []ResourceConfig{{Resource: testConfigMapsPipeline}}
+
+	fullImplicit := &MeshsyncConfig{
+		WhiteList: baseWL,
+		Discovery: &DiscoveryConfig{Mode: DiscoveryModeWhitelistBlacklist},
+	}
+	fullExplicit := &MeshsyncConfig{
+		WhiteList: baseWL,
+		Discovery: &DiscoveryConfig{
+			Mode:  DiscoveryModeWhitelistBlacklist,
+			Depth: map[string]DiscoveryDepth{testConfigMapsPipeline: DiscoveryDepthFull},
+		},
+	}
+	fullEmptyStr := &MeshsyncConfig{
+		WhiteList: baseWL,
+		Discovery: &DiscoveryConfig{
+			Mode:  DiscoveryModeWhitelistBlacklist,
+			Depth: map[string]DiscoveryDepth{testConfigMapsPipeline: ""},
+		},
+	}
+	shallowCM := &MeshsyncConfig{
+		WhiteList: baseWL,
+		Discovery: &DiscoveryConfig{
+			Mode:  DiscoveryModeWhitelistBlacklist,
+			Depth: map[string]DiscoveryDepth{testConfigMapsPipeline: DiscoveryDepthShallow},
+		},
+	}
+	shallowCMPadded := &MeshsyncConfig{
+		WhiteList: baseWL,
+		Discovery: &DiscoveryConfig{
+			Mode:  DiscoveryModeWhitelistBlacklist,
+			Depth: map[string]DiscoveryDepth{" " + testConfigMapsPipeline + " ": DiscoveryDepthShallow},
+		},
+	}
+	shallowSecrets := &MeshsyncConfig{
+		WhiteList: baseWL,
+		Discovery: &DiscoveryConfig{
+			Mode:  DiscoveryModeWhitelistBlacklist,
+			Depth: map[string]DiscoveryDepth{testSecretsPipeline: DiscoveryDepthShallow},
+		},
+	}
+
+	assert.True(t, SameWatchList(fullImplicit, fullExplicit), "omitted and explicit full depth must match")
+	assert.True(t, SameWatchList(fullExplicit, fullEmptyStr), "empty and explicit full depth must match")
+	assert.True(t, SameWatchList(shallowCM, shallowCMPadded), "padded depth keys must match")
+	assert.False(t, SameWatchList(fullImplicit, shallowCM), "changing omitted to shallow must differ")
+	assert.False(t, SameWatchList(fullExplicit, shallowCM), "changing full to shallow must differ")
+	assert.False(t, SameWatchList(shallowCM, shallowSecrets), "changing which resource is shallow must differ")
 }

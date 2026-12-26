@@ -18,6 +18,8 @@ import (
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
+	"k8s.io/client-go/metadata"
+	"k8s.io/client-go/metadata/metadatainformer"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -28,9 +30,11 @@ type Handler struct {
 	Log    logger.Handler
 	Broker broker.Handler
 
-	clusterID  string
-	informer   dynamicinformer.DynamicSharedInformerFactory
-	kubeClient *mesherykube.Client
+	clusterID        string
+	informer         dynamicinformer.DynamicSharedInformerFactory
+	metadataInformer metadatainformer.SharedInformerFactory
+	kindResolver     pipeline.KindResolver
+	kubeClient       *mesherykube.Client
 	// channelPool holds the fixed system channels (Stop/OS/ReSync) and is
 	// read-only after construction. Dynamic exec/log-stream sessions live in
 	// sessions (guarded by sessionsMu), not here, so the two never race.
@@ -132,8 +136,23 @@ func New(
 		}
 	}
 	var dynamicKubeClient dynamic.Interface
+	var metadataInformer metadatainformer.SharedInformerFactory
+	kindResolver := pipeline.DefaultKindResolver()
 	if kubeClient != nil {
 		dynamicKubeClient = kubeClient.DynamicKubeClient
+		metadataClient, metaErr := newMetadataClient(&kubeClient.RestConfig)
+		if metaErr != nil {
+			// Not fatal: full-depth kinds still work. Shallow kinds are skipped
+			// until a resync recreates the informer factories.
+			if log != nil {
+				log.Warn(ErrNewInformer(metaErr))
+			}
+		} else {
+			metadataInformer = GetMetadataInformer(config, metadataClient, listOptionsFunc)
+		}
+		if kubeClient.KubeClient != nil {
+			kindResolver = pipeline.NewDiscoveryKindResolver(kubeClient.KubeClient.Discovery().RESTClient())
+		}
 	}
 	informer := GetDynamicInformer(config, dynamicKubeClient, listOptionsFunc)
 
@@ -143,6 +162,8 @@ func New(
 		Broker:           br,
 		emit:             discovery.WriterEmitFunc(ow),
 		informer:         informer,
+		metadataInformer: metadataInformer,
+		kindResolver:     kindResolver,
 		kubeClient:       kubeClient,
 		clusterID:        clusterID,
 		channelPool:      pool,
@@ -173,4 +194,15 @@ func (h *Handler) SetEmitFunc(emit discovery.EmitFunc) {
 
 func GetDynamicInformer(config config.Handler, dynamicKubeClient dynamic.Interface, listOptionsFunc func(*v1.ListOptions)) dynamicinformer.DynamicSharedInformerFactory {
 	return dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynamicKubeClient, 0, v1.NamespaceAll, listOptionsFunc)
+}
+
+// newMetadataClient creates the client behind the metadata-only informers of
+// shallow kinds. Tests replace it to simulate a failure.
+var newMetadataClient = metadata.NewForConfig
+
+func GetMetadataInformer(config config.Handler, metadataClient metadata.Interface, listOptionsFunc func(*v1.ListOptions)) metadatainformer.SharedInformerFactory {
+	if metadataClient == nil {
+		return nil
+	}
+	return metadatainformer.NewFilteredSharedInformerFactory(metadataClient, 0, v1.NamespaceAll, listOptionsFunc)
 }

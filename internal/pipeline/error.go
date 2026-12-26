@@ -7,16 +7,19 @@ import (
 )
 
 const (
-	ErrListCode               = "1001"
-	ErrPublishCode            = "1002"
-	ErrDynamicClientCode      = "1003"
-	ErrCacheSyncCode          = "1014"
-	ErrWriteOutputCode        = "1015"
-	ErrNilInformerFactoryCode = "1034"
-	ErrInvalidRequestDataCode = "1035"
-	ErrEmptyPipelineCode      = "meshsync-1037"
-	ErrIncompleteSnapshotCode = "meshsync-1044"
-	ErrReachAPIServerCode     = "meshsync-1045"
+	ErrListCode                       = "1001"
+	ErrPublishCode                    = "1002"
+	ErrDynamicClientCode              = "1003"
+	ErrCacheSyncCode                  = "1014"
+	ErrWriteOutputCode                = "1015"
+	ErrNilInformerFactoryCode         = "1034"
+	ErrInvalidRequestDataCode         = "1035"
+	ErrEmptyPipelineCode              = "meshsync-1037"
+	ErrIncompleteSnapshotCode         = "meshsync-1044"
+	ErrReachAPIServerCode             = "meshsync-1045"
+	ErrNilMetadataInformerFactoryCode = "1047"
+	ErrResolveResourceKindCode        = "1048"
+	ErrSetMetadataTransformCode       = "1049"
 )
 
 func ErrDynamicClient(name string, err error) error {
@@ -98,5 +101,38 @@ func ErrReachAPIServer(err error) error {
 		[]string{err.Error()},
 		[]string{"The API server is down, or the kubeconfig points to the wrong address"},
 		[]string{"Check that kubectl can reach the cluster with the same kubeconfig"},
+	)
+}
+
+func ErrNilMetadataInformerFactory() error {
+	return errors.New(
+		ErrNilMetadataInformerFactoryCode,
+		errors.Alert,
+		[]string{"Metadata informer factory is nil"},
+		[]string{"Metadata shared informer factory is nil when registering a shallow discovery pipeline"},
+		[]string{"A resource was configured with shallow discovery depth without an initialized metadata informer factory"},
+		[]string{"Ensure a non-nil metadatainformer.SharedInformerFactory is provided via pipeline.WithMetadataInformer"},
+	)
+}
+
+func ErrResolveResourceKind(name string) error {
+	return errors.New(
+		ErrResolveResourceKindCode,
+		errors.Alert,
+		[]string{"Unable to resolve Kubernetes Kind for shallow resource"},
+		[]string{fmt.Sprintf("Could not map resource %q to a Kubernetes GroupVersionKind", name)},
+		[]string{"The resource GVR is unknown to both the built-in Kubernetes scheme and the cluster discovery API"},
+		[]string{"Verify the resource name in tier-config depth or watch it at full depth"},
+	)
+}
+
+func ErrSetMetadataTransform(name string, err error) error {
+	return errors.New(
+		ErrSetMetadataTransformCode,
+		errors.Alert,
+		[]string{"Unable to set the cache transform for shallow resource"},
+		[]string{fmt.Sprintf("Could not set the metadata cache transform for %q, so the resource was skipped: %v", name, err)},
+		[]string{"The metadata informer for this resource had already started, and client-go accepts a cache transform only before an informer starts"},
+		[]string{"Trigger a MeshSync resync so the resource gets a new metadata informer, or watch it at full depth"},
 	)
 }
