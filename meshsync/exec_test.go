@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -1331,5 +1332,87 @@ func TestSessionContextCancelsOnStopSession(t *testing.T) {
 	case <-stopCh:
 		t.Fatal("global stopCh should remain open")
 	default:
+	}
+}
+
+type subscribeFailExecBroker struct {
+	broker.Handler
+	subscribeErr error
+	mu           sync.Mutex
+	published    []struct {
+		subject string
+		msg     *broker.Message
+	}
+	unsubscribed []string
+}
+
+func (b *subscribeFailExecBroker) SubscribeWithChannel(string, string, chan *broker.Message) error {
+	return b.subscribeErr
+}
+
+func (b *subscribeFailExecBroker) Publish(subject string, msg *broker.Message) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.published = append(b.published, struct {
+		subject string
+		msg     *broker.Message
+	}{subject: subject, msg: msg})
+	return nil
+}
+
+func (b *subscribeFailExecBroker) Unsubscribe(subject string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.unsubscribed = append(b.unsubscribed, subject)
+	return nil
+}
+
+func TestStreamSessionAbortsWhenInputSubscribeFails(t *testing.T) {
+	subErr := errors.New("input subscribe failed")
+	brk := &subscribeFailExecBroker{subscribeErr: subErr}
+	stopCh := channels.NewStopChannel()
+	defer stopCh.Stop()
+
+	var execHit atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		execHit.Store(true)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	clientset, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatalf("kubernetes.NewForConfig: %v", err)
+	}
+
+	h := &Handler{
+		Broker:      brk,
+		kubeClient:  &mesherykube.Client{KubeClient: clientset, RestConfig: rest.Config{Host: srv.URL}},
+		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+	}
+
+	req := model.ExecRequest{ID: "req-sub-fail", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
+	id := fmt.Sprintf("exec.%s.%s.%s.%s", req.Namespace, req.Name, req.Container, req.ID)
+	h.addSession(id)
+
+	h.streamSession(id, req, config.ListenerConfig{})
+
+	if _, ok := h.getSession(id); ok {
+		t.Fatal("expected session to be deleted after subscribe failure")
+	}
+	if execHit.Load() {
+		t.Fatal("expected SPDY exec not to be started when input subscribe fails")
+	}
+
+	brk.mu.Lock()
+	defer brk.mu.Unlock()
+	if len(brk.unsubscribed) != 0 {
+		t.Fatalf("expected no Unsubscribe calls when SubscribeWithChannel failed, got %v", brk.unsubscribed)
+	}
+	if len(brk.published) != 1 || brk.published[0].subject != id {
+		t.Fatalf("expected 1 error message published to %q, got %+v", id, brk.published)
+	}
+	if got := brk.published[0].msg; got == nil || got.ObjectType != broker.ErrorObject || !strings.Contains(fmt.Sprint(got.Object), subErr.Error()) {
+		t.Fatalf("published message = %+v, want ErrorObject containing %q", got, subErr.Error())
 	}
 }
