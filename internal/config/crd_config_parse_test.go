@@ -17,6 +17,7 @@ const (
 	testWhitelistKey       = "whitelist"
 	testBlacklistKey       = "blacklist"
 	testSpecKey            = "spec"
+	testTierConfigField    = "tierConfig"
 	testDataKey            = "data"
 	testNamespacesPipeline = "namespaces.v1."
 	testPodsPipeline       = "pods.v1."
@@ -218,6 +219,108 @@ func TestParseMeshsyncCR_MalformedTierConfigWithBlankListsIsNonFatal(t *testing.
 	assert.NotEmpty(t, cfg.Pipelines)
 	require.Len(t, reported, 1)
 	assert.Equal(t, ErrInvalidTierConfigCode, meshkiterrors.GetCode(reported[0]))
+}
+
+// TestParseMeshsyncCR_TypedTierConfig verifies that spec.tierConfig, the typed
+// field of the MeshSync CRD, sets Discovery with the same rules as the
+// tier-config key of spec.watch-list.data, and wins over that key.
+func TestParseMeshsyncCR_TypedTierConfig(t *testing.T) {
+	watchList := func(data map[string]interface{}) map[string]interface{} {
+		return map[string]interface{}{testDataKey: data}
+	}
+	typedTierConfig := map[string]interface{}{
+		"mode":          "tiered",
+		"enabledInfra":  []interface{}{testInfraIstio, " prometheus-operator "},
+		"disabledInfra": []interface{}{testInfraLinkerd},
+	}
+	wantTyped := &DiscoveryConfig{
+		Mode:          DiscoveryModeTiered,
+		EnabledInfra:  []string{testInfraIstio, "prometheus-operator"},
+		DisabledInfra: []string{testInfraLinkerd},
+	}
+
+	tests := []struct {
+		name          string
+		spec          map[string]interface{}
+		wantDiscovery *DiscoveryConfig
+		wantReported  int
+	}{
+		{
+			name:          "without watch-list",
+			spec:          map[string]interface{}{testTierConfigField: typedTierConfig},
+			wantDiscovery: wantTyped,
+		},
+		{
+			name: "watch-list without data",
+			spec: map[string]interface{}{
+				testWatchListKey:    map[string]interface{}{},
+				testTierConfigField: typedTierConfig,
+			},
+			wantDiscovery: wantTyped,
+		},
+		{
+			name: "with a whitelist",
+			spec: map[string]interface{}{
+				testWatchListKey:    watchList(map[string]interface{}{testWhitelistKey: testTierWhitelist}),
+				testTierConfigField: typedTierConfig,
+			},
+			wantDiscovery: wantTyped,
+		},
+		{
+			name: "wins over the tier-config key",
+			spec: map[string]interface{}{
+				testWatchListKey: watchList(map[string]interface{}{
+					testWhitelistKey: testTierWhitelist,
+					TierConfigKey:    `{"mode":"whitelist-blacklist"}`,
+				}),
+				testTierConfigField: typedTierConfig,
+			},
+			wantDiscovery: wantTyped,
+		},
+		{
+			name:          "empty object defaults to tiered",
+			spec:          map[string]interface{}{testTierConfigField: map[string]interface{}{}},
+			wantDiscovery: &DiscoveryConfig{Mode: DiscoveryModeTiered},
+		},
+		{
+			name: "null keeps the tier-config key",
+			spec: map[string]interface{}{
+				testWatchListKey:    watchList(map[string]interface{}{TierConfigKey: `{"disabledInfra":["istio"]}`}),
+				testTierConfigField: nil,
+			},
+			wantDiscovery: &DiscoveryConfig{Mode: DiscoveryModeTiered, DisabledInfra: []string{testInfraIstio}},
+		},
+		{
+			name: "unsupported mode is reported and does not use the tier-config key",
+			spec: map[string]interface{}{
+				testWatchListKey:    watchList(map[string]interface{}{TierConfigKey: `{"mode":"tiered"}`}),
+				testTierConfigField: map[string]interface{}{"mode": "bogus"},
+			},
+			wantReported: 1,
+		},
+		{
+			name:         "non-object value is reported",
+			spec:         map[string]interface{}{testTierConfigField: "tiered"},
+			wantReported: 1,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var reported []error
+			prev := tierConfigErrorReporter
+			tierConfigErrorReporter = func(err error) { reported = append(reported, err) }
+			t.Cleanup(func() { tierConfigErrorReporter = prev })
+
+			cfg, err := ParseMeshsyncCR(&unstructured.Unstructured{Object: map[string]interface{}{testSpecKey: tt.spec}})
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantDiscovery, cfg.Discovery)
+			assert.NotEmpty(t, cfg.Pipelines)
+			require.Len(t, reported, tt.wantReported)
+			for _, reportedErr := range reported {
+				assert.Equal(t, ErrInvalidTierConfigCode, meshkiterrors.GetCode(reportedErr))
+			}
+		})
+	}
 }
 
 // TestParseMeshsyncCR_ErrorDetailsAndNoDoubleWrap verifies that malformed or

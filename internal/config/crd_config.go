@@ -30,6 +30,9 @@ var (
 	resource  = "meshsyncs"        // Name of the Resource
 )
 
+// tierConfigField is the typed counterpart of TierConfigKey in the CR's spec.
+const tierConfigField = "tierConfig"
+
 func GetMeshsyncCRDConfigs(dyClient dynamic.Interface) (*MeshsyncConfig, error) {
 	// make a call to get the custom resource
 	crd, err := GetMeshsyncCRD(dyClient)
@@ -48,6 +51,9 @@ func GetMeshsyncCRDConfigs(dyClient dynamic.Interface) (*MeshsyncConfig, error) 
 // An older or minimal MeshSync CR that omits spec.watch-list (or leaves both
 // whitelist and blacklist keys empty in watch-list.data) falls back cleanly to
 // GetMeshsyncCRDConfigsLocal instead of surfacing an error.
+//
+// The typed spec.tierConfig field, when set, replaces the tier-config key of
+// watch-list.data.
 func ParseMeshsyncCR(crd *unstructured.Unstructured) (*MeshsyncConfig, error) {
 	if crd == nil {
 		return nil, ErrInitConfig(ErrNilMeshsyncCR())
@@ -55,6 +61,9 @@ func ParseMeshsyncCR(crd *unstructured.Unstructured) (*MeshsyncConfig, error) {
 
 	configMap, useLocalDefault, err := extractWatchListConfigMap(crd)
 	if err != nil {
+		return nil, err
+	}
+	if err := setTypedTierConfig(crd, &configMap); err != nil {
 		return nil, err
 	}
 	if useLocalDefault {
@@ -97,6 +106,28 @@ func extractWatchListConfigMap(crd *unstructured.Unstructured) (corev1.ConfigMap
 		return configMap, true, nil
 	}
 	return configMap, false, nil
+}
+
+// setTypedTierConfig stores spec.tierConfig as the tier-config key of configMap,
+// so the typed field is parsed and validated exactly like that key. An absent or
+// null field leaves configMap unchanged.
+func setTypedTierConfig(crd *unstructured.Unstructured, configMap *corev1.ConfigMap) error {
+	tierConfig, found, err := unstructured.NestedFieldNoCopy(crd.Object, "spec", tierConfigField)
+	if err != nil {
+		return ErrInitConfig(err)
+	}
+	if !found || tierConfig == nil {
+		return nil
+	}
+	raw, err := json.Marshal(tierConfig)
+	if err != nil {
+		return ErrInitConfig(err)
+	}
+	if configMap.Data == nil {
+		configMap.Data = make(map[string]string, 1)
+	}
+	configMap.Data[TierConfigKey] = string(raw)
+	return nil
 }
 
 func isEmptyWatchListData(data map[string]string) bool {
@@ -250,7 +281,8 @@ func defaultReportInvalidWhitelistEntry(raw string) {
 }
 
 // populateTierConfig parses the optional tier-config JSON key from the CR's
-// watch-list ConfigMap data. When absent or blank it returns (nil, nil),
+// watch-list ConfigMap data, where ParseMeshsyncCR also puts the typed
+// spec.tierConfig field. When absent or blank it returns (nil, nil),
 // leaving MeshSync on the legacy whitelist/blacklist path unchanged.
 func populateTierConfig(data map[string]string) (*DiscoveryConfig, error) {
 	raw, ok := data[TierConfigKey]
