@@ -241,6 +241,7 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 	// stdout reader and any in-flight stdin write, so no goroutine is left blocked.
 	done := make(chan struct{})
 	var once sync.Once
+	var inputSubscribed bool
 	terminate := func() {
 		once.Do(func() {
 			close(done)
@@ -250,7 +251,9 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 			// without this the subscription and its goroutine would leak for the
 			// process lifetime. Unsubscribe is idempotent, so the repeated
 			// terminate() calls (defer + TTY goroutine) are safe.
-			h.unsubscribeSessionInput(inputSubject)
+			if inputSubscribed {
+				h.unsubscribeSessionInput(inputSubject)
+			}
 			// Closing both ends of both pipes unblocks the TTY streamer, the
 			// stdout reader (Read returns io.ErrClosedPipe) and any stdin writer.
 			_ = putStdin.Close()
@@ -260,15 +263,17 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 			h.deleteSession(id)
 		})
 	}
-	var childWg sync.WaitGroup
-	childWg.Add(3)
-	defer childWg.Wait()
-
 	defer terminate()
 
 	if err := h.Broker.SubscribeWithChannel(inputSubject, generateID(), subCh); err != nil {
-		h.logError(ErrExecTerminal(err))
+		h.publishExecError(id, err)
+		return
 	}
+	inputSubscribed = true
+
+	var childWg sync.WaitGroup
+	childWg.Add(3)
+	defer childWg.Wait()
 
 	// Put the terminal into raw mode to prevent it echoing characters twice.
 	t := term.TTY{
@@ -341,15 +346,17 @@ func (h *Handler) runExecTTY(
 	}
 
 	if err := tty.Safe(fn); err != nil {
-		h.logError(ErrExecTerminal(err))
+		h.publishExecError(id, err)
+	}
+}
 
-		// If the TTY fails then send the error message to the client.
-		if pubErr := h.Broker.Publish(id, &broker.Message{
-			ObjectType: broker.ErrorObject,
-			Object:     err.Error(),
-		}); pubErr != nil {
-			h.logError(ErrExecTerminal(pubErr))
-		}
+func (h *Handler) publishExecError(id string, err error) {
+	h.logError(ErrExecTerminal(err))
+	if pubErr := h.Broker.Publish(id, &broker.Message{
+		ObjectType: broker.ErrorObject,
+		Object:     err.Error(),
+	}); pubErr != nil {
+		h.logError(ErrExecTerminal(pubErr))
 	}
 }
 
