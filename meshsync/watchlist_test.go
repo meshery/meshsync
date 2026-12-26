@@ -615,5 +615,13 @@ func TestHandleMeshsyncCREvent_DepthOnlyChangeReloadsInPlace(t *testing.T) {
 	assertDepthCREvent(t, h, wl, `{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":"shallow","secrets.v1.":"full"}}`, false, cmPipeline, config.DiscoveryDepthShallow)
 	assertDepthCREvent(t, h, wl, `{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":"bogus"}}`, false, cmPipeline, config.DiscoveryDepthShallow)
 	assertDepthCREvent(t, h, wl, `{"mode":"whitelist-blacklist","depth":{"pods.v1.":"shallow"}}`, false, cmPipeline, config.DiscoveryDepthShallow)
+	for _, rejected := range []string{
+		`{"mode":"whitelist-blacklist","depth":null}`,
+		`{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":"deep"},"Depth":null}`,
+		`{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":"shallow"},"depth":{}}`,
+		`{"mode":"whitelist-blacklist,"depth":{"configmaps.v1.":"shallow"}}`, // missing quote
+	} {
+		assertDepthCREvent(t, h, wl, rejected, false, cmPipeline, config.DiscoveryDepthShallow)
+	}
 	assertDepthCREvent(t, h, wl, `{"mode":"whitelist-blacklist","depth":{"configmaps.v1.":"full"}}`, true, cmPipeline, "")
 }

@@ -10,7 +10,6 @@ import (
 	stdlog "log"
 	"maps"
 	"reflect"
-	"regexp"
 	"slices"
 	"strings"
 
@@ -18,6 +17,7 @@ import (
 	"github.com/meshery/meshkit/logger"
 	"github.com/meshery/meshkit/utils"
 	"github.com/meshery/meshsync/internal/infra"
+	"github.com/sirupsen/logrus"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -48,7 +48,27 @@ func GetMeshsyncCRDConfigs(dyClient dynamic.Interface) (*MeshsyncConfig, error) 
 		return nil, ErrInitConfig(err)
 	}
 
-	return ParseMeshsyncCR(crd)
+	cfg, err := ParseMeshsyncCR(crd)
+	if err == nil {
+		return cfg, nil
+	}
+	// A reload that fails to parse keeps the running config, but at startup
+	// there is none: an error here makes MeshSync watch its default set, which
+	// includes kinds the watch-list left out. If only the tier-config is
+	// invalid, keep the watch-list and ignore the tier-config instead.
+	withoutTier, withoutTierErr := ParseMeshsyncCR(withoutTierConfig(crd))
+	if withoutTierErr != nil {
+		return nil, err
+	}
+	tierConfigErrorReporter(ErrInvalidTierConfig(err))
+	return withoutTier, nil
+}
+
+// withoutTierConfig returns a copy of crd whose watch-list has no tier-config.
+func withoutTierConfig(crd *unstructured.Unstructured) *unstructured.Unstructured {
+	stripped := crd.DeepCopy()
+	unstructured.RemoveNestedField(stripped.Object, "spec", "watch-list", "data", TierConfigKey)
+	return stripped
 }
 
 // ParseMeshsyncCR turns a MeshSync custom resource into a MeshsyncConfig. It is
@@ -265,7 +285,11 @@ var (
 )
 
 func newConfigLogger() (logger.Handler, error) {
-	return logger.New("meshsync-config", logger.Options{Format: logger.SyslogLogFormat})
+	return logger.New("meshsync-config", logger.Options{
+		Format: logger.SyslogLogFormat,
+		// The zero level is logrus.PanicLevel, which drops warnings and errors.
+		LogLevel: int(logrus.InfoLevel),
+	})
 }
 
 func defaultReportTierConfigError(err error) {
@@ -445,50 +469,66 @@ func decodeTierConfig(trimmed string) (DiscoveryConfig, error) {
 		}
 		return cfg, ErrInvalidTierConfig(err)
 	}
-	if key, repeated := repeatedDepthKey(trimmed); repeated {
-		return cfg, ErrInvalidDiscoveryDepth(fmt.Sprintf("duplicate resource key %q in depth config", key))
+	if err := validateDepthMembers(depthMembers(trimmed)); err != nil {
+		return cfg, err
 	}
 	return cfg, nil
 }
 
-// repeatedDepthKey returns a resource key that appears more than once in the
-// tier-config depth map. encoding/json keeps only the last value of a repeated
-// key, and merges repeated depth objects, so decoding alone would drop the
-// earlier depth without a message. It is called only on JSON that has already
-// decoded cleanly.
-func repeatedDepthKey(trimmed string) (string, bool) {
-	decoder := json.NewDecoder(strings.NewReader(trimmed))
-	if _, err := decoder.Token(); err != nil { // the opening brace
-		return "", false
+// depthMembers returns the raw value of every top-level depth member in the
+// tier-config, in order. It must be given valid JSON. Names are matched the way
+// encoding/json matches them to DiscoveryConfig.Depth: with escapes decoded and
+// case ignored.
+func depthMembers(validJSON string) []json.RawMessage {
+	decoder := json.NewDecoder(strings.NewReader(validJSON))
+	if tok, err := decoder.Token(); err != nil || tok != json.Delim('{') {
+		return nil
 	}
-	seen := make(map[string]struct{})
+	var members []json.RawMessage
 	for decoder.More() {
 		field, err := decoder.Token()
 		if err != nil {
-			return "", false
+			return members
 		}
 		var value json.RawMessage
 		if err := decoder.Decode(&value); err != nil {
-			return "", false
+			return members
 		}
-		// JSON keys match struct fields case-insensitively, as in isDepthField.
 		if name, _ := field.(string); strings.EqualFold(name, "depth") {
-			if key, repeated := firstRepeatedKey(value, seen); repeated {
-				return key, true
-			}
+			members = append(members, value)
 		}
 	}
-	return "", false
+	return members
 }
 
-// firstRepeatedKey records the keys of the JSON object raw in seen and returns
-// the first one already there. A raw value that is not an object, such as
-// null, has no keys.
-func firstRepeatedKey(raw json.RawMessage, seen map[string]struct{}) (string, bool) {
+// validateDepthMembers rejects what decoding into DiscoveryConfig hides:
+// encoding/json merges repeated depth objects, keeps only the last value of a
+// repeated key, and lets null clear everything before it, so an earlier depth
+// could be dropped without a message.
+func validateDepthMembers(members []json.RawMessage) error {
+	if len(members) == 0 {
+		return nil
+	}
+	if len(members) > 1 {
+		return ErrInvalidDiscoveryDepth("depth is set more than once in tier-config (names are case-insensitive)")
+	}
+	if string(members[0]) == "null" {
+		return ErrInvalidDiscoveryDepth("depth is null in tier-config (expected an object; omit depth to keep every kind at full)")
+	}
+	if key, repeated := firstRepeatedKey(members[0]); repeated {
+		return ErrInvalidDiscoveryDepth(fmt.Sprintf("duplicate resource key %q in depth config", key))
+	}
+	return nil
+}
+
+// firstRepeatedKey returns the first key that appears twice in the JSON object
+// raw.
+func firstRepeatedKey(raw json.RawMessage) (string, bool) {
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	if tok, err := decoder.Token(); err != nil || tok != json.Delim('{') {
 		return "", false
 	}
+	seen := make(map[string]struct{})
 	for decoder.More() {
 		tok, err := decoder.Token()
 		if err != nil {
@@ -593,6 +633,7 @@ func PopulateConfigsFromMap(data map[string]string) (*MeshsyncConfig, error) {
 // error in a tier-config that declares depth, is returned via ErrInitConfig
 // like any other invalid watch-list instead: dropping that tier-config would
 // silently revert its shallow kinds to full, so reloads keep the active config.
+// Startup has no active config to keep; see GetMeshsyncCRDConfigs.
 func applyTierConfig(cfg *MeshsyncConfig, data map[string]string) error {
 	if cfg == nil {
 		return nil
@@ -604,7 +645,7 @@ func applyTierConfig(cfg *MeshsyncConfig, data map[string]string) error {
 		}
 		if declaresDepth(data[TierConfigKey]) {
 			return ErrInitConfig(ErrInvalidDiscoveryDepth(fmt.Sprintf(
-				"tier-config declares depth but is invalid, so the watch-list is rejected rather than the tier-config ignored, which would revert shallow kinds to full: %s",
+				"tier-config sets depth but has another error, and ignoring it would revert shallow kinds to full: %s",
 				errors.GetLDescription(tierErr),
 			)))
 		}
@@ -616,25 +657,19 @@ func applyTierConfig(cfg *MeshsyncConfig, data map[string]string) error {
 	return nil
 }
 
-// jsonStringLiteral matches a double-quoted JSON string, escapes included.
-var jsonStringLiteral = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
-
-// declaresDepth reports whether the tier-config names a depth key. It is
-// consulted only after the tier-config failed to parse, when the decoded value
-// cannot be trusted (decoding stops at the first error, which may come before
-// depth), so it decodes every string literal in the text the way the JSON
-// decoder would: an escaped name such as "d\u0065pth" counts as depth even
-// after a syntax error. Keys match struct fields case-insensitively, as in
-// isDepthField. A stray match, such as a "depth" value, only makes an already
-// invalid tier-config fatal instead of non-fatal.
+// declaresDepth reports whether an invalid tier-config sets depth. Valid JSON
+// is checked member by member, so depth as a value or a nested name does not
+// count.
+//
+// Text that is not valid JSON has no dependable names: one missing quote shifts
+// every string after it. There, any mention of depth counts, and so does any
+// Unicode escape, which could spell it. Guessing wrong only rejects a
+// tier-config that is unusable anyway.
 func declaresDepth(raw string) bool {
-	for _, literal := range jsonStringLiteral.FindAllString(raw, -1) {
-		var name string
-		if json.Unmarshal([]byte(literal), &name) == nil && strings.EqualFold(name, "depth") {
-			return true
-		}
+	if json.Valid([]byte(raw)) {
+		return len(depthMembers(raw)) > 0
 	}
-	return false
+	return strings.Contains(strings.ToLower(raw), "depth") || strings.Contains(raw, `\u`)
 }
 
 // applyDepthToPipelines propagates configured shallow depths onto built-in
