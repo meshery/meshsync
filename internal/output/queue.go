@@ -38,6 +38,11 @@ const (
 	// slot when the queue is at capacity before being accepted anyway.
 	DefaultQueueDeleteBlockTimeout = 5 * time.Second
 
+	// DefaultQueueHealthyAddBlockTimeout bounds how long a new Add/Update waits
+	// for a free slot when the queue is at capacity and the downstream writer is
+	// healthy (e.g. during initial discovery LIST bursts).
+	DefaultQueueHealthyAddBlockTimeout = 100 * time.Millisecond
+
 	// DropReasonQueueFull is the reason passed to QueueMetrics.IncDrops when an
 	// Add/Update event is dropped because the queue reached QueueSize.
 	DropReasonQueueFull = "queue_full"
@@ -54,9 +59,10 @@ type QueueConfig struct {
 	Name               string
 	WorkerCount        int
 	QueueSize          int
-	DrainTimeout       time.Duration
-	DeleteBlockTimeout time.Duration
-	Metrics            QueueMetrics
+	DrainTimeout         time.Duration
+	DeleteBlockTimeout   time.Duration
+	HealthyAddBlockTimeout time.Duration
+	Metrics              QueueMetrics
 	RateLimiter        workqueue.TypedRateLimiter[queuedKey]
 }
 
@@ -75,6 +81,9 @@ func normalizeQueueConfig(cfg QueueConfig) QueueConfig {
 	}
 	if cfg.DeleteBlockTimeout <= 0 {
 		cfg.DeleteBlockTimeout = DefaultQueueDeleteBlockTimeout
+	}
+	if cfg.HealthyAddBlockTimeout <= 0 {
+		cfg.HealthyAddBlockTimeout = DefaultQueueHealthyAddBlockTimeout
 	}
 	if isNil(cfg.Metrics) {
 		cfg.Metrics = noopQueueMetrics{}
@@ -153,7 +162,9 @@ type QueuingWriter struct {
 	inFlight      int
 	seq           uint64
 	dropCount     uint64
-	closed        bool      // admission closed: Write returns ErrQueueClosed
+	workersStarted      bool
+	downstreamUnhealthy bool
+	closed              bool      // admission closed: Write returns ErrQueueClosed
 	forcedStop    bool      // hard stop: workers stop dispatching further writes and retries
 	drainDeadline time.Time // single absolute deadline shared by drain, workers, and cleanup
 	stateChanged  chan struct{}
@@ -195,9 +206,10 @@ func newQueuingWriter(real Writer, log logger.Handler, cfg QueueConfig, startWor
 		cfg:          normalized,
 		metrics:      normalized.Metrics,
 		queue:        q,
-		pending:      make(map[queuedKey]*keyState),
-		bigDrops:     make(map[queuedKey]uint64),
-		stateChanged: make(chan struct{}),
+		pending:        make(map[queuedKey]*keyState),
+		bigDrops:       make(map[queuedKey]uint64),
+		stateChanged:   make(chan struct{}),
+		workersStarted: startWorkers,
 	}
 
 	if startWorkers {
@@ -273,6 +285,14 @@ func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.Event
 	}
 
 	if evtype != broker.Delete {
+		if w.workersStarted && !w.downstreamUnhealthy {
+			if err := w.waitForHealthyAddSlotLocked(key); err != nil {
+				return err, false
+			}
+			if _, exists := w.pending[key]; exists || len(w.pending) < w.cfg.QueueSize {
+				return nil, false
+			}
+		}
 		w.dropCount++
 		if w.dropCount == 1 || w.dropCount%defaultDropLogInterval == 0 {
 			w.logWarnf(
@@ -284,6 +304,35 @@ func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.Event
 	}
 
 	return w.waitForDeleteSlotLocked(key), false
+}
+
+func (w *QueuingWriter) waitForHealthyAddSlotLocked(key queuedKey) error {
+	timerC, stopTimer := w.startDeleteWaitTimer(w.cfg.HealthyAddBlockTimeout)
+	defer stopTimer()
+
+	for !w.closed && !w.downstreamUnhealthy && len(w.pending) >= w.cfg.QueueSize {
+		if _, exists := w.pending[key]; exists {
+			return nil
+		}
+		ch := w.stateChanged
+		w.mu.Unlock()
+
+		select {
+		case <-ch:
+			w.mu.Lock()
+		case <-timerC:
+			w.mu.Lock()
+			if w.closed {
+				return ErrQueueClosed()
+			}
+			return nil
+		}
+	}
+
+	if w.closed {
+		return ErrQueueClosed()
+	}
+	return nil
 }
 
 func (w *QueuingWriter) startDeleteWaitTimer(d time.Duration) (<-chan time.Time, func()) {
@@ -526,6 +575,7 @@ func (w *QueuingWriter) finishFailedEvent(key queuedKey, ev *queuedEvent, isDele
 	defer w.mu.Unlock()
 
 	w.inFlight--
+	w.downstreamUnhealthy = true
 	if w.isStoppedLocked() {
 		w.notifyStateChangedLocked()
 		return
@@ -580,6 +630,7 @@ func (w *QueuingWriter) finishSucceededEvent(key queuedKey) bool {
 	defer w.mu.Unlock()
 
 	w.inFlight--
+	w.downstreamUnhealthy = false
 	w.notifyStateChangedLocked()
 
 	if w.isStoppedLocked() {
