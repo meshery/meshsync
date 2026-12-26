@@ -1031,3 +1031,129 @@ func TestParseList_CustomEventCRDNotTreatedAsK8sEvent(t *testing.T) {
 		t.Errorf("Type = %q, want %q", result.Type, testCustomEventType)
 	}
 }
+
+func TestParseList_ClusterRolePreservesRulesAndAggregationRule(t *testing.T) {
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "rbac.authorization.k8s.io/v1",
+		k8sKeyKind:       "ClusterRole",
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName: "view-pods",
+		},
+		"rules": []interface{}{
+			map[string]interface{}{
+				"apiGroups": []interface{}{""},
+				"resources": []interface{}{"pods"},
+				"verbs":     []interface{}{"get", "list"},
+			},
+		},
+		"aggregationRule": map[string]interface{}{
+			"clusterRoleSelectors": []interface{}{
+				map[string]interface{}{"matchLabels": map[string]interface{}{"rbac": "view"}},
+			},
+		},
+	})
+
+	got := unmarshalAdditionalFields(t, ParseList(obj, broker.Add, "cluster-1"))
+	if _, ok := got["rules"]; !ok {
+		t.Errorf("expected rules in AdditionalFields, got %v", got)
+	}
+	if _, ok := got["aggregationRule"]; !ok {
+		t.Errorf("expected aggregationRule in AdditionalFields, got %v", got)
+	}
+}
+
+func TestParseList_ClusterRoleBindingPreservesRoleRefAndSubjects(t *testing.T) {
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "rbac.authorization.k8s.io/v1",
+		k8sKeyKind:       "ClusterRoleBinding",
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName: "bind-view",
+		},
+		"roleRef": map[string]interface{}{
+			"apiGroup": "rbac.authorization.k8s.io",
+			"kind":     "ClusterRole",
+			"name":     "view-pods",
+		},
+		"subjects": []interface{}{
+			map[string]interface{}{
+				"kind":      "ServiceAccount",
+				"name":      "meshsync",
+				"namespace": "meshery",
+			},
+		},
+	})
+
+	got := unmarshalAdditionalFields(t, ParseList(obj, broker.Add, "cluster-1"))
+	if _, ok := got["roleRef"]; !ok {
+		t.Errorf("expected roleRef in AdditionalFields, got %v", got)
+	}
+	if _, ok := got["subjects"]; !ok {
+		t.Errorf("expected subjects in AdditionalFields, got %v", got)
+	}
+}
+
+func TestParseList_StorageClassAndServiceAccountPreserveTopLevelFields(t *testing.T) {
+	sc := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "storage.k8s.io/v1",
+		k8sKeyKind:       "StorageClass",
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName: "fast",
+		},
+		"provisioner":       "kubernetes.io/no-provisioner",
+		"reclaimPolicy":     "Delete",
+		"volumeBindingMode": "WaitForFirstConsumer",
+	})
+	scGot := unmarshalAdditionalFields(t, ParseList(sc, broker.Add, "cluster-1"))
+	if scGot["provisioner"] != "kubernetes.io/no-provisioner" || scGot["reclaimPolicy"] != "Delete" {
+		t.Errorf("unexpected StorageClass AdditionalFields: %v", scGot)
+	}
+
+	sa := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       "ServiceAccount",
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "meshsync",
+			k8sKeyNamespace: "meshery",
+		},
+		"automountServiceAccountToken": false,
+	})
+	saGot := unmarshalAdditionalFields(t, ParseList(sa, broker.Add, "cluster-1"))
+	if val, ok := saGot["automountServiceAccountToken"]; !ok || val != false {
+		t.Errorf("expected automountServiceAccountToken=false, got %v", saGot)
+	}
+}
+
+func TestParseList_StandardResourcesLeaveAdditionalFieldsEmpty(t *testing.T) {
+	cm := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       testConfigMapKind,
+		k8sKeyMetadata:   map[string]interface{}{k8sKeyName: "cm", k8sKeyNamespace: testDefaultNamespace},
+		k8sKeyData:       map[string]interface{}{"k": "v"},
+	})
+	if got := ParseList(cm, broker.Add, "cluster-1").AdditionalFields; got != "" {
+		t.Errorf("expected empty AdditionalFields for ConfigMap, got %q", got)
+	}
+
+	ev := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       eventKind,
+		k8sKeyMetadata:   map[string]interface{}{k8sKeyName: "ev", k8sKeyNamespace: testDefaultNamespace},
+		testKeyReason:    "Started",
+		testKeyCount:     int64(1),
+	})
+	if got := ParseList(ev, broker.Add, "cluster-1").AdditionalFields; got != "" {
+		t.Errorf("expected empty AdditionalFields for Event, got %q", got)
+	}
+}
+
+func unmarshalAdditionalFields(t *testing.T, res KubernetesResource) map[string]interface{} {
+	t.Helper()
+	if res.AdditionalFields == "" {
+		t.Fatalf("expected AdditionalFields to be populated for %s", res.Kind)
+	}
+	var got map[string]interface{}
+	if err := json.Unmarshal([]byte(res.AdditionalFields), &got); err != nil {
+		t.Fatalf("unmarshal AdditionalFields: %v", err)
+	}
+	return got
+}
