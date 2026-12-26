@@ -299,6 +299,9 @@ func ParseList(
 	if objType, ok := object.Object["type"]; ok {
 		result.Type = marshalField(objType)
 	}
+	if additional := extractAdditionalFields(object.Object, isKubernetesEvent(result.APIVersion, result.Kind)); len(additional) > 0 {
+		result.AdditionalFields = marshalField(additional)
+	}
 
 	result.ClusterID = clusterID
 	if processorInstance != nil {
@@ -359,6 +362,56 @@ func extractEventStatusMap(obj map[string]interface{}) map[string]interface{} {
 		}
 	}
 	return statusMap
+}
+
+// knownTopLevelKeys lists top-level Kubernetes object keys already mapped to
+// dedicated fields on KubernetesResource.
+var knownTopLevelKeys = map[string]struct{}{
+	"apiVersion": {},
+	"kind":       {},
+	"metadata":   {},
+	"spec":       {},
+	"status":     {},
+	"immutable":  {},
+	"data":       {},
+	"binaryData": {},
+	"stringData": {},
+	"type":       {},
+}
+
+func extractAdditionalFields(obj map[string]interface{}, isEvent bool) map[string]interface{} {
+	if obj == nil {
+		return nil
+	}
+	var additional map[string]interface{}
+	for key, val := range obj {
+		if val == nil {
+			continue
+		}
+		if _, known := knownTopLevelKeys[key]; known {
+			continue
+		}
+		if isEvent && isEventTopLevelKey(key) {
+			continue
+		}
+		if additional == nil {
+			additional = make(map[string]interface{})
+		}
+		additional[key] = val
+	}
+	return additional
+}
+
+func isEventTopLevelKey(key string) bool {
+	if key == "count" || key == "deprecatedCount" {
+		return true
+	}
+	for _, k := range eventSpecKeys {
+		if k == key {
+			return true
+		}
+	}
+	return false
 }
 
 func IsObject(obj KubernetesResource) bool {
