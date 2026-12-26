@@ -24,6 +24,7 @@ import (
 	"github.com/meshery/meshkit/config/provider"
 	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/logger"
+	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
 	"github.com/meshery/meshsync/internal/infra"
@@ -31,6 +32,7 @@ import (
 	"github.com/meshery/meshsync/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -44,6 +46,7 @@ const (
 	testIstioGroup     = "networking.istio.io"
 	testIstioVSPlural  = "virtualservices"
 	testIstioVSVersion = "v1beta1"
+	testIstioVSList    = "VirtualServiceList"
 	testPromGroup      = "monitoring.coreos.com"
 	testPromPlural     = "prometheuses"
 	testPromVersion    = "v1"
@@ -420,7 +423,7 @@ func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {
 	}
 	scheme := runtime.NewScheme()
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
-		vsGVR: "VirtualServiceList",
+		vsGVR: testIstioVSList,
 	})
 	inf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynClient, 0, "", nil)
 
@@ -843,13 +846,14 @@ func newTier3SnapshotTestHandler(t *testing.T, objects ...runtime.Object) (*Hand
 	}
 	scheme := runtime.NewScheme()
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
-		vsGVR: "VirtualServiceList",
+		vsGVR: testIstioVSList,
 	}, objects...)
 	inf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynClient, 0, "", nil)
 
 	h, _ := newTier3TestHandler(t)
 	h.Log = log
 	h.informer = inf
+	h.kubeClient = &mesherykube.Client{DynamicKubeClient: dynClient}
 	h.tier3Starter = nil
 	h.SetEmitFunc(discovery.EmitFunc(func(_ model.DiscoveredResource, _ broker.EventType, _ config.PipelineConfig) error {
 		return nil
@@ -1074,5 +1078,109 @@ func TestTier3_RegisterStoresWarnsOnInvalidOrEmptyResultData(t *testing.T) {
 	assert.Contains(t, warnings[0], "unexpected result data type")
 	assert.Contains(t, warnings[1], "custom-infra")
 	assert.Contains(t, warnings[1], "empty store map")
+	assert.Empty(t, h.listStoreObjects())
+}
+
+// A Tier-3 pipeline that is stopped and started again (its infra went away and
+// came back, or its scoped config changed) must watch live: an object created
+// after the restart has to reach the store.
+func TestTier3_RestartedPipelineSeesObjectsCreatedAfterRestart(t *testing.T) {
+	vsGVR := schema.GroupVersionResource{Group: testIstioGroup, Version: testIstioVSVersion, Resource: testIstioVSPlural}
+	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		vsGVR: testIstioVSList,
+	}, newTestVirtualService("reviews-vs", "default"))
+	createVS := func(name string) {
+		t.Helper()
+		_, err := dynClient.Resource(vsGVR).Namespace("default").Create(t.Context(), newTestVirtualService(name, "default"), metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+
+	h, crdStores := newTier3SnapshotTestHandler(t)
+	waitForObjects := func(n int, msg string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			return len(h.listStoreObjects()) == n
+		}, testWaitTimeout, 20*time.Millisecond, msg)
+	}
+	h.informer = dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynClient, 0, "", nil)
+	h.kubeClient = &mesherykube.Client{DynamicKubeClient: dynClient}
+	cfg := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
+
+	h.runInfraDetectionAndTier3(cfg, crdStores)
+	waitForObjects(1, "the first pipeline lists the existing object")
+	createVS("details-vs")
+	waitForObjects(2, "the first pipeline sees a new object")
+
+	h.runInfraDetectionAndTier3(cfg, map[string]cache.Store{})
+	assert.Empty(t, h.listStoreObjects())
+	h.runInfraDetectionAndTier3(cfg, crdStores)
+	waitForObjects(2, "the restarted pipeline lists both objects")
+
+	createVS("ratings-vs")
+	waitForObjects(3, "the restarted pipeline sees an object created after the restart")
+}
+
+// newTier3Informer builds a factory of its own only when the Handler has a
+// dynamic client and may restart the pipeline. Otherwise it returns the primary
+// factory, which the run must not shut down.
+func TestTier3_NewTier3InformerOwnsFactoryOnlyWhenRestartable(t *testing.T) {
+	primary := dynamicinformer.NewFilteredDynamicSharedInformerFactory(
+		dynamicfake.NewSimpleDynamicClient(runtime.NewScheme()), 0, "", nil)
+
+	withDynamicClient := &mesherykube.Client{DynamicKubeClient: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())}
+
+	cases := map[string]struct {
+		kubeClient *mesherykube.Client
+		snapshot   *pipeline.Snapshot
+		wantOwned  bool
+	}{
+		"no kube client":      {kubeClient: nil, wantOwned: false},
+		"no dynamic client":   {kubeClient: &mesherykube.Client{}, wantOwned: false},
+		"with dynamic client": {kubeClient: withDynamicClient, wantOwned: true},
+		"one-shot run":        {kubeClient: withDynamicClient, snapshot: newTestSnapshot(), wantOwned: false},
+	}
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			h, _ := newTier3TestHandler(t)
+			h.kubeClient = tc.kubeClient
+			h.Snapshot = tc.snapshot
+
+			inf, owned := h.newTier3Informer(infra.InfraIstio, primary)
+
+			assert.Equal(t, tc.wantOwned, owned)
+			if tc.wantOwned {
+				assert.NotSame(t, primary, inf)
+				inf.Shutdown()
+			} else {
+				assert.Same(t, primary, inf)
+			}
+		})
+	}
+}
+
+// A Tier-3 run whose pipeline fails must return right away, even while its stop
+// channel is still open, instead of holding its goroutine and tier3Wg.
+func TestTier3_FailedPipelineReturnsWithoutWaitingForStop(t *testing.T) {
+	h, _ := newTier3SnapshotTestHandler(t)
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	// A name that is not resource.version.group fails the pipeline's register step.
+	scoped := map[string]config.PipelineConfigs{
+		config.LocalResourceKey: {
+			{Name: "virtualservices", Events: config.DefaultEvents, Tier: config.Tier3},
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.runTier3Pipeline(infra.InfraIstio, scoped, stopCh)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(testWaitTimeout):
+		t.Fatal("runTier3Pipeline did not return after its pipeline failed")
+	}
 	assert.Empty(t, h.listStoreObjects())
 }
