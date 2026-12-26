@@ -142,15 +142,16 @@ type QueuingWriter struct {
 	metrics QueueMetrics
 	queue   workqueue.TypedRateLimitingInterface[queuedKey]
 
-	mu            sync.Mutex
-	pending       map[queuedKey]*keyState
-	inFlight      int
-	seq           uint64
-	dropCount     uint64
-	closed        bool      // admission closed: Write returns ErrQueueClosed
-	forcedStop    bool      // hard stop: workers stop dispatching further writes and retries
-	drainDeadline time.Time // single absolute deadline shared by drain, workers, and cleanup
-	stateChanged  chan struct{}
+	mu             sync.Mutex
+	pending        map[queuedKey]*keyState
+	waitingDeletes map[queuedKey][]uint64
+	inFlight       int
+	seq            uint64
+	dropCount      uint64
+	closed         bool      // admission closed: Write returns ErrQueueClosed
+	forcedStop     bool      // hard stop: workers stop dispatching further writes and retries
+	drainDeadline  time.Time // single absolute deadline shared by drain, workers, and cleanup
+	stateChanged   chan struct{}
 
 	workersWg    sync.WaitGroup
 	shutdownOnce sync.Once
@@ -181,13 +182,14 @@ func newQueuingWriter(real Writer, log logger.Handler, cfg QueueConfig, startWor
 	)
 
 	w := &QueuingWriter{
-		real:         real,
-		log:          log,
-		cfg:          normalized,
-		metrics:      normalized.Metrics,
-		queue:        q,
-		pending:      make(map[queuedKey]*keyState),
-		stateChanged: make(chan struct{}),
+		real:           real,
+		log:            log,
+		cfg:            normalized,
+		metrics:        normalized.Metrics,
+		queue:          q,
+		pending:        make(map[queuedKey]*keyState),
+		waitingDeletes: make(map[queuedKey][]uint64),
+		stateChanged:   make(chan struct{}),
 	}
 
 	if startWorkers {
@@ -240,7 +242,12 @@ func (w *QueuingWriter) Write(
 		return ErrQueueClosed()
 	}
 
-	if err, dropped := w.enforceCapacityLocked(key, evtype); err != nil || dropped {
+	// Assign sequence number before releasing w.mu in waitForDeleteSlotLocked so
+	// a concurrent Add/Update arriving while a Delete waits cannot overtake it.
+	w.seq++
+	seq := w.seq
+
+	if err, dropped := w.enforceCapacityLocked(key, evtype, seq); err != nil || dropped {
 		w.mu.Unlock()
 		if dropped {
 			w.metrics.IncDrops(DropReasonQueueFull)
@@ -248,7 +255,7 @@ func (w *QueuingWriter) Write(
 		return err
 	}
 
-	w.storeAndAddLocked(key, obj, evtype, cfg)
+	w.storeAndAddLocked(key, obj, evtype, cfg, seq)
 	w.mu.Unlock()
 	return nil
 }
@@ -257,7 +264,7 @@ func (w *QueuingWriter) Write(
 // returns (nil, true) when an Add/Update was dropped, (ErrQueueClosed, false)
 // if Shutdown occurred while a Delete was waiting, or (nil, false) when the
 // caller should proceed to enqueue.
-func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.EventType) (error, bool) {
+func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.EventType, seq uint64) (error, bool) {
 	if _, exists := w.pending[key]; exists || len(w.pending) < w.cfg.QueueSize {
 		return nil, false
 	}
@@ -273,7 +280,39 @@ func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.Event
 		return nil, true
 	}
 
-	return w.waitForDeleteSlotLocked(key), false
+	return w.waitForDeleteSlotLocked(key, seq), false
+}
+
+func (w *QueuingWriter) addWaitingDeleteLocked(key queuedKey, seq uint64) {
+	w.waitingDeletes[key] = append(w.waitingDeletes[key], seq)
+}
+
+func (w *QueuingWriter) removeWaitingDeleteLocked(key queuedKey, seq uint64, wakePending bool) {
+	seqs := w.waitingDeletes[key]
+	for i, s := range seqs {
+		if s == seq {
+			seqs = slices.Delete(seqs, i, i+1)
+			break
+		}
+	}
+	if len(seqs) == 0 {
+		delete(w.waitingDeletes, key)
+	} else {
+		w.waitingDeletes[key] = seqs
+	}
+	if wakePending {
+		if st := w.pending[key]; st != nil && (st.retryAfter.IsZero() || !time.Now().Before(st.retryAfter)) {
+			w.queue.Add(key)
+		}
+	}
+}
+
+func (w *QueuingWriter) minWaitingDeleteSeqLocked(key queuedKey) (uint64, bool) {
+	seqs := w.waitingDeletes[key]
+	if len(seqs) == 0 {
+		return 0, false
+	}
+	return slices.Min(seqs), true
 }
 
 func (w *QueuingWriter) startDeleteWaitTimer(d time.Duration) (<-chan time.Time, func()) {
@@ -285,15 +324,19 @@ func (w *QueuingWriter) startDeleteWaitTimer(d time.Duration) (<-chan time.Time,
 }
 
 // waitForDeleteSlotLocked waits up to DeleteBlockTimeout for queue capacity to
-// open while w.mu is released across the select. On timeout it rechecks whether
-// the key became pending before logging a warning and returning nil so the
-// Delete is still enqueued rather than dropped.
-func (w *QueuingWriter) waitForDeleteSlotLocked(key queuedKey) error {
+// open while w.mu is released across the select. Its pre-assigned seq is held
+// in w.waitingDeletes so later upserts for the same key cannot dispatch before
+// this Delete is enqueued. On timeout it rechecks whether the key became
+// pending before logging a warning and returning nil so the Delete is still
+// enqueued rather than dropped.
+func (w *QueuingWriter) waitForDeleteSlotLocked(key queuedKey, seq uint64) error {
+	w.addWaitingDeleteLocked(key, seq)
 	timerC, stopTimer := w.startDeleteWaitTimer(w.cfg.DeleteBlockTimeout)
 	defer stopTimer()
 
 	for !w.closed && len(w.pending) >= w.cfg.QueueSize {
 		if _, exists := w.pending[key]; exists {
+			w.removeWaitingDeleteLocked(key, seq, false)
 			return nil
 		}
 		ch := w.stateChanged
@@ -305,22 +348,27 @@ func (w *QueuingWriter) waitForDeleteSlotLocked(key queuedKey) error {
 		case <-timerC:
 			w.mu.Lock()
 			if w.closed {
+				w.removeWaitingDeleteLocked(key, seq, true)
 				return ErrQueueClosed()
 			}
 			if _, exists := w.pending[key]; exists || len(w.pending) < w.cfg.QueueSize {
+				w.removeWaitingDeleteLocked(key, seq, false)
 				return nil
 			}
 			w.logWarnf(
 				"meshsync: output work queue still full after %s while waiting to enqueue DELETE for %s/%s (%s); accepting delete anyway",
 				w.cfg.DeleteBlockTimeout, key.namespace, key.name, key.kind,
 			)
+			w.removeWaitingDeleteLocked(key, seq, false)
 			return nil
 		}
 	}
 
 	if w.closed {
+		w.removeWaitingDeleteLocked(key, seq, true)
 		return ErrQueueClosed()
 	}
+	w.removeWaitingDeleteLocked(key, seq, false)
 	return nil
 }
 
@@ -329,13 +377,13 @@ func (w *QueuingWriter) storeAndAddLocked(
 	obj model.KubernetesResource,
 	evtype broker.EventType,
 	cfg config.PipelineConfig,
+	seq uint64,
 ) {
-	w.seq++
 	ev := &queuedEvent{
 		obj:    obj,
 		evtype: evtype,
 		config: cfg,
-		seq:    w.seq,
+		seq:    seq,
 	}
 
 	st := w.pending[key]
@@ -347,7 +395,9 @@ func (w *QueuingWriter) storeAndAddLocked(
 	}
 
 	if evtype == broker.Delete {
-		st.pendingDeletes = append(st.pendingDeletes, ev)
+		// Insert in ascending seq order because a parked Delete can finish
+		// waiting after a newer same-key Delete was already enqueued.
+		insertDeleteBySeq(st, ev)
 	} else {
 		st.latestUpsert = ev
 	}
@@ -436,7 +486,8 @@ func (w *QueuingWriter) popNextEvent(key queuedKey) (*queuedEvent, bool, bool) {
 		st.retryAfter = time.Time{}
 	}
 
-	ev, isDelete := takeEarliestEvent(st)
+	minWaitSeq, hasWait := w.minWaitingDeleteSeqLocked(key)
+	ev, isDelete := takeEarliestEvent(st, minWaitSeq, hasWait)
 	if st.empty() {
 		delete(w.pending, key)
 		w.notifyStateChangedLocked()
@@ -449,13 +500,19 @@ func (w *QueuingWriter) popNextEvent(key queuedKey) (*queuedEvent, bool, bool) {
 	return ev, isDelete, false
 }
 
-func takeEarliestEvent(st *keyState) (*queuedEvent, bool) {
+func takeEarliestEvent(st *keyState, minWaitSeq uint64, hasWait bool) (*queuedEvent, bool) {
 	if len(st.pendingDeletes) > 0 && (st.latestUpsert == nil || st.pendingDeletes[0].seq < st.latestUpsert.seq) {
+		if hasWait && minWaitSeq < st.pendingDeletes[0].seq {
+			return nil, false
+		}
 		ev := st.pendingDeletes[0]
 		st.pendingDeletes = st.pendingDeletes[1:]
 		return ev, true
 	}
 	if st.latestUpsert != nil {
+		if hasWait && minWaitSeq < st.latestUpsert.seq {
+			return nil, false
+		}
 		ev := st.latestUpsert
 		st.latestUpsert = nil
 		return ev, false
