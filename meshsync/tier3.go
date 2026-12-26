@@ -157,7 +157,14 @@ func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig
 		return
 	}
 
-	h.reconcileTier3Managers(desired, pipelineConfigs)
+	h.reconcileTier3Managers(desired, pipelineConfigs, h.blackListSnapshot())
+}
+
+func (h *Handler) blackListSnapshot() []string {
+	h.configMu.Lock()
+	blackList := slices.Clone(h.BlackList)
+	h.configMu.Unlock()
+	return blackList
 }
 
 type delegatedBrokerEvent struct {
@@ -282,7 +289,7 @@ func equalDetectedInfra(a, b infra.DetectedInfra) bool {
 		slices.Equal(a.MatchedLabelPairs, b.MatchedLabelPairs)
 }
 
-func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra, pipelineConfigs map[string]config.PipelineConfigs) {
+func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra, pipelineConfigs map[string]config.PipelineConfigs, blackList []string) {
 	h.tier3Mu.Lock()
 	if h.tier3Managers == nil {
 		h.tier3Managers = make(map[string]*tier3Pipeline)
@@ -298,7 +305,7 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 	}
 
 	for name, d := range desired {
-		scoped := scopedTier3Configs(d, pipelineConfigs)
+		scoped := scopedTier3Configs(d, pipelineConfigs, blackList)
 		nextEntries := normalizeScopedEntries(scoped)
 		if mgr, running := h.tier3Managers[name]; running {
 			if equalPipelineConfigs(mgr.entries, nextEntries) {
@@ -372,9 +379,10 @@ func equalPipelineConfigs(a, b config.PipelineConfigs) bool {
 // d.Tier3ResourceKey when present and otherwise derives default Tier-3 entries
 // from d.MatchedCRDs so standard startup and reload paths (which populate only
 // "global" and "local") work out of the box. Any resource already registered in
-// the primary global or local pipeline is skipped to avoid attaching duplicate
-// event handlers to the same shared informer.
-func scopedTier3Configs(d infra.DetectedInfra, all map[string]config.PipelineConfigs) map[string]config.PipelineConfigs {
+// the primary global or local pipeline, or named in blackList, is skipped to
+// avoid attaching duplicate event handlers to the same shared informer or
+// watching a blacklisted CRD.
+func scopedTier3Configs(d infra.DetectedInfra, all map[string]config.PipelineConfigs, blackList []string) map[string]config.PipelineConfigs {
 	var raw config.PipelineConfigs
 	if d.Tier3ResourceKey != "" && len(all) > 0 && len(all[d.Tier3ResourceKey]) > 0 {
 		raw = slices.Clone(all[d.Tier3ResourceKey])
@@ -394,7 +402,7 @@ func scopedTier3Configs(d infra.DetectedInfra, all map[string]config.PipelineCon
 	local := all[config.LocalResourceKey]
 	entries := make(config.PipelineConfigs, 0, len(raw))
 	for _, entry := range raw {
-		if global.Contains(entry.Name) || local.Contains(entry.Name) {
+		if global.Contains(entry.Name) || local.Contains(entry.Name) || isBlacklisted(blackList, entry.Name) {
 			continue
 		}
 		entries = append(entries, entry)

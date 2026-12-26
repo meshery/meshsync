@@ -43,6 +43,7 @@ const (
 	testWaitTimeout    = 2 * time.Second
 	testIstioGroup     = "networking.istio.io"
 	testIstioVSPlural  = "virtualservices"
+	testIstioGWPlural  = "gateways"
 	testIstioVSVersion = "v1beta1"
 	testPromGroup      = "monitoring.coreos.com"
 	testPromPlural     = "prometheuses"
@@ -409,7 +410,7 @@ func TestTier3_DerivesEntriesWhenOnlyGlobalLocalConfigured(t *testing.T) {
 		Tier3ResourceKey: infra.InfraIstio,
 	}, map[string]config.PipelineConfigs{
 		config.GlobalResourceKey: {{Name: testIstioVSName, PublishTo: config.DefaultPublishingSubject, Events: config.DefaultEvents}},
-	}))
+	}, nil))
 }
 
 func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {
@@ -438,7 +439,7 @@ func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {
 		Name:             infra.InfraIstio,
 		MatchedCRDs:      []string{testIstioVSName},
 		Tier3ResourceKey: infra.InfraIstio,
-	}, prodConfigs)
+	}, prodConfigs, nil)
 	require.Contains(t, scoped, config.LocalResourceKey)
 
 	stopCh := make(chan struct{})
@@ -653,6 +654,165 @@ func TestTier3_ResyncShutsDownTier3BeforeInformerUpdate(t *testing.T) {
 	assert.False(t, h.restartDiscovery(nil))
 	assert.True(t, updaterSawStopped, "expected Tier-3 stopCh to close before UpdateInformer")
 	assert.True(t, updaterSawEmptyManagers, "expected tier3Managers to be cleared before UpdateInformer")
+}
+
+func TestTier3_RespectsBlackListAtStartup(t *testing.T) {
+	cfgHandler, err := provider.NewInMem(provider.Options{})
+	require.NoError(t, err)
+	require.NoError(t, cfgHandler.SetObject(config.ResourcesKey, map[string]config.PipelineConfigs{
+		config.GlobalResourceKey: {},
+		config.LocalResourceKey:  {},
+	}))
+
+	discoveryCfg := &config.DiscoveryConfig{
+		Mode:         config.DiscoveryModeTiered,
+		EnabledInfra: []string{infra.InfraIstio},
+	}
+	stores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+			struct{ group, plural, version string }{testIstioGroup, testIstioGWPlural, testIstioVSVersion},
+		),
+	}
+
+	t.Run("all CRDs blacklisted before first run", func(t *testing.T) {
+		rec := newTier3TestRecorder()
+		h := &Handler{
+			Config:        cfgHandler,
+			BlackList:     []string{testIstioVSName, testIstioGWName},
+			tier3Managers: make(map[string]*tier3Pipeline),
+			tier3Starter:  rec.start,
+		}
+		t.Cleanup(h.ShutdownTier3Pipelines)
+
+		h.runInfraDetectionAndTier3(discoveryCfg, stores)
+
+		h.tier3Mu.Lock()
+		assert.Empty(t, h.tier3Managers)
+		h.tier3Mu.Unlock()
+		assert.Empty(t, rec.events)
+	})
+
+	t.Run("partial blacklist before first run", func(t *testing.T) {
+		rec := newTier3TestRecorder()
+		h := &Handler{
+			Config:        cfgHandler,
+			BlackList:     []string{" " + testIstioVSName + " "},
+			tier3Managers: make(map[string]*tier3Pipeline),
+			tier3Starter:  rec.start,
+		}
+		t.Cleanup(h.ShutdownTier3Pipelines)
+
+		h.runInfraDetectionAndTier3(discoveryCfg, stores)
+		rec.waitStarted(t, infra.InfraIstio)
+
+		rec.mu.Lock()
+		entries := rec.configs[infra.InfraIstio][config.LocalResourceKey]
+		rec.mu.Unlock()
+		require.Len(t, entries, 1)
+		assert.Equal(t, testIstioGWName, entries[0].Name)
+	})
+}
+
+func TestTier3_RespectsBlackList(t *testing.T) {
+	// Explicit Tier-3 entries respect the blacklist as well as derived CRD entries.
+	explicitScoped := scopedTier3Configs(infra.DetectedInfra{
+		Name:             infra.InfraIstio,
+		MatchedCRDs:      []string{testIstioVSName, testIstioGWName},
+		Tier3ResourceKey: infra.InfraIstio,
+	}, map[string]config.PipelineConfigs{
+		infra.InfraIstio: {
+			{Name: testIstioVSName, PublishTo: config.DefaultPublishingSubject, Events: config.DefaultEvents, Tier: config.Tier3},
+			{Name: testIstioGWName, PublishTo: config.DefaultPublishingSubject, Events: config.DefaultEvents, Tier: config.Tier3},
+		},
+	}, []string{testIstioVSName})
+	require.Len(t, explicitScoped[config.LocalResourceKey], 1)
+	assert.Equal(t, testIstioGWName, explicitScoped[config.LocalResourceKey][0].Name)
+
+	assert.Nil(t, scopedTier3Configs(infra.DetectedInfra{
+		Name:             infra.InfraIstio,
+		MatchedCRDs:      []string{testIstioVSName},
+		Tier3ResourceKey: infra.InfraIstio,
+	}, map[string]config.PipelineConfigs{}, []string{testIstioVSName}))
+
+	cfgHandler, err := provider.NewInMem(provider.Options{})
+	require.NoError(t, err)
+	require.NoError(t, cfgHandler.SetObject(config.ResourcesKey, map[string]config.PipelineConfigs{
+		config.GlobalResourceKey: {},
+		config.LocalResourceKey:  {},
+	}))
+
+	rec := newTier3TestRecorder()
+	h := &Handler{
+		Config:        cfgHandler,
+		tier3Managers: make(map[string]*tier3Pipeline),
+		tier3Starter:  rec.start,
+	}
+	t.Cleanup(h.ShutdownTier3Pipelines)
+
+	discoveryCfg := &config.DiscoveryConfig{
+		Mode:         config.DiscoveryModeTiered,
+		EnabledInfra: []string{infra.InfraIstio},
+	}
+	stores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+			struct{ group, plural, version string }{testIstioGroup, testIstioGWPlural, testIstioVSVersion},
+		),
+	}
+
+	// Start with both Istio CRDs active.
+	h.runInfraDetectionAndTier3(discoveryCfg, stores)
+	rec.waitStarted(t, infra.InfraIstio)
+
+	rec.mu.Lock()
+	unfilteredEntries := rec.configs[infra.InfraIstio][config.LocalResourceKey]
+	rec.mu.Unlock()
+	require.Len(t, unfilteredEntries, 2)
+
+	h.tier3Mu.Lock()
+	firstMgr := h.tier3Managers[infra.InfraIstio]
+	h.tier3Mu.Unlock()
+	require.NotNil(t, firstMgr)
+
+	// Blacklisting one CRD restarts the manager scoped to the remaining CRD only.
+	h.configMu.Lock()
+	h.BlackList = []string{testIstioVSName}
+	h.configMu.Unlock()
+
+	h.runInfraDetectionAndTier3(discoveryCfg, stores)
+	rec.waitStarted(t, infra.InfraIstio)
+
+	select {
+	case <-firstMgr.stopCh:
+	default:
+		t.Fatal("expected previous Tier-3 manager stopCh to close after partial blacklist update")
+	}
+
+	h.tier3Mu.Lock()
+	secondMgr := h.tier3Managers[infra.InfraIstio]
+	h.tier3Mu.Unlock()
+	require.NotNil(t, secondMgr)
+	assert.NotSame(t, firstMgr, secondMgr)
+
+	rec.mu.Lock()
+	partialEntries := rec.configs[infra.InfraIstio][config.LocalResourceKey]
+	rec.mu.Unlock()
+	require.Len(t, partialEntries, 1)
+	assert.Equal(t, testIstioGWName, partialEntries[0].Name)
+
+	// Adding the remaining CRD to BlackList stops the running Tier-3 pipeline
+	// without starting a replacement.
+	h.configMu.Lock()
+	h.BlackList = []string{testIstioVSName, testIstioGWName}
+	h.configMu.Unlock()
+
+	h.runInfraDetectionAndTier3(discoveryCfg, stores)
+	rec.waitStopped(t, infra.InfraIstio)
+
+	h.tier3Mu.Lock()
+	assert.Empty(t, h.tier3Managers)
+	h.tier3Mu.Unlock()
 }
 
 type publishedBrokerMsg struct {
