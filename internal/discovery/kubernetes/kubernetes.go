@@ -6,6 +6,7 @@ package kubernetes
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/meshery/meshkit/broker"
@@ -102,6 +103,9 @@ func (d *Discoverer) Platform() string {
 // lookup is logged by meshsync.New and leaves it empty; an absent typed client
 // also leaves it empty.
 func (d *Discoverer) ScopeID(_ context.Context) (string, error) {
+	if d == nil || d.handler == nil {
+		return "", nil
+	}
 	return d.handler.ClusterID(), nil
 }
 
@@ -122,6 +126,9 @@ func (d *Discoverer) Discover(_ context.Context, _ discovery.EmitFunc) error {
 // first. Watch never closes the pool's Stop channel, so its owner can still
 // close it without a double close. ctx is not used.
 func (d *Discoverer) Watch(_ context.Context, stopCh <-chan struct{}, emit discovery.EmitFunc) error {
+	if d == nil || d.handler == nil {
+		return discovery.ErrBuildDiscoverer(model.PlatformKubernetes, errors.New("kubernetes discoverer handler is nil"))
+	}
 	d.handler.SetEmitFunc(emit)
 	// Register stopCh before any Handler goroutine starts, so every loop sees
 	// the combined stop signal.
@@ -163,6 +170,9 @@ func (d *Discoverer) Watch(_ context.Context, stopCh <-chan struct{}, emit disco
 // Informer teardown remains driven by closing stopCh in Handler.Run so Shutdown
 // never contends on the Handler's lifecycle lock. Safe to call repeatedly.
 func (d *Discoverer) Shutdown() {
+	if d == nil {
+		return
+	}
 	d.listenerMu.Lock()
 	d.shutdownCalled = true
 	done := d.listenerDone

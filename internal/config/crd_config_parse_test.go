@@ -17,6 +17,7 @@ const (
 	testWhitelistKey       = "whitelist"
 	testBlacklistKey       = "blacklist"
 	testSpecKey            = "spec"
+	testDataKey            = "data"
 	testNamespacesPipeline = "namespaces.v1."
 	testPodsPipeline       = "pods.v1."
 )
@@ -30,7 +31,7 @@ func meshsyncCR(whitelist, blacklist string) *unstructured.Unstructured {
 		"metadata":   map[string]interface{}{"name": "meshery-meshsync", "namespace": "meshery"},
 		"spec": map[string]interface{}{
 			testWatchListKey: map[string]interface{}{
-				"data": map[string]interface{}{
+				testDataKey: map[string]interface{}{
 					testWhitelistKey: whitelist,
 					testBlacklistKey: blacklist,
 				},
@@ -167,6 +168,56 @@ func TestParseMeshsyncCR_DefaultFallbackWhenWatchListAbsentOrEmpty(t *testing.T)
 			assert.Equal(t, wantNames, gotNames)
 		})
 	}
+}
+
+// TestParseMeshsyncCR_PreservesTierConfigWithBlankLists verifies that a
+// MeshSync CR carrying only tier-config (with blank/omitted whitelist and
+// blacklist) falls back to LocalMeshsyncConfig for pipelines without discarding
+// Discovery.
+func TestParseMeshsyncCR_PreservesTierConfigWithBlankLists(t *testing.T) {
+	cr := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "meshery.io/v1alpha1",
+		"kind":       "MeshSync",
+		"metadata":   map[string]interface{}{"name": "meshery-meshsync", "namespace": "meshery"},
+		testSpecKey: map[string]interface{}{
+			testWatchListKey: map[string]interface{}{
+				testDataKey: map[string]interface{}{
+					TierConfigKey: `{"mode":"tiered","disabledInfra":["istio"]}`,
+				},
+			},
+		},
+	}}
+
+	cfg, err := ParseMeshsyncCR(cr)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Discovery)
+	assert.Equal(t, DiscoveryModeTiered, cfg.Discovery.Mode)
+	assert.Equal(t, []string{"istio"}, cfg.Discovery.DisabledInfra)
+	assert.NotEmpty(t, cfg.Pipelines)
+}
+
+func TestParseMeshsyncCR_MalformedTierConfigWithBlankListsIsNonFatal(t *testing.T) {
+	var reported []error
+	prev := tierConfigErrorReporter
+	tierConfigErrorReporter = func(err error) { reported = append(reported, err) }
+	t.Cleanup(func() { tierConfigErrorReporter = prev })
+
+	cr := &unstructured.Unstructured{Object: map[string]interface{}{
+		testSpecKey: map[string]interface{}{
+			testWatchListKey: map[string]interface{}{
+				testDataKey: map[string]interface{}{
+					TierConfigKey: `{"mode":"bogus"}`,
+				},
+			},
+		},
+	}}
+
+	cfg, err := ParseMeshsyncCR(cr)
+	require.NoError(t, err)
+	assert.Nil(t, cfg.Discovery)
+	assert.NotEmpty(t, cfg.Pipelines)
+	require.Len(t, reported, 1)
+	assert.Equal(t, ErrInvalidTierConfigCode, meshkiterrors.GetCode(reported[0]))
 }
 
 // TestParseMeshsyncCR_ErrorDetailsAndNoDoubleWrap verifies that malformed or

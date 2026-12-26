@@ -71,13 +71,13 @@ func (h *Handler) clearTier3Stores() {
 // when running in legacy whitelist/blacklist mode.
 func (h *Handler) loadDiscoveryConfig() *config.DiscoveryConfig {
 	h.configMu.Lock()
-	var watchListCfg *config.DiscoveryConfig
-	if h.watchList != nil {
-		watchListCfg = h.watchList.Discovery
-	}
-	h.configMu.Unlock()
-	if watchListCfg != nil {
-		return watchListCfg
+	defer h.configMu.Unlock()
+	return h.loadDiscoveryConfigLocked()
+}
+
+func (h *Handler) loadDiscoveryConfigLocked() *config.DiscoveryConfig {
+	if h.watchList != nil && h.watchList.Discovery != nil {
+		return h.watchList.Discovery
 	}
 	if h.Config == nil {
 		return nil
@@ -90,6 +90,30 @@ func (h *Handler) loadDiscoveryConfig() *config.DiscoveryConfig {
 		return nil
 	}
 	return &stored
+}
+
+func isBlacklisted(blackList []string, name string) bool {
+	return slices.ContainsFunc(blackList, func(entry string) bool {
+		return strings.TrimSpace(entry) == name
+	})
+}
+
+// isTier3ManagedCRD reports whether name belongs to any infrastructure
+// signature's IndicatorCRDs while DiscoveryModeTiered is active. When true,
+// WatchCRDs and applyWatchList leave the CRD out of Tier-1 global pipelines so
+// Tier-3 gating (enabledInfra/disabledInfra) controls whether it is watched.
+func (h *Handler) isTier3ManagedCRD(discoveryCfg *config.DiscoveryConfig, name string) bool {
+	if discoveryCfg == nil || discoveryCfg.Mode != config.DiscoveryModeTiered {
+		return false
+	}
+	for _, sig := range h.infraSignatures() {
+		if slices.ContainsFunc(sig.IndicatorCRDs, func(crd string) bool {
+			return strings.TrimSpace(crd) == name
+		}) {
+			return true
+		}
+	}
+	return false
 }
 
 func (h *Handler) infraSignatures() []infra.InfraSignature {

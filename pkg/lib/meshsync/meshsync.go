@@ -543,8 +543,11 @@ func determineUseCRDFlag(
 	// theoretically CRD could be present even in file output mode.
 	// hence check if CRD are present in the cluster,
 	// and only skip them if it is not present.
-	crd, errGetMeshsyncCRD := config.GetMeshsyncCRD(kubeClient.DynamicKubeClient)
-	useCRDFlag := crd != nil && errGetMeshsyncCRD == nil
+	useCRDFlag := false
+	if kubeClient != nil {
+		crd, errGetMeshsyncCRD := config.GetMeshsyncCRD(kubeClient.DynamicKubeClient)
+		useCRDFlag = crd != nil && errGetMeshsyncCRD == nil
+	}
 	if useCRDFlag {
 		logDebugf(
 			log,
@@ -565,6 +568,9 @@ func determineUseCRDFlag(
 func getMeshsyncCRDConfigs(useCRDFlag bool, kubeClient *mesherykube.Client) (*config.MeshsyncConfig, error) {
 	if useCRDFlag {
 		// get configs from meshsync crd if available
+		if kubeClient == nil {
+			return config.GetMeshsyncCRDConfigs(nil)
+		}
 		return config.GetMeshsyncCRDConfigs(kubeClient.DynamicKubeClient)
 	}
 	// get configs from local variable

@@ -472,3 +472,73 @@ func TestUpdatePipelineConfigPreservesWhitelistEvents(t *testing.T) {
 		"widgets.v1.example.com": config.DefaultEvents,
 	})
 }
+
+func TestWatchCRDsAndApplyWatchList_RespectTier3GatingAndTrimmedBlacklist(t *testing.T) {
+	const (
+		vsPipeline     = "virtualservices.v1beta1.networking.istio.io"
+		customGroup    = "example.test"
+		customPlural   = "customitems"
+		customPipeline = customPlural + ".v1." + customGroup
+	)
+	vsGVR := &schema.GroupVersionResource{Group: "networking.istio.io", Version: "v1beta1", Resource: "virtualservices"}
+	customGVR := &schema.GroupVersionResource{Group: customGroup, Version: "v1", Resource: customPlural}
+
+	h := newWatchListTestHandler(t, &config.MeshsyncConfig{
+		BlackList: []string{"  " + customPipeline + "  "},
+		Discovery: &config.DiscoveryConfig{
+			Mode:          config.DiscoveryModeTiered,
+			DisabledInfra: []string{"istio"},
+		},
+		Pipelines: map[string]config.PipelineConfigs{
+			config.LocalResourceKey: {{Name: testPodsPipeline, Events: config.DefaultEvents}},
+		},
+	})
+
+	// Both a Tier-3-managed CRD and a whitespace-padded blacklisted CRD must
+	// be remembered in knownCRDs without being promoted to Tier-1 global.
+	for _, gvr := range []*schema.GroupVersionResource{vsGVR, customGVR} {
+		changed, err := h.updatePipelineConfig(watch.Added, gvr)
+		if err != nil {
+			t.Fatalf("updatePipelineConfig(Added, %s) error = %v", gvr.Resource, err)
+		}
+		if changed {
+			t.Fatalf("expected %s to be skipped from Tier-1 global pipelines", gvr.Resource)
+		}
+	}
+	if got := globalPipelines(t, h); len(got) != 0 {
+		t.Fatalf("global pipelines = %+v, want empty", got)
+	}
+
+	// Reloading to whitelist-blacklist mode with an untrimmed blacklist cleared
+	// must promote the remembered CRDs back into Tier-1 global.
+	reloaded := &config.MeshsyncConfig{
+		Discovery: &config.DiscoveryConfig{Mode: config.DiscoveryModeWhitelistBlacklist},
+		Pipelines: map[string]config.PipelineConfigs{
+			config.LocalResourceKey: {{Name: testPodsPipeline, Events: config.DefaultEvents}},
+		},
+	}
+	changed, err := h.applyWatchList(reloaded)
+	if err != nil || !changed {
+		t.Fatalf("applyWatchList(whitelist-blacklist): changed=%v err=%v, want true, nil", changed, err)
+	}
+	assertGlobalPipelineEvents(t, globalPipelines(t, h), map[string][]string{
+		vsPipeline:     config.DefaultEvents,
+		customPipeline: config.DefaultEvents,
+	})
+
+	// Reloading back to tiered mode with padded blacklist must keep both out of global.
+	tieredAgain := &config.MeshsyncConfig{
+		BlackList: []string{" " + customPipeline + " "},
+		Discovery: &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered},
+		Pipelines: map[string]config.PipelineConfigs{
+			config.LocalResourceKey: {{Name: testPodsPipeline, Events: config.DefaultEvents}},
+		},
+	}
+	changed, err = h.applyWatchList(tieredAgain)
+	if err != nil || !changed {
+		t.Fatalf("applyWatchList(tiered): changed=%v err=%v, want true, nil", changed, err)
+	}
+	if got := globalPipelines(t, h); len(got) != 0 {
+		t.Fatalf("global pipelines after tiered reload = %+v, want empty", got)
+	}
+}

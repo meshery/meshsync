@@ -156,15 +156,19 @@ func New(
 // ClusterID returns the identity of the cluster this Handler discovers, as
 // derived by MeshKit's Kubernetes client when the Handler was built.
 func (h *Handler) ClusterID() string {
+	if h == nil {
+		return ""
+	}
 	return h.clusterID
 }
 
 // SetEmitFunc replaces the function every discovered resource is handed to.
-// It must be called before Run; a nil emit is ignored.
+// It must be called before Run; a nil handler or nil emit is ignored.
 func (h *Handler) SetEmitFunc(emit discovery.EmitFunc) {
-	if emit != nil {
-		h.emit = emit
+	if h == nil || emit == nil {
+		return
 	}
+	h.emit = emit
 }
 
 func GetDynamicInformer(config config.Handler, dynamicKubeClient dynamic.Interface, listOptionsFunc func(*v1.ListOptions)) dynamicinformer.DynamicSharedInformerFactory {

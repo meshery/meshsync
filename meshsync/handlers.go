@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"reflect"
-	"slices"
 	"strings"
 	"time"
 
@@ -961,8 +960,9 @@ func (h *Handler) applyCRDToPipelinesLocked(
 		// duplicate pipeline configs - which in turn register duplicate informer
 		// event handlers and double-publish every resource. Only register (and
 		// resync for) resources we are not already watching. A CRD named in the
-		// watch-list blacklist is never registered.
-		if pipelines.Contains(name) || slices.Contains(h.BlackList, name) {
+		// watch-list blacklist or managed by Tier-3 in tiered mode is not
+		// registered in Tier-1 global pipelines.
+		if pipelines.Contains(name) || isBlacklisted(h.BlackList, name) || h.isTier3ManagedCRD(h.loadDiscoveryConfigLocked(), name) {
 			return pipelines, false
 		}
 		return pipelines.Add(crdPipelineConfigFor(h.watchList, name)), true
