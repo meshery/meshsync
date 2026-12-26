@@ -7,6 +7,7 @@ import (
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
 	"k8s.io/client-go/dynamic/dynamicinformer"
+	"k8s.io/client-go/tools/cache"
 )
 
 var Name = internalconfig.PipelineNameKey
@@ -15,7 +16,16 @@ var Name = internalconfig.PipelineNameKey
 type Option func(*options)
 
 type options struct {
-	snapshot *Snapshot
+	snapshot  *Snapshot
+	onStarted func(map[string]cache.Store)
+}
+
+// WithOnStarted makes the pipeline hand the informer stores to f once their
+// informers are started, before it waits for the caches to sync.
+func WithOnStarted(f func(map[string]cache.Store)) Option {
+	return func(o *options) {
+		o.onStarted = f
+	}
 }
 
 // WithSnapshot makes the pipeline report to snapshot and wait on its deadline,
@@ -54,6 +64,7 @@ func New(
 	}
 	startStep := newStartInformersStep(stopChan, log, informer)
 	startStep.snapshot = o.snapshot
+	startStep.onStarted = o.onStarted
 	strtInfmrs.AddStep(startStep)
 
 	clusterPipeline := &Pipeline{Name: Name}

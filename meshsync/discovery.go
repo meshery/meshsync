@@ -129,7 +129,7 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	emit := h.prepareRunEmit()
 	h.logDebugf("Pipeline started")
 	pipelineConfigs = h.Snapshot.Admit(pipelineConfigs, h.outputFiltration.ResourceSet)
-	pl := pipeline.New(h.Log, inf, emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot))
+	pl := pipeline.New(h.Log, inf, emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot), pipeline.WithOnStarted(h.setStores))
 	result := pl.Run()
 	if result == nil {
 		h.drainCurrentQueue()

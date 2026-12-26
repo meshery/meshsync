@@ -42,7 +42,7 @@ func (p *tier3Pipeline) stop() {
 	})
 }
 
-// setTier3Stores saves synced Tier-3 informer stores for infraName under storesMu (keep lock order tier3Mu --> storesMu)
+// setTier3Stores saves Tier-3 informer stores for infraName under storesMu (keep lock order tier3Mu --> storesMu)
 func (h *Handler) setTier3Stores(infraName string, stores map[string]cache.Store) {
 	h.storesMu.Lock()
 	defer h.storesMu.Unlock()
@@ -423,7 +423,10 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 
 	h.logDebugf("Starting Tier-3 pipeline for %q", name)
 	pipelineConfigs = h.Snapshot.Admit(pipelineConfigs, h.outputFiltration.ResourceSet)
-	pl := pipeline.New(h.Log, inf, h.activeEmit(), pipelineConfigs, stopCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot))
+	onStarted := func(stores map[string]cache.Store) {
+		h.registerTier3Stores(name, &pipeline.Result{Data: stores}, stopCh)
+	}
+	pl := pipeline.New(h.Log, inf, h.activeEmit(), pipelineConfigs, stopCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot), pipeline.WithOnStarted(onStarted))
 	result := pl.Run()
 	if result == nil {
 		h.failDiscovery(ErrNewPipeline(ErrNilPipelineResult()))

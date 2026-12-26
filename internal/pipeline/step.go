@@ -107,11 +107,12 @@ func (ri *RegisterInformer) Cancel() error {
 const cacheSyncTimeout = 2 * time.Minute
 
 type StartInformers struct {
-	stopChan chan struct{}
-	informer dynamicinformer.DynamicSharedInformerFactory
-	log      logger.Handler
-	timeout  time.Duration
-	snapshot *Snapshot // nil unless this is a one-shot run
+	stopChan  chan struct{}
+	informer  dynamicinformer.DynamicSharedInformerFactory
+	log       logger.Handler
+	timeout   time.Duration
+	snapshot  *Snapshot // nil unless this is a one-shot run
+	onStarted func(map[string]cache.Store)
 }
 
 func newStartInformersStep(stopChan chan struct{}, log logger.Handler, informer dynamicinformer.DynamicSharedInformerFactory) *StartInformers {
@@ -130,6 +131,8 @@ func newStartInformersStep(stopChan chan struct{}, log logger.Handler, informer 
 // proceeds against unprimed caches and reports an empty or partial cluster
 // snapshot. WaitForCacheSync unblocks once every started informer has synced,
 // early if stopChan is closed (shutdown or resync), or once the timeout is over.
+// onStarted gets the stores before that wait, so one cache that can't sync does
+// not hold back the others.
 //
 // A one-shot run waits for the event handlers too, on the snapshot's deadline
 // instead of this step's timeout.
@@ -142,6 +145,14 @@ func (si *StartInformers) Exec(request *Request) *Result {
 	}
 
 	si.informer.Start(si.stopChan)
+	// No data means that no informer was registered, so there is nothing to hand over.
+	if si.onStarted != nil && request != nil && request.Data != nil {
+		if stores, ok := request.Data.(map[string]cache.Store); ok {
+			si.onStarted(stores)
+		} else if si.log != nil {
+			si.log.Warnf("unexpected pipeline request data type %T (expected map[string]cache.Store); informer stores not handed over before the cache sync", request.Data)
+		}
+	}
 
 	if si.snapshot != nil {
 		si.snapshot.waitForHandlers()
