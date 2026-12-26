@@ -111,6 +111,18 @@ func (h *Handler) loadPipelineConfigs() (map[string]config.PipelineConfigs, erro
 	return pipelineConfigs, nil
 }
 
+// abortIfPipelineCanceled returns true when pipelineCh is closed. It leaves
+// currentQueue open on cancellation so lifecycle callers (Run and
+// restartDiscovery) drain it only after shutting down the informer, preventing
+// an in-flight informer callback (such as DELETE) from losing its event.
+func (h *Handler) abortIfPipelineCanceled(pipelineCh <-chan struct{}) bool {
+	if !stopChannelClosed(pipelineCh) {
+		return false
+	}
+	h.logDebugf("startDiscovery: pipeline canceled before completing sync, keeping previous stores")
+	return true
+}
+
 func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	pipelineConfigs, err := h.loadPipelineConfigs()
 	if err != nil {
@@ -126,11 +138,22 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 		return
 	}
 
+	if h.abortIfPipelineCanceled(pipelineCh) {
+		return
+	}
+
 	emit := h.prepareRunEmit()
 	h.logDebugf("Pipeline started")
 	pipelineConfigs = h.Snapshot.Admit(pipelineConfigs, h.outputFiltration.ResourceSet)
 	pl := pipeline.New(h.Log, inf, emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot))
 	result := pl.Run()
+	if h.abortIfPipelineCanceled(pipelineCh) {
+		return
+	}
+	h.applyDiscoveryResult(result)
+}
+
+func (h *Handler) applyDiscoveryResult(result *pipeline.Result) {
 	if result == nil {
 		h.drainCurrentQueue()
 		h.failDiscovery(ErrNewPipeline(ErrNilPipelineResult()))
