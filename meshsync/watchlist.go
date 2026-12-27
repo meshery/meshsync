@@ -15,6 +15,8 @@
 package meshsync
 
 import (
+	"errors"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -171,16 +173,22 @@ func (h *Handler) applyWatchList(newCfg *config.MeshsyncConfig) (changed bool, e
 	return true, nil
 }
 
-// persistWatchListLocked writes DiscoveryKey before ResourcesKey so rollback
-// on failure uses the in-memory watch-list without an extra Config.GetObject call.
+// persistWatchListLocked writes DiscoveryKey before ResourcesKey and restores
+// the previous effective discovery config (including any stored fallback when
+// h.watchList is nil) if writing ResourcesKey fails.
 func (h *Handler) persistWatchListLocked(resources map[string]config.PipelineConfigs, newCfg *config.MeshsyncConfig) error {
-	prevDiscovery := discoveryConfigValue(h.watchList)
+	prevDiscovery := config.DiscoveryConfig{}
+	if prev := h.loadDiscoveryConfigLocked(); prev != nil {
+		prevDiscovery = *prev
+	}
 	discovery := discoveryConfigValue(newCfg)
 	if err := h.Config.SetObject(config.DiscoveryKey, discovery); err != nil {
 		return err
 	}
 	if err := h.Config.SetObject(config.ResourcesKey, resources); err != nil {
-		_ = h.Config.SetObject(config.DiscoveryKey, prevDiscovery)
+		if rbErr := h.Config.SetObject(config.DiscoveryKey, prevDiscovery); rbErr != nil {
+			return errors.Join(err, fmt.Errorf("rollback %s: %w", config.DiscoveryKey, rbErr))
+		}
 		return err
 	}
 	return nil

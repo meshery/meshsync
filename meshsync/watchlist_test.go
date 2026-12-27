@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/meshery/meshkit/broker"
+	meshkitconfig "github.com/meshery/meshkit/config"
 	configprovider "github.com/meshery/meshkit/config/provider"
 	meshkiterrors "github.com/meshery/meshkit/errors"
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
@@ -29,6 +30,7 @@ const (
 	podsAndNamespacesList = `[{"Resource":"pods.v1.","Events":["ADDED","MODIFIED","DELETED"]},{"Resource":"namespaces.v1.","Events":["ADDED","MODIFIED","DELETED"]}]`
 	testIssuerPipeline    = "issuers.v1.cert-manager.io"
 	testPodsPipeline      = "pods.v1."
+	testCiliumInfra       = "cilium"
 	k8sKeySpec            = "spec"
 )
 
@@ -546,7 +548,7 @@ func TestWatchCRDsAndApplyWatchList_RespectTier3GatingAndTrimmedBlacklist(t *tes
 func TestApplyWatchListUpdatesDiscoveryKey(t *testing.T) {
 	initialDiscovery := config.DiscoveryConfig{
 		Mode:         config.DiscoveryModeTiered,
-		EnabledInfra: []string{"cilium"},
+		EnabledInfra: []string{testCiliumInfra},
 	}
 	startup := &config.MeshsyncConfig{
 		Discovery: &initialDiscovery,
@@ -582,7 +584,7 @@ func TestApplyWatchListUpdatesDiscoveryKey(t *testing.T) {
 func TestApplyWatchListClearsDiscoveryKeyWhenRemoved(t *testing.T) {
 	initialDiscovery := config.DiscoveryConfig{
 		Mode:         config.DiscoveryModeTiered,
-		EnabledInfra: []string{"cilium"},
+		EnabledInfra: []string{testCiliumInfra},
 	}
 	startup := &config.MeshsyncConfig{
 		Discovery: &initialDiscovery,
@@ -604,5 +606,49 @@ func TestApplyWatchListClearsDiscoveryKeyWhenRemoved(t *testing.T) {
 	}
 	if got := h.loadDiscoveryConfig(); got != nil {
 		t.Fatalf("loadDiscoveryConfig() after clearing Discovery = %+v, want nil", got)
+	}
+}
+
+type failResourcesSetConfig struct {
+	meshkitconfig.Handler
+	failKey string
+	err     error
+}
+
+func (f *failResourcesSetConfig) SetObject(key string, value interface{}) error {
+	if key == f.failKey {
+		return f.err
+	}
+	return f.Handler.SetObject(key, value)
+}
+
+func TestApplyWatchListPreservesStoredDiscoveryOnResourcesError(t *testing.T) {
+	storedDiscovery := config.DiscoveryConfig{
+		Mode:         config.DiscoveryModeTiered,
+		EnabledInfra: []string{testCiliumInfra},
+	}
+	h := newWatchListTestHandler(t, nil)
+	if err := h.Config.SetObject(config.DiscoveryKey, storedDiscovery); err != nil {
+		t.Fatalf("seed DiscoveryKey: %v", err)
+	}
+	h.watchList = nil
+	h.Config = &failResourcesSetConfig{
+		Handler: h.Config,
+		failKey: config.ResourcesKey,
+		err:     fmt.Errorf("resources write failed"),
+	}
+
+	changed, err := h.applyWatchList(&config.MeshsyncConfig{
+		Discovery: nil,
+		Pipelines: map[string]config.PipelineConfigs{
+			config.LocalResourceKey: {{Name: testPodsPipeline, Events: config.DefaultEvents}},
+		},
+	})
+	if err == nil || changed {
+		t.Fatalf("applyWatchList with ResourcesKey failure: changed=%v err=%v, want false, non-nil", changed, err)
+	}
+	got := h.loadDiscoveryConfig()
+	if got == nil || got.Mode != config.DiscoveryModeTiered || !slices.Equal(got.EnabledInfra, []string{testCiliumInfra}) {
+		t.Fatalf("loadDiscoveryConfig() after rollback = %+v, want %+v", got, storedDiscovery)
 	}
 }
