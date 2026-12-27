@@ -113,14 +113,18 @@ const cacheSyncTimeout = 2 * time.Minute
 type cacheWait struct {
 	gvr      schema.GroupVersionResource
 	informer cache.SharedIndexInformer
-	unserved *atomic.Bool // the API server answered 404 to the informer
+	unserved *atomic.Bool // the API server answered 404 to the informer; nil if not tracked
+}
+
+func (w cacheWait) isUnserved() bool {
+	return w.unserved != nil && w.unserved.Load()
 }
 
 // over reports whether there is nothing left to wait for. A resource that isn't
 // served (its CRD is not installed) has nothing to load. Its informer keeps
 // trying, so the resource is picked up if the CRD is installed later.
 func (w cacheWait) over() bool {
-	return w.informer.HasSynced() || w.unserved.Load()
+	return w.informer.HasSynced() || w.isUnserved()
 }
 
 type StartInformers struct {
@@ -161,13 +165,20 @@ func (si *StartInformers) Exec(request *Request) *Result {
 	if request != nil {
 		data = request.Data
 	}
+	stores, ok := data.(map[string]cache.Store)
+	if !ok && data != nil {
+		return &Result{
+			Error: ErrInvalidRequestData(data),
+			Data:  nil,
+		}
+	}
 
 	si.informer.Start(si.stopChan)
 
 	if si.snapshot != nil {
 		si.snapshot.waitForHandlers()
 	} else {
-		si.waitForCaches(si.cacheWaits(data))
+		si.waitForCaches(si.cacheWaits(stores))
 	}
 
 	return &Result{
@@ -176,24 +187,31 @@ func (si *StartInformers) Exec(request *Request) *Result {
 	}
 }
 
-// cacheWaits returns a wait for each resource the earlier stages registered; data
-// is what they returned. Informers that another pipeline added to the shared
+// cacheWaits returns a wait for each resource the earlier stages registered, which
+// are the keys of stores. Informers that another pipeline added to the shared
 // factory are left out.
-func (si *StartInformers) cacheWaits(data any) []cacheWait {
-	stores, _ := data.(map[string]cache.Store)
+func (si *StartInformers) cacheWaits(stores map[string]cache.Store) []cacheWait {
 	waits := make([]cacheWait, 0, len(stores))
 	for _, name := range slices.Sorted(maps.Keys(stores)) {
 		gvr, _ := schema.ParseResourceArg(name)
 		if gvr == nil {
+			si.warnf("not waiting for the informer cache of %q: not a resource name", name)
 			continue
 		}
-		waits = append(waits, cacheWait{
-			gvr:      *gvr,
-			informer: si.informer.ForResource(*gvr).Informer(),
-			unserved: unservedFlag(si.informer, *gvr),
-		})
+		w := cacheWait{gvr: *gvr, informer: si.informer.ForResource(*gvr).Informer()}
+		w.unserved = unservedFlag(si.informer, *gvr)
+		if w.unserved == nil {
+			si.warnf("404 answers are not tracked for %s: if it isn't served, discovery waits %s for it", gvr, si.timeout)
+		}
+		waits = append(waits, w)
 	}
 	return waits
+}
+
+func (si *StartInformers) warnf(format string, args ...any) {
+	if si.log != nil {
+		si.log.Warnf(format, args...)
+	}
 }
 
 // unprimedCaches names the resources whose caches have not synced, those that
@@ -202,7 +220,7 @@ func unprimedCaches(waits []cacheWait) (unsynced, unserved []string) {
 	for _, w := range waits {
 		switch {
 		case w.informer.HasSynced():
-		case w.unserved.Load():
+		case w.isUnserved():
 			unserved = append(unserved, w.gvr.String())
 		default:
 			unsynced = append(unsynced, w.gvr.String())

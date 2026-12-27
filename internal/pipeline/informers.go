@@ -42,12 +42,15 @@ func (f *informerFactory) ForResource(gvr schema.GroupVersionResource) informers
 		return informer
 	}
 	unserved := new(atomic.Bool)
-	f.unserved[gvr] = unserved
-	// This fails only for an informer that was started, and this one is new.
-	_ = informer.Informer().SetWatchErrorHandlerWithContext(func(ctx context.Context, r *cache.Reflector, err error) {
+	err := informer.Informer().SetWatchErrorHandlerWithContext(func(ctx context.Context, r *cache.Reflector, err error) {
 		unserved.Store(apierrors.IsNotFound(err))
 		cache.DefaultWatchErrorHandler(ctx, r, err)
 	})
+	// An informer that was started behind this factory's back accepts no handler.
+	// Without a flag, the pipelines report it as not tracked.
+	if err == nil {
+		f.unserved[gvr] = unserved
+	}
 	return informer
 }
 
@@ -58,15 +61,13 @@ func (f *informerFactory) Start(stopCh <-chan struct{}) {
 }
 
 // unservedFlag returns the flag that is set while the API server answers the
-// informer of gvr with 404. A factory that doesn't track this never sets it, so
-// only the timeout ends the wait for such a resource.
+// informer of gvr with 404, or nil if that isn't tracked.
 func unservedFlag(factory dynamicinformer.DynamicSharedInformerFactory, gvr schema.GroupVersionResource) *atomic.Bool {
-	if f, ok := factory.(*informerFactory); ok {
-		f.mu.Lock()
-		defer f.mu.Unlock()
-		if unserved := f.unserved[gvr]; unserved != nil {
-			return unserved
-		}
+	f, ok := factory.(*informerFactory)
+	if !ok {
+		return nil
 	}
-	return new(atomic.Bool)
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.unserved[gvr]
 }
