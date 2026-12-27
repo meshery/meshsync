@@ -112,7 +112,7 @@ func newGadgetsFactory(listErr *atomic.Pointer[apierrors.StatusError]) (dynamici
 		}
 		return false, nil, nil
 	})
-	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, metav1.NamespaceAll, nil)
+	factory := NewInformerFactory(client, metav1.NamespaceAll, nil)
 	return factory, map[string]cache.Store{
 		widgetsName: factory.ForResource(widgetGVR).Informer().GetStore(),
 		gadgetsName: factory.ForResource(gadgetGVR).Informer().GetStore(),
@@ -135,8 +135,8 @@ func execWithin(t *testing.T, step *StartInformers, stores map[string]cache.Stor
 }
 
 // TestStartInformersExec_UnlistableResource covers a resource the API server
-// refuses to list. Its cache never syncs, which must not keep Exec from handing
-// over the stores of the other resources.
+// refuses to list. It is served, so Exec waits for it, but only until the
+// timeout: the stores of the other resources must still be handed over.
 func TestStartInformersExec_UnlistableResource(t *testing.T) {
 	var listErr atomic.Pointer[apierrors.StatusError]
 	listErr.Store(apierrors.NewForbidden(widgetGVR.GroupVersion().WithResource(gadgets).GroupResource(), "", errors.New("not allowed by the ClusterRole")))
@@ -146,7 +146,11 @@ func TestStartInformersExec_UnlistableResource(t *testing.T) {
 
 	step := newStartInformersStep(stopChan, newTestLogger(t), factory)
 	step.timeout = 2 * time.Second
+	start := time.Now()
 	execWithin(t, step, stores, 10*time.Second)
+	if waited := time.Since(start); waited < step.timeout {
+		t.Fatalf("Exec stopped waiting after %s, want the full timeout of %s", waited, step.timeout)
+	}
 	if got := len(stores[widgetsName].List()); got != 1 {
 		t.Fatalf("widgets store holds %d objects, want 1", got)
 	}
@@ -184,7 +188,7 @@ func TestStartInformersExec_UnservedResource(t *testing.T) {
 // resource that isn't served ends the wait for it, not any failed list.
 func TestStartInformersExec_WaitsOutAnAPIError(t *testing.T) {
 	var listErr atomic.Pointer[apierrors.StatusError]
-	listErr.Store(apierrors.NewInternalError(errors.New("etcd leader changed")))
+	listErr.Store(apierrors.NewServiceUnavailable("etcd leader changed"))
 	factory, stores := newGadgetsFactory(&listErr)
 	stopChan := make(chan struct{})
 	defer close(stopChan)
@@ -210,6 +214,22 @@ func TestStartInformersExec_SharedFactory(t *testing.T) {
 	execWithin(t, newStartInformersStep(stopChan, newTestLogger(t), factory), own, 10*time.Second)
 	if got := len(own[widgetsName].List()); got != 1 {
 		t.Fatalf("widgets store holds %d objects, want 1", got)
+	}
+}
+
+// TestStartInformersExec_RunningInformer covers pipelines whose informers were
+// started by another pipeline on the same factory. None of them may wait for a
+// resource that isn't served.
+func TestStartInformersExec_RunningInformer(t *testing.T) {
+	var listErr atomic.Pointer[apierrors.StatusError]
+	listErr.Store(notServedError())
+	factory, stores := newGadgetsFactory(&listErr)
+	stopChan := make(chan struct{})
+	defer close(stopChan)
+	factory.Start(stopChan)
+
+	for range 2 {
+		execWithin(t, newStartInformersStep(stopChan, newTestLogger(t), factory), stores, 10*time.Second)
 	}
 }
 

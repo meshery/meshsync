@@ -10,11 +10,13 @@ import (
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -116,6 +118,43 @@ func TestStartDiscoveryNilLogWithNonEmptyPipelineAndPodEventDoesNotPanic(t *test
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for Pod ADD event with nil Log")
+	}
+}
+
+// A resource whose CRD is not installed must not hold up a discovery run.
+func TestStartDiscoveryDoesNotWaitForAnUnservedResource(t *testing.T) {
+	const grafanas = "grafanas.v1beta1.grafana.integreatly.org"
+	gvr, _ := schema.ParseResourceArg(grafanas)
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{*gvr: "GrafanaList"},
+	)
+	client.PrependReactor("list", gvr.Resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(gvr.GroupResource(), "")
+	})
+	h := newWatchListTestHandler(t, &config.MeshsyncConfig{
+		Pipelines: map[string]config.PipelineConfigs{
+			config.GlobalResourceKey: {{Name: grafanas, Events: config.DefaultEvents}},
+		},
+	})
+	h.informer = GetDynamicInformer(h.Config, client, func(*metav1.ListOptions) {})
+
+	pipelineCh := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.startDiscovery(pipelineCh)
+	}()
+	defer func() {
+		close(pipelineCh)
+		<-done
+		h.ShutdownInformer()
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(testWaitTimeout):
+		t.Fatalf("discovery is still waiting for %s after %s", grafanas, testWaitTimeout)
 	}
 }
 

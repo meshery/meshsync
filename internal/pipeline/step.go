@@ -12,7 +12,6 @@ import (
 	"github.com/meshery/meshkit/logger"
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic/dynamicinformer"
@@ -114,13 +113,13 @@ const cacheSyncTimeout = 2 * time.Minute
 type cacheWait struct {
 	gvr      schema.GroupVersionResource
 	informer cache.SharedIndexInformer
-	unserved atomic.Bool // the API server answered 404 to the informer
+	unserved *atomic.Bool // the API server answered 404 to the informer
 }
 
 // over reports whether there is nothing left to wait for. A resource that isn't
 // served (its CRD is not installed) has nothing to load. Its informer keeps
 // trying, so the resource is picked up if the CRD is installed later.
-func (w *cacheWait) over() bool {
+func (w cacheWait) over() bool {
 	return w.informer.HasSynced() || w.unserved.Load()
 }
 
@@ -143,9 +142,8 @@ func newStartInformersStep(stopChan chan struct{}, log logger.Handler, informer 
 
 // Exec starts the registered informers, then blocks until their caches have
 // primed; otherwise discovery would proceed against unprimed caches and report an
-// empty or partial cluster snapshot. The order is load-bearing: cacheWaits must
-// run before Start, because a started informer accepts no watch error handler,
-// and an informer that isn't started never syncs. The wait ends once every
+// empty or partial cluster snapshot. The order is load-bearing: an informer that
+// isn't started never syncs, so Start must run first. The wait ends once every
 // resource of this pipeline has synced or turned out not to be served, early if
 // stopChan is closed (shutdown or resync), or once the timeout is over.
 //
@@ -164,13 +162,12 @@ func (si *StartInformers) Exec(request *Request) *Result {
 		data = request.Data
 	}
 
-	waits := si.cacheWaits(data)
 	si.informer.Start(si.stopChan)
 
 	if si.snapshot != nil {
 		si.snapshot.waitForHandlers()
 	} else {
-		si.waitForCaches(waits)
+		si.waitForCaches(si.cacheWaits(data))
 	}
 
 	return &Result{
@@ -182,34 +179,26 @@ func (si *StartInformers) Exec(request *Request) *Result {
 // cacheWaits returns a wait for each resource the earlier stages registered; data
 // is what they returned. Informers that another pipeline added to the shared
 // factory are left out.
-func (si *StartInformers) cacheWaits(data any) []*cacheWait {
+func (si *StartInformers) cacheWaits(data any) []cacheWait {
 	stores, _ := data.(map[string]cache.Store)
-	waits := make([]*cacheWait, 0, len(stores))
+	waits := make([]cacheWait, 0, len(stores))
 	for _, name := range slices.Sorted(maps.Keys(stores)) {
 		gvr, _ := schema.ParseResourceArg(name)
 		if gvr == nil {
 			continue
 		}
-		w := &cacheWait{gvr: *gvr, informer: si.informer.ForResource(*gvr).Informer()}
-		err := w.informer.SetWatchErrorHandlerWithContext(func(ctx context.Context, r *cache.Reflector, err error) {
-			if apierrors.IsNotFound(err) {
-				w.unserved.Store(true)
-			}
-			cache.DefaultWatchErrorHandler(ctx, r, err)
+		waits = append(waits, cacheWait{
+			gvr:      *gvr,
+			informer: si.informer.ForResource(*gvr).Informer(),
+			unserved: unservedFlag(si.informer, *gvr),
 		})
-		if err != nil && si.log != nil {
-			// The informer is already running. Without the handler, only the
-			// timeout ends the wait for a resource that isn't served.
-			si.log.Debugf("no watch error handler set for %s: %v", gvr, err)
-		}
-		waits = append(waits, w)
 	}
 	return waits
 }
 
 // unprimedCaches names the resources whose caches have not synced, those that
 // aren't served apart from the others.
-func unprimedCaches(waits []*cacheWait) (unsynced, unserved []string) {
+func unprimedCaches(waits []cacheWait) (unsynced, unserved []string) {
 	for _, w := range waits {
 		switch {
 		case w.informer.HasSynced():
@@ -222,7 +211,7 @@ func unprimedCaches(waits []*cacheWait) (unsynced, unserved []string) {
 	return unsynced, unserved
 }
 
-func (si *StartInformers) waitForCaches(waits []*cacheWait) {
+func (si *StartInformers) waitForCaches(waits []cacheWait) {
 	ctx, cancel := context.WithTimeout(wait.ContextForChannel(si.stopChan), si.timeout)
 	defer cancel()
 
