@@ -471,6 +471,7 @@ func (h *Handler) registerTier3Stores(name string, result *pipeline.Result, stop
 	}
 
 	h.setTier3Stores(name, stores)
+	h.sendInventories(stopCh, stores)
 }
 
 // ShutdownTier3Pipelines stops every running Tier-3 pipeline, clears the active

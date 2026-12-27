@@ -547,6 +547,9 @@ func (h *Handler) handleInformerStoreRequest(request *broker.Message) {
 	if !h.trackSession(func() {
 		defer release()
 		h.publishInformerStore(payload.Reply, stopCh)
+		ctx, cancel := h.stopContext()
+		defer cancel()
+		h.publishInventories(ctx, h.watchedResources())
 	}) {
 		release()
 		h.logDebugf("Dropping informer-store request: handler already stopped")
