@@ -542,3 +542,67 @@ func TestWatchCRDsAndApplyWatchList_RespectTier3GatingAndTrimmedBlacklist(t *tes
 		t.Fatalf("global pipelines after tiered reload = %+v, want empty", got)
 	}
 }
+
+func TestApplyWatchListUpdatesDiscoveryKey(t *testing.T) {
+	initialDiscovery := config.DiscoveryConfig{
+		Mode:         config.DiscoveryModeTiered,
+		EnabledInfra: []string{"cilium"},
+	}
+	startup := &config.MeshsyncConfig{
+		Discovery: &initialDiscovery,
+		Pipelines: map[string]config.PipelineConfigs{
+			config.LocalResourceKey: {{Name: testPodsPipeline, Events: config.DefaultEvents}},
+		},
+	}
+	h := newWatchListTestHandler(t, startup)
+	if err := h.Config.SetObject(config.DiscoveryKey, initialDiscovery); err != nil {
+		t.Fatalf("seed DiscoveryKey: %v", err)
+	}
+
+	updatedDiscovery := config.DiscoveryConfig{
+		Mode:          config.DiscoveryModeTiered,
+		DisabledInfra: []string{"linkerd"},
+	}
+	changed, err := h.applyWatchList(&config.MeshsyncConfig{
+		Discovery: &updatedDiscovery,
+		Pipelines: startup.Pipelines,
+	})
+	if err != nil || !changed {
+		t.Fatalf("applyWatchList(updated discovery): changed=%v err=%v, want true, nil", changed, err)
+	}
+	var stored config.DiscoveryConfig
+	if err := h.Config.GetObject(config.DiscoveryKey, &stored); err != nil {
+		t.Fatalf("GetObject(DiscoveryKey): %v", err)
+	}
+	if stored.Mode != config.DiscoveryModeTiered || len(stored.EnabledInfra) != 0 || !slices.Equal(stored.DisabledInfra, []string{"linkerd"}) {
+		t.Fatalf("DiscoveryKey after update = %+v, want %+v", stored, updatedDiscovery)
+	}
+}
+
+func TestApplyWatchListClearsDiscoveryKeyWhenRemoved(t *testing.T) {
+	initialDiscovery := config.DiscoveryConfig{
+		Mode:         config.DiscoveryModeTiered,
+		EnabledInfra: []string{"cilium"},
+	}
+	startup := &config.MeshsyncConfig{
+		Discovery: &initialDiscovery,
+		Pipelines: map[string]config.PipelineConfigs{
+			config.LocalResourceKey: {{Name: testPodsPipeline, Events: config.DefaultEvents}},
+		},
+	}
+	h := newWatchListTestHandler(t, startup)
+	if err := h.Config.SetObject(config.DiscoveryKey, initialDiscovery); err != nil {
+		t.Fatalf("seed DiscoveryKey: %v", err)
+	}
+
+	changed, err := h.applyWatchList(&config.MeshsyncConfig{
+		Discovery: nil,
+		Pipelines: startup.Pipelines,
+	})
+	if err != nil || !changed {
+		t.Fatalf("applyWatchList(nil discovery): changed=%v err=%v, want true, nil", changed, err)
+	}
+	if got := h.loadDiscoveryConfig(); got != nil {
+		t.Fatalf("loadDiscoveryConfig() after clearing Discovery = %+v, want nil", got)
+	}
+}
