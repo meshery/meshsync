@@ -228,6 +228,7 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 		h.drainCurrentQueue()
 		return false
 	}
+	h.rememberDiscovered()
 	// Drain the previous discovery run's output queue now that its informers
 	// have been shut down, before starting a fresh discovery run and queue.
 	h.drainCurrentQueue()

@@ -16,6 +16,7 @@ import (
 	"github.com/meshery/meshsync/internal/output"
 	"github.com/meshery/meshsync/internal/pipeline"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	"k8s.io/client-go/tools/cache"
@@ -45,6 +46,11 @@ type Handler struct {
 	stores                map[string]cache.Store
 	storesMu              sync.RWMutex
 	tier3Stores           map[string]map[string]cache.Store
+	// discovered holds, by pipeline name and store key, the resources of earlier
+	// runs that were not compared with the current run yet (see
+	// resync_deletes.go). Only the Run goroutine, between runs, and the
+	// discovery goroutine access it, so it needs no lock.
+	discovered map[string]map[string]*unstructured.Unstructured
 	// emit receives every discovered resource. New sets it to the given
 	// output.Writer (via discovery.WriterEmitFunc); the Kubernetes Discoverer
 	// replaces it with its own EmitFunc before Run starts.
