@@ -40,6 +40,8 @@ type Handler struct {
 	sessionsWg            sync.WaitGroup
 	snapshotOnce          sync.Once
 	snapshotSem           chan struct{}
+	inventoryMu           sync.Mutex
+	cancelInventory       context.CancelFunc // ends the last requested round of inventories
 	streamChannelPoolOnce sync.Once
 	poolTickerInterval    time.Duration
 	stores                map[string]cache.Store

@@ -193,20 +193,50 @@ func TestInformerStoreRequestAlsoSendsInventories(t *testing.T) {
 	h.setStores(emptyStores(queueTestPipelineName))
 	h.setTier3Stores("infra", emptyStores(testSecretsName, queueTestPipelineName))
 
-	h.handleInformerStoreRequest(&broker.Message{Request: &broker.RequestObject{
-		Entity: config.InformerStore, Payload: map[string]string{"Reply": "store"},
-	}})
+	h.handleInformerStoreRequest(newInformerStoreMessage())
 
 	require.Eventually(t, func() bool { return len(br.inventories()) == 2 }, testWaitTimeout, 5*time.Millisecond)
 	assert.Equal(t, queueTestKind, br.inventories()[0].Kind)
 	assert.Equal(t, "Secret", br.inventories()[1].Kind)
 }
 
+func TestSlowInventoryDoesNotHoldUpSnapshots(t *testing.T) {
+	api := &inventoryAPI{}
+	h, br := newInventoryTestHandler(t, api)
+	store := cache.NewStore(cache.MetaNamespaceKeyFunc)
+	require.NoError(t, store.Add(newQueueTestResource("cm", "1")))
+	h.setStores(map[string]cache.Store{queueTestPipelineName: store})
+	snapshots := func() int {
+		br.mu.Lock()
+		defer br.mu.Unlock()
+		return len(br.subjects) - len(br.received)
+	}
+
+	api.mu.Lock() // every inventory request blocks
+	unblock := sync.OnceFunc(api.mu.Unlock)
+	t.Cleanup(unblock) // a failed test must not leave the server hanging
+	for i := range 3 {
+		h.handleInformerStoreRequest(newInformerStoreMessage())
+		require.Eventually(t, func() bool { return snapshots() == i+1 && len(h.snapshotSem) == 0 },
+			testWaitTimeout, 5*time.Millisecond, "request %d got no snapshot", i+1)
+	}
+	unblock()
+
+	// The last request's round replaced the earlier ones.
+	h.sessionsWg.Wait()
+	assert.Len(t, br.inventories(), 1)
+}
+
+func TestNoInventoryWithoutAClusterID(t *testing.T) {
+	h, br := newInventoryTestHandler(t, &inventoryAPI{})
+	h.clusterID = ""
+	h.publishInventories(t.Context(), []string{queueTestPipelineName})
+	assert.Empty(t, br.inventories())
+}
+
 func TestInformerStoreRequestBeforeDiscoverySendsNoInventory(t *testing.T) {
 	h, br := newInventoryTestHandler(t, &inventoryAPI{})
-	h.handleInformerStoreRequest(&broker.Message{Request: &broker.RequestObject{
-		Entity: config.InformerStore, Payload: map[string]string{"Reply": "store"},
-	}})
+	h.handleInformerStoreRequest(newInformerStoreMessage())
 	h.sessionsWg.Wait()
 	assert.Empty(t, br.inventories())
 }

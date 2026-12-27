@@ -23,8 +23,8 @@ const (
 	inventoryChunkSize = 2000
 )
 
-// inventoryTimeout limits one round of inventories, so that an API server that
-// stops answering can't hold back later snapshot requests.
+// inventoryTimeout limits one round of inventories, for an API server that stops
+// answering.
 var inventoryTimeout = 2 * time.Minute
 
 // sendInventories publishes the inventories of a discovery run's resources in
@@ -35,6 +35,20 @@ func (h *Handler) sendInventories(runCh <-chan struct{}, stores map[string]cache
 		defer cancel()
 		h.publishInventories(ctx, slices.Sorted(maps.Keys(stores)))
 	})
+}
+
+// newInventoryRound returns the context of a requested round of inventories. It
+// ends the previous requested round, so slow rounds don't pile up. Nothing is
+// lost: every consumer receives the new round, and it covers every resource.
+func (h *Handler) newInventoryRound() (context.Context, context.CancelFunc) {
+	ctx, cancel := h.stopContext()
+	h.inventoryMu.Lock()
+	defer h.inventoryMu.Unlock()
+	if h.cancelInventory != nil {
+		h.cancelInventory()
+	}
+	h.cancelInventory = cancel
+	return ctx, cancel
 }
 
 // watchedResources names the resources that discovery has loaded, Tier-3 included.
@@ -58,8 +72,7 @@ func (h *Handler) watchedResources() []string {
 // says how far it got. A resource that can't be listed gets no inventory, so
 // consumers keep what they have.
 func (h *Handler) publishInventories(ctx context.Context, resources []string) {
-	// A one-shot run (Snapshot) ends as soon as its objects are written.
-	if h.Broker == nil || h.Snapshot != nil || h.kubeClient == nil || h.kubeClient.KubeClient == nil {
+	if !h.canPublishInventories() {
 		return
 	}
 	client, err := metadata.NewForConfig(&h.kubeClient.RestConfig)
@@ -74,7 +87,7 @@ func (h *Handler) publishInventories(ctx context.Context, resources []string) {
 	for _, resource := range resources {
 		err := h.publishInventory(ctx, client, lookup, resource)
 		if errors.Is(ctx.Err(), context.Canceled) {
-			return // the handler stopped, or a newer discovery run took over
+			return // the handler stopped, or a newer run or request took over
 		}
 		if err != nil {
 			h.logWarnf("inventory of %s not published: %v", resource, err)
@@ -83,6 +96,13 @@ func (h *Handler) publishInventories(ctx context.Context, resources []string) {
 			return
 		}
 	}
+}
+
+func (h *Handler) canPublishInventories() bool {
+	return h.Broker != nil &&
+		h.Snapshot == nil && // a one-shot run ends as soon as its objects are written
+		h.clusterID != "" && // unknown cluster: a consumer could clean up another one
+		h.kubeClient != nil && h.kubeClient.KubeClient != nil
 }
 
 // lookupOnce asks the API server once per group version.
