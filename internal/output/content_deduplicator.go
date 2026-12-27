@@ -19,9 +19,17 @@ type contentDedupKey struct {
 }
 
 type contentHashEntry struct {
-	key  contentDedupKey
-	hash [sha256.Size]byte
-	elem *list.Element
+	key      contentDedupKey
+	resource publishedResource
+	hash     [sha256.Size]byte
+	elem     *list.Element
+}
+
+// publishedResource is a resource as Meshery Server identifies it: by name and
+// not by UID, so a resource and the one that replaced it are the same.
+type publishedResource struct {
+	queuedKey
+	publishTo string
 }
 
 // ContentDeduplicatorWriter is a streaming output wrapper that suppresses
@@ -44,6 +52,9 @@ type contentHashEntry struct {
 //   - DELETE is ALWAYS forwarded and evicts the UID from the map. Eviction
 //     bounds the map to the set of currently-live UIDs and guarantees that a
 //     re-created object (same UID reused, or a new UID) republishes fresh.
+//     It also evicts another UID recorded for the same resource name: a resync
+//     can publish the delete of a resource after its replacement was published,
+//     and the replacement must then be published again.
 //   - Resources with an empty/absent UID are never deduplicated; each is
 //     forwarded as-is (mirrors InMemoryDeduplicatorStreamingWriter).
 //   - Ordering and event semantics are preserved: this is a pass-through filter,
@@ -65,7 +76,9 @@ type ContentDeduplicatorWriter struct {
 	// entries stores the sha256 of the last payload published per (UID, PublishTo)
 	// key. Entries are added/updated on ADD/UPDATE, removed on DELETE, and LRU-bounded
 	// by maxEntries so filtered DELETEs cannot grow the map without bound.
-	entries  map[contentDedupKey]*contentHashEntry
+	entries map[contentDedupKey]*contentHashEntry
+	// latest is the key last recorded for each resource in entries.
+	latest   map[publishedResource]contentDedupKey
 	lru      *list.List
 	inFlight map[contentDedupKey]chan struct{}
 	epoch    uint64
@@ -85,6 +98,7 @@ func newContentDeduplicatorWriterWithLimit(realWriter Writer, maxEntries int) *C
 		realWriter: realWriter,
 		maxEntries: maxEntries,
 		entries:    make(map[contentDedupKey]*contentHashEntry),
+		latest:     make(map[publishedResource]contentDedupKey),
 		lru:        list.New(),
 		inFlight:   make(map[contentDedupKey]chan struct{}),
 	}
@@ -98,6 +112,7 @@ func (w *ContentDeduplicatorWriter) Reset() {
 	w.mu.Lock()
 	w.epoch++
 	w.entries = make(map[contentDedupKey]*contentHashEntry)
+	w.latest = make(map[publishedResource]contentDedupKey)
 	w.lru = list.New()
 	w.mu.Unlock()
 }
@@ -105,6 +120,9 @@ func (w *ContentDeduplicatorWriter) Reset() {
 func (w *ContentDeduplicatorWriter) ensureInitLocked() {
 	if w.entries == nil {
 		w.entries = make(map[contentDedupKey]*contentHashEntry)
+	}
+	if w.latest == nil {
+		w.latest = make(map[publishedResource]contentDedupKey)
 	}
 	if w.lru == nil {
 		w.lru = list.New()
@@ -146,12 +164,20 @@ func (w *ContentDeduplicatorWriter) deleteLocked(key contentDedupKey) {
 		if existing.elem != nil && w.lru != nil {
 			w.lru.Remove(existing.elem)
 		}
-		delete(w.entries, key)
+		w.removeEntryLocked(existing)
 	}
 }
 
-func (w *ContentDeduplicatorWriter) recordLocked(key contentDedupKey, hash [sha256.Size]byte) {
+func (w *ContentDeduplicatorWriter) removeEntryLocked(entry *contentHashEntry) {
+	delete(w.entries, entry.key)
+	if w.latest[entry.resource] == entry.key {
+		delete(w.latest, entry.resource)
+	}
+}
+
+func (w *ContentDeduplicatorWriter) recordLocked(key contentDedupKey, resource publishedResource, hash [sha256.Size]byte) {
 	w.ensureInitLocked()
+	w.latest[resource] = key
 	if existing, ok := w.entries[key]; ok {
 		existing.hash = hash
 		w.lru.MoveToFront(existing.elem)
@@ -159,9 +185,10 @@ func (w *ContentDeduplicatorWriter) recordLocked(key contentDedupKey, hash [sha2
 	}
 	elem := w.lru.PushFront(key)
 	w.entries[key] = &contentHashEntry{
-		key:  key,
-		hash: hash,
-		elem: elem,
+		key:      key,
+		resource: resource,
+		hash:     hash,
+		elem:     elem,
 	}
 	for w.lru.Len() > w.maxEntries {
 		oldest := w.lru.Back()
@@ -170,8 +197,8 @@ func (w *ContentDeduplicatorWriter) recordLocked(key contentDedupKey, hash [sha2
 		}
 		oldestKey, ok := oldest.Value.(contentDedupKey)
 		w.lru.Remove(oldest)
-		if ok {
-			delete(w.entries, oldestKey)
+		if entry := w.entries[oldestKey]; ok && entry != nil {
+			w.removeEntryLocked(entry)
 		}
 	}
 }
@@ -238,6 +265,11 @@ func (w *ContentDeduplicatorWriter) writeAndEvict(
 	w.mu.Lock()
 	w.ensureInitLocked()
 	w.deleteLocked(key)
+	if evtype == broker.Delete {
+		if other, ok := w.latest[publishedResourceFor(obj, cfg)]; ok {
+			w.deleteLocked(other)
+		}
+	}
 	w.mu.Unlock()
 
 	return w.realWriter.Write(obj, evtype, cfg)
@@ -265,10 +297,14 @@ func (w *ContentDeduplicatorWriter) writeHashed(
 
 	w.mu.Lock()
 	if w.epoch == startEpoch {
-		w.recordLocked(key, hash)
+		w.recordLocked(key, publishedResourceFor(obj, cfg), hash)
 	}
 	w.mu.Unlock()
 	return nil
+}
+
+func publishedResourceFor(obj model.KubernetesResource, cfg config.PipelineConfig) publishedResource {
+	return publishedResource{queuedKey: queuedKeyFor(obj), publishTo: cfg.PublishTo}
 }
 
 // hashResource returns the sha256 of the JSON encoding of obj. json.Marshal is

@@ -2,6 +2,7 @@ package meshsync
 
 import (
 	"context"
+	"errors"
 	"slices"
 	"sync"
 	"testing"
@@ -20,15 +21,21 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
+const deletedBack = "DELETED back"
+
 // eventRecorder records "<event> <name>" for every emitted resource.
 type eventRecorder struct {
 	mu     sync.Mutex
 	events []string
 	hook   func(event string)
+	fail   func(event string) bool
 }
 
 func (r *eventRecorder) emit(res model.DiscoveredResource, evtype broker.EventType, _ internalconfig.PipelineConfig) error {
 	event := string(evtype) + " " + res.Name
+	if r.fail != nil && r.fail(event) {
+		return errors.New("publish failed")
+	}
 	r.mu.Lock()
 	r.events = append(r.events, event)
 	r.mu.Unlock()
@@ -100,10 +107,10 @@ func runResync(
 	resyncCh <- struct{}{}
 	rec.waitFor(t, "ADDED api", 2)
 
-	// Stopping waits for the discovery run and drains the queue, so nothing is
-	// still on its way when the events are checked. Give the run time to finish
-	// first, because a stopped run publishes no missed deletes.
-	time.Sleep(300 * time.Millisecond)
+	// Let the new discovery run finish, because a stopped run publishes no
+	// missed deletes. Stopping then drains the queue, so nothing is still on its
+	// way when the events are checked.
+	h.discoveryWg.Wait()
 	close(stopCh)
 	<-runDone
 	return rec
@@ -245,7 +252,7 @@ func TestPublishMissedDeletes_RestoresResourceCreatedMeanwhile(t *testing.T) {
 	}
 	var once sync.Once
 	rec.hook = func(event string) {
-		if event == "DELETED back" {
+		if event == deletedBack {
 			put("2")
 			return
 		}
@@ -254,5 +261,80 @@ func TestPublishMissedDeletes_RestoresResourceCreatedMeanwhile(t *testing.T) {
 
 	h.publishMissedDeletes(rec.emit, queueTestPipelineConfigs(),
 		map[string]cache.Store{queueTestPipelineName: current}, func(string) bool { return true }, nil)
-	assert.Equal(t, []string{"DELETED back", "ADDED back", "ADDED back"}, rec.all())
+	assert.Equal(t, []string{deletedBack, "ADDED back", "ADDED back"}, rec.all())
+}
+
+func TestPublishMissedDeletes_RetriesAfterAFailedPublish(t *testing.T) {
+	rec := &eventRecorder{}
+	failures := 1
+	rec.fail = func(string) bool {
+		failures--
+		return failures >= 0
+	}
+	h := newMissedDeletesHandler(t, rec, "gone")
+	h.rememberDiscovered()
+
+	stores := map[string]cache.Store{queueTestPipelineName: cache.NewStore(cache.MetaNamespaceKeyFunc)}
+	synced := func(string) bool { return true }
+
+	h.publishMissedDeletes(rec.emit, queueTestPipelineConfigs(), stores, synced, nil)
+	require.Empty(t, rec.all())
+
+	h.stores = stores
+	h.rememberDiscovered()
+	h.publishMissedDeletes(rec.emit, queueTestPipelineConfigs(), stores, synced, nil)
+	assert.Equal(t, []string{"DELETED gone"}, rec.all())
+	assert.Empty(t, h.discovered)
+}
+
+// The resource changes on every event, so the cache never matches what was
+// published last.
+func TestPublishMissedDeletes_EndsForAResourceThatKeepsChanging(t *testing.T) {
+	tests := map[string]struct {
+		stopAfter int
+		want      int
+	}{
+		"bounded":           {want: 1 + maxMissedDeleteRounds},
+		"stopped meanwhile": {stopAfter: 2, want: 2},
+	}
+	for name, tt := range tests {
+		t.Run(name, func(t *testing.T) {
+			rec := &eventRecorder{}
+			h := newMissedDeletesHandler(t, rec, "busy")
+			h.rememberDiscovered()
+
+			current := cache.NewStore(cache.MetaNamespaceKeyFunc)
+			stopCh := make(chan struct{})
+			rec.hook = func(string) {
+				require.NoError(t, current.Add(newQueueTestResource("busy", "2")))
+				if len(rec.all()) == tt.stopAfter {
+					close(stopCh)
+				}
+			}
+
+			h.publishMissedDeletes(rec.emit, queueTestPipelineConfigs(),
+				map[string]cache.Store{queueTestPipelineName: current}, func(string) bool { return true }, stopCh)
+			assert.Len(t, rec.all(), tt.want)
+			assert.NotEmpty(t, h.discovered, "it is compared again after the next resync")
+		})
+	}
+}
+
+func TestPublishMissedDeletes_RestoresWithModifiedWhenAddedIsNotConfigured(t *testing.T) {
+	rec := &eventRecorder{}
+	h := newMissedDeletesHandler(t, rec, "back")
+	h.rememberDiscovered()
+
+	current := cache.NewStore(cache.MetaNamespaceKeyFunc)
+	rec.hook = func(event string) {
+		if event == deletedBack {
+			require.NoError(t, current.Add(newQueueTestResource("back", "2")))
+		}
+	}
+	configs := queueTestPipelineConfigs()
+	configs[internalconfig.LocalResourceKey][0].Events = []string{string(broker.Update), string(broker.Delete)}
+
+	h.publishMissedDeletes(rec.emit, configs,
+		map[string]cache.Store{queueTestPipelineName: current}, func(string) bool { return true }, nil)
+	assert.Equal(t, []string{deletedBack, "MODIFIED back"}, rec.all())
 }

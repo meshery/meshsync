@@ -76,6 +76,18 @@ func (h *Handler) prepareRunEmit() discovery.EmitFunc {
 	return nextEmit
 }
 
+// nonDroppingEmit returns an emit function for the current run whose events are
+// not dropped when the queue is full. It can block, so informer callbacks must
+// not use it.
+func (h *Handler) nonDroppingEmit() discovery.EmitFunc {
+	h.lifecycleMu.Lock()
+	defer h.lifecycleMu.Unlock()
+	if h.currentQueue == nil {
+		return h.emit
+	}
+	return discovery.WriterEmitFunc(h.currentQueue.NonDropping())
+}
+
 func (h *Handler) activeEmit() discovery.EmitFunc {
 	h.lifecycleMu.Lock()
 	emit := h.currentEmit
@@ -162,7 +174,7 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	}
 
 	h.setStores(data)
-	h.publishMissedDeletes(emit, pipelineConfigs, data, cacheSynced(inf), pipelineCh)
+	h.publishMissedDeletes(h.nonDroppingEmit(), pipelineConfigs, data, cacheSynced(inf), pipelineCh)
 	if discoveryCfg := h.loadDiscoveryConfig(); discoveryCfg != nil {
 		h.runInfraDetectionAndTier3(discoveryCfg, data)
 		h.waitForSnapshotTier3()

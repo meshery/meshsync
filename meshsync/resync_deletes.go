@@ -13,6 +13,10 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
+// maxMissedDeleteRounds bounds how often publishMissedDelete follows a resource
+// that keeps changing.
+const maxMissedDeleteRounds = 5
+
 // A resync replaces every informer. The new ones list what exists now and
 // report it as ADDED, so a resource deleted after the old informers stopped
 // would never be reported as DELETED, and Meshery would keep it for good. The
@@ -47,7 +51,8 @@ func (h *Handler) rememberDiscovered() {
 // publishMissedDeletes publishes a DELETED event for each remembered resource
 // that is not in stores, the caches of the current run. A resource type whose
 // cache has not synced is compared after a later resync, and one that is no
-// longer watched is forgotten. It returns early once stopCh closes.
+// longer watched is forgotten. A resource whose delete could not be published is
+// compared again after a later resync. It returns early once stopCh closes.
 func (h *Handler) publishMissedDeletes(
 	emit discovery.EmitFunc,
 	pipelineConfigs map[string]config.PipelineConfigs,
@@ -69,57 +74,90 @@ func (h *Handler) publishMissedDeletes(
 			if stopChannelClosed(stopCh) {
 				return
 			}
-			if storedObject(store, key) == nil && h.publishes(obj, broker.Delete, cfg) {
-				h.publishMissedDelete(emit, cfg, store, key, obj)
+			if h.publishMissedDelete(emit, cfg, store, key, obj, stopCh) {
+				delete(known, key)
 			}
-			delete(known, key)
 		}
-		delete(h.discovered, name)
+		if len(known) == 0 {
+			delete(h.discovered, name)
+		}
 	}
 }
 
-// publishMissedDelete publishes the delete of obj. The informers are already
-// running, so a resource created again under the same name can be published
-// before that delete. The loop ends once the last event published here matches
+// publishMissedDelete publishes the delete of obj if it is not in store. The
+// informers are already running, so a resource created again under the same name
+// can be published before that delete. The loop ends once the last event published here matches
 // the cache; any change after that is published by the informer itself.
+//
+// It reports false when that did not happen, because an event could not be
+// published, stopCh closed, or the resource kept changing.
 func (h *Handler) publishMissedDelete(
 	emit discovery.EmitFunc,
 	cfg config.PipelineConfig,
 	store cache.Store,
 	key string,
 	obj *unstructured.Unstructured,
-) {
+	stopCh <-chan struct{},
+) bool {
+	if storedObject(store, key) != nil || !h.publishes(obj, broker.Delete, cfg) {
+		return true
+	}
+
+	// A watch-list can leave out ADDED. MODIFIED restores a resource as well.
+	restore := broker.Add
+	if !h.publishes(obj, restore, cfg) {
+		restore = broker.Update
+	}
+
 	h.logDebugf("Publishing the delete of %s %s, which was missed during a resync", cfg.Name, key)
-	h.emitObject(emit, obj, broker.Delete, cfg)
+	if !h.emitObject(emit, obj, broker.Delete, cfg) {
+		return false
+	}
 
 	var published *unstructured.Unstructured
-	for current := storedObject(store, key); current != published; current = storedObject(store, key) {
+	for range maxMissedDeleteRounds {
+		current := storedObject(store, key)
+		if current == published {
+			return true
+		}
+		if stopChannelClosed(stopCh) {
+			return false
+		}
+		ok := false
 		if current != nil {
-			h.emitObject(emit, current, broker.Add, cfg)
+			ok = h.emitObject(emit, current, restore, cfg)
 		} else {
-			h.emitObject(emit, published, broker.Delete, cfg)
+			ok = h.emitObject(emit, published, broker.Delete, cfg)
+		}
+		if !ok {
+			return false
 		}
 		published = current
 	}
+	return storedObject(store, key) == published
 }
 
 func (h *Handler) publishes(obj *unstructured.Unstructured, evtype broker.EventType, cfg config.PipelineConfig) bool {
 	return slices.Contains(cfg.Events, string(evtype)) && h.outputFiltration.NamespaceSet.Allows(obj.GetNamespace())
 }
 
+// emitObject publishes obj unless the filters leave it out. It reports false
+// when publishing failed.
 func (h *Handler) emitObject(
 	emit discovery.EmitFunc,
 	obj *unstructured.Unstructured,
 	evtype broker.EventType,
 	cfg config.PipelineConfig,
-) {
+) bool {
 	if emit == nil || !h.publishes(obj, evtype, cfg) {
-		return
+		return true
 	}
 	resource := model.ParseList(*obj, evtype, h.clusterID)
 	if err := emit(model.NewKubernetesDiscoveredResource(resource, h.clusterID), evtype, cfg); err != nil {
 		h.logError(err)
+		return false
 	}
+	return true
 }
 
 func storedObject(store cache.Store, key string) *unstructured.Unstructured {

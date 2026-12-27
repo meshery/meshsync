@@ -155,7 +155,7 @@ type QueuingWriter struct {
 	workersWg    sync.WaitGroup
 	shutdownOnce sync.Once
 
-	// Optional test hook replacing time.NewTimer in waitForDeleteSlotLocked.
+	// Optional test hook replacing time.NewTimer in waitForSlotLocked.
 	newDeleteWaitTimer func(d time.Duration) (<-chan time.Time, func())
 }
 
@@ -228,6 +228,35 @@ func (w *QueuingWriter) Write(
 	evtype broker.EventType,
 	cfg config.PipelineConfig,
 ) error {
+	return w.write(obj, evtype, cfg, evtype != broker.Delete)
+}
+
+// nonDroppingWriter admits every event the way QueuingWriter admits a Delete.
+type nonDroppingWriter struct {
+	queue *QueuingWriter
+}
+
+func (w nonDroppingWriter) Write(
+	obj model.KubernetesResource,
+	evtype broker.EventType,
+	cfg config.PipelineConfig,
+) error {
+	return w.queue.write(obj, evtype, cfg, false)
+}
+
+// NonDropping returns a Writer for the same queue that never drops an
+// Add/Update. At capacity it waits like a Delete does, so it must not be used
+// from informer callbacks.
+func (w *QueuingWriter) NonDropping() Writer {
+	return nonDroppingWriter{queue: w}
+}
+
+func (w *QueuingWriter) write(
+	obj model.KubernetesResource,
+	evtype broker.EventType,
+	cfg config.PipelineConfig,
+	mayDrop bool,
+) error {
 	if w == nil || isNil(w.real) {
 		return ErrNilOutputWriter()
 	}
@@ -240,7 +269,7 @@ func (w *QueuingWriter) Write(
 		return ErrQueueClosed()
 	}
 
-	if err, dropped := w.enforceCapacityLocked(key, evtype); err != nil || dropped {
+	if err, dropped := w.enforceCapacityLocked(key, evtype, mayDrop); err != nil || dropped {
 		w.mu.Unlock()
 		if dropped {
 			w.metrics.IncDrops(DropReasonQueueFull)
@@ -254,15 +283,15 @@ func (w *QueuingWriter) Write(
 }
 
 // enforceCapacityLocked checks the QueueSize bound while w.mu is held. It
-// returns (nil, true) when an Add/Update was dropped, (ErrQueueClosed, false)
-// if Shutdown occurred while a Delete was waiting, or (nil, false) when the
+// returns (nil, true) when a droppable event was dropped, (ErrQueueClosed, false)
+// if Shutdown occurred while another event was waiting, or (nil, false) when the
 // caller should proceed to enqueue.
-func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.EventType) (error, bool) {
+func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.EventType, mayDrop bool) (error, bool) {
 	if _, exists := w.pending[key]; exists || len(w.pending) < w.cfg.QueueSize {
 		return nil, false
 	}
 
-	if evtype != broker.Delete {
+	if mayDrop {
 		w.dropCount++
 		if w.dropCount == 1 || w.dropCount%defaultDropLogInterval == 0 {
 			w.logWarnf(
@@ -273,7 +302,7 @@ func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.Event
 		return nil, true
 	}
 
-	return w.waitForDeleteSlotLocked(key), false
+	return w.waitForSlotLocked(key, evtype), false
 }
 
 func (w *QueuingWriter) startDeleteWaitTimer(d time.Duration) (<-chan time.Time, func()) {
@@ -284,11 +313,11 @@ func (w *QueuingWriter) startDeleteWaitTimer(d time.Duration) (<-chan time.Time,
 	return timer.C, func() { timer.Stop() }
 }
 
-// waitForDeleteSlotLocked waits up to DeleteBlockTimeout for queue capacity to
+// waitForSlotLocked waits up to DeleteBlockTimeout for queue capacity to
 // open while w.mu is released across the select. On timeout it rechecks whether
 // the key became pending before logging a warning and returning nil so the
-// Delete is still enqueued rather than dropped.
-func (w *QueuingWriter) waitForDeleteSlotLocked(key queuedKey) error {
+// event is still enqueued rather than dropped.
+func (w *QueuingWriter) waitForSlotLocked(key queuedKey, evtype broker.EventType) error {
 	timerC, stopTimer := w.startDeleteWaitTimer(w.cfg.DeleteBlockTimeout)
 	defer stopTimer()
 
@@ -311,8 +340,8 @@ func (w *QueuingWriter) waitForDeleteSlotLocked(key queuedKey) error {
 				return nil
 			}
 			w.logWarnf(
-				"meshsync: output work queue still full after %s while waiting to enqueue DELETE for %s/%s (%s); accepting delete anyway",
-				w.cfg.DeleteBlockTimeout, key.namespace, key.name, key.kind,
+				"meshsync: output work queue still full after %s while waiting to enqueue %s for %s/%s (%s); accepting it anyway",
+				w.cfg.DeleteBlockTimeout, evtype, key.namespace, key.name, key.kind,
 			)
 			return nil
 		}
