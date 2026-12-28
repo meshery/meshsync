@@ -17,6 +17,7 @@ package meshsync
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -43,6 +44,7 @@ const (
 	testWaitTimeout    = 2 * time.Second
 	testIstioGroup     = "networking.istio.io"
 	testIstioVSPlural  = "virtualservices"
+	testIstioGWPlural  = "gateways"
 	testIstioVSVersion = "v1beta1"
 	testPromGroup      = "monitoring.coreos.com"
 	testPromPlural     = "prometheuses"
@@ -518,7 +520,7 @@ func TestTier3_RestartManagerWhenMatchedCRDsChange(t *testing.T) {
 	expandedStores := map[string]cache.Store{
 		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
 			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
-			struct{ group, plural, version string }{testIstioGroup, "gateways", testIstioVSVersion},
+			struct{ group, plural, version string }{testIstioGroup, testIstioGWPlural, testIstioVSVersion},
 		),
 	}
 	h.runInfraDetectionAndTier3(discoveryCfg, expandedStores)
@@ -745,7 +747,7 @@ func TestTier3_DelegatedInfraPublishesOnceAndTracksTransitions(t *testing.T) {
 	expandedStores := map[string]cache.Store{
 		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
 			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
-			struct{ group, plural, version string }{testIstioGroup, "gateways", testIstioVSVersion},
+			struct{ group, plural, version string }{testIstioGroup, testIstioGWPlural, testIstioVSVersion},
 		),
 	}
 	h.runInfraDetectionAndTier3(cfg, expandedStores)
@@ -828,6 +830,180 @@ func TestTier3_DelegatedInfraNilBrokerOrPublishErrorIsNonFatal(t *testing.T) {
 	msgs := br.snapshot()
 	require.Len(t, msgs, 1)
 	assert.Equal(t, broker.Add, msgs[0].msg.EventType)
+}
+
+func TestTier3_DelegatedInfraRetriesAddUpdateDeleteWithoutResync(t *testing.T) {
+	sig := []infra.InfraSignature{
+		{
+			Name:              infra.InfraIstio,
+			IndicatorCRDs:     []string{testIstioVSName, testIstioGWName},
+			Tier3ResourceKey:  infra.InfraIstio,
+			DelegateToAdapter: true,
+		},
+	}
+	baseStores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+		),
+	}
+	expandedStores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+			struct{ group, plural, version string }{testIstioGroup, testIstioGWPlural, testIstioVSVersion},
+		),
+	}
+	cfg := &config.DiscoveryConfig{
+		Mode:         config.DiscoveryModeTiered,
+		EnabledInfra: []string{infra.InfraIstio},
+	}
+	transientErr := meshkiterrors.New("TEST", meshkiterrors.Alert, []string{"transient broker error"}, nil, nil, nil)
+
+	h, _ := newTier3TestHandler(t)
+	h.tier3Signatures = sig
+	h.delegatedRetryBaseDelay = 10 * time.Millisecond
+	h.delegatedRetryMaxDelay = 30 * time.Millisecond
+	t.Cleanup(h.ShutdownTier3Pipelines)
+
+	br := &mockTier3Broker{nextErr: transientErr}
+	h.Broker = br
+
+	// Add fails once, then auto-retries without another resync.
+	h.runInfraDetectionAndTier3(cfg, baseStores)
+	assert.Equal(t, 1, br.attemptCount())
+	br.setNextErr(nil)
+	require.Eventually(t, func() bool {
+		msgs := br.snapshot()
+		return len(msgs) == 1 && msgs[0].msg.EventType == broker.Add
+	}, testWaitTimeout, 5*time.Millisecond)
+
+	// Update fails once, then auto-retries without another resync.
+	br.setNextErr(transientErr)
+	h.runInfraDetectionAndTier3(cfg, expandedStores)
+	br.setNextErr(nil)
+	require.Eventually(t, func() bool {
+		msgs := br.snapshot()
+		return len(msgs) == 2 && msgs[1].msg.EventType == broker.Update
+	}, testWaitTimeout, 5*time.Millisecond)
+
+	// Delete fails once, then auto-retries without another resync.
+	br.setNextErr(transientErr)
+	h.runInfraDetectionAndTier3(&config.DiscoveryConfig{
+		Mode:          config.DiscoveryModeTiered,
+		DisabledInfra: []string{infra.InfraIstio},
+	}, expandedStores)
+	br.setNextErr(nil)
+	require.Eventually(t, func() bool {
+		msgs := br.snapshot()
+		return len(msgs) == 3 && msgs[2].msg.EventType == broker.Delete
+	}, testWaitTimeout, 5*time.Millisecond)
+}
+
+func TestTier3_DelegatedInfraRetryStopsOnStopSignal(t *testing.T) {
+	sig := []infra.InfraSignature{
+		{
+			Name:              infra.InfraIstio,
+			IndicatorCRDs:     []string{testIstioVSName},
+			Tier3ResourceKey:  infra.InfraIstio,
+			DelegateToAdapter: true,
+		},
+	}
+	stores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+		),
+	}
+	cfg := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
+
+	stopCh := make(chan struct{})
+	h, _ := newTier3TestHandler(t)
+	h.SetStopChannel(stopCh)
+	h.tier3Signatures = sig
+	h.delegatedRetryBaseDelay = 200 * time.Millisecond
+	h.delegatedRetryMaxDelay = 200 * time.Millisecond
+
+	br := &mockTier3Broker{
+		nextErr: meshkiterrors.New("TEST", meshkiterrors.Alert, []string{"broker down"}, nil, nil, nil),
+	}
+	h.Broker = br
+
+	h.runInfraDetectionAndTier3(cfg, stores)
+	assert.Equal(t, 1, br.attemptCount())
+
+	close(stopCh)
+	done := make(chan struct{})
+	go func() {
+		h.tier3Wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(testWaitTimeout):
+		t.Fatal("delegated infra retry goroutine did not exit after stopCh closed")
+	}
+	assert.Equal(t, 1, br.attemptCount(), "expected no retry publish after stopCh closed")
+}
+
+type serializingMockBroker struct {
+	broker.Handler
+	inFlight    atomic.Int32
+	maxInFlight atomic.Int32
+	mu          sync.Mutex
+	events      []broker.EventType
+}
+
+func (b *serializingMockBroker) Publish(_ string, msg *broker.Message) error {
+	cur := b.inFlight.Add(1)
+	for {
+		prev := b.maxInFlight.Load()
+		if cur <= prev || b.maxInFlight.CompareAndSwap(prev, cur) {
+			break
+		}
+	}
+	time.Sleep(2 * time.Millisecond)
+	b.mu.Lock()
+	b.events = append(b.events, msg.EventType)
+	b.mu.Unlock()
+	b.inFlight.Add(-1)
+	return nil
+}
+
+func TestTier3_DelegatedInfraReconcileIsSerialized(t *testing.T) {
+	h, _ := newTier3TestHandler(t)
+	br := &serializingMockBroker{}
+	h.Broker = br
+	t.Cleanup(h.ShutdownTier3Pipelines)
+
+	present := map[string]infra.DetectedInfra{
+		infra.InfraIstio: {
+			Name:              infra.InfraIstio,
+			MatchedCRDs:       []string{testIstioVSName},
+			Tier3ResourceKey:  infra.InfraIstio,
+			DelegateToAdapter: true,
+		},
+	}
+
+	var wg sync.WaitGroup
+	for i := range 20 {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			if idx%2 == 0 {
+				h.reconcileDelegatedInfra(present)
+			} else {
+				h.reconcileDelegatedInfra(nil)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	assert.Equal(t, int32(1), br.maxInFlight.Load(), "Broker.Publish must not overlap across concurrent reconciles")
+	br.mu.Lock()
+	events := append([]broker.EventType(nil), br.events...)
+	br.mu.Unlock()
+	// Every Add must be followed by Delete before the next Add.
+	for i := 1; i < len(events); i++ {
+		assert.NotEqual(t, events[i-1], events[i], "unexpected consecutive %s events: %v", events[i], events)
+	}
 }
 
 func newTier3SnapshotTestHandler(t *testing.T, objects ...runtime.Object) (*Handler, map[string]cache.Store) {
