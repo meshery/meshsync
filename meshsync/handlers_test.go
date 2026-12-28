@@ -1152,6 +1152,117 @@ func TestRestartDiscovery_ResetsContentDeduplicatorWriter(t *testing.T) {
 	}
 }
 
+type blockingOutputWriter struct {
+	started  chan struct{}
+	release  chan struct{}
+	finished atomic.Bool
+	once     sync.Once
+}
+
+func (w *blockingOutputWriter) Write(
+	_ model.KubernetesResource,
+	_ broker.EventType,
+	_ config.PipelineConfig,
+) error {
+	w.once.Do(func() { close(w.started) })
+	<-w.release
+	w.finished.Store(true)
+	return nil
+}
+
+func awaitSignal(t *testing.T, ch <-chan struct{}, msg string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal(msg)
+	}
+}
+
+func TestRestartDiscovery_ResetsAfterDrainingQueue(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	sink := &blockingOutputWriter{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	qw := output.NewQueuingWriter(sink, testLogger(t), output.QueueConfig{})
+
+	res := model.KubernetesResource{
+		Kind:       testPodKind,
+		APIVersion: "v1",
+		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
+			UID:             "uid-drain-order-1",
+			Name:            "pod-drain",
+			Namespace:       testLogNamespace,
+			ResourceVersion: "1",
+		},
+	}
+	cfg := config.PipelineConfig{PublishTo: config.DefaultPublishingSubject}
+	mustWriteResource(t, qw, res, broker.Add, cfg)
+	awaitSignal(t, sink.started, "timed out waiting for blocked queue write to start")
+
+	var (
+		mu                   sync.Mutex
+		order                []string
+		writeFinishedAtReset bool
+	)
+	resetCalled := make(chan struct{}, 1)
+	started := make(chan struct{}, 1)
+	record := func(step string) {
+		mu.Lock()
+		order = append(order, step)
+		mu.Unlock()
+	}
+
+	h := &Handler{
+		Log:          testLogger(t),
+		currentQueue: qw,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: channels.NewStopChannel(),
+		},
+		InformerUpdater: func() error { return nil },
+		outputReset: func() {
+			writeFinishedAtReset = sink.finished.Load()
+			record("reset")
+			resetCalled <- struct{}{}
+		},
+		DiscoveryStarter: func(_ chan struct{}) {
+			record("start")
+			started <- struct{}{}
+		},
+	}
+
+	restartDone := make(chan bool, 1)
+	go func() {
+		restartDone <- h.restartDiscovery(nil)
+	}()
+
+	select {
+	case <-resetCalled:
+		close(sink.release)
+		t.Fatal("outputReset ran before the draining queue write finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(sink.release)
+	if stopped := <-restartDone; stopped {
+		t.Fatal("restartDiscovery() returned stopped=true")
+	}
+	awaitSignal(t, started, "DiscoveryStarter did not run after restartDiscovery")
+	h.discoveryWg.Wait()
+
+	if !writeFinishedAtReset {
+		t.Fatal("outputReset observed unfinished write; want drainCurrentQueue() before outputReset()")
+	}
+	mu.Lock()
+	gotOrder := append([]string(nil), order...)
+	mu.Unlock()
+	if len(gotOrder) != 2 || gotOrder[0] != "reset" || gotOrder[1] != "start" {
+		t.Fatalf("call order = %v, want [reset start]", gotOrder)
+	}
+}
+
 func TestWatchIteration_StopsWhenStopChannelCloses(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
