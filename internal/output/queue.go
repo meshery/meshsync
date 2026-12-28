@@ -314,15 +314,31 @@ func (w *QueuingWriter) enforceUpsertCapacityLocked(key queuedKey, evtype broker
 	return nil, true
 }
 
+func (w *QueuingWriter) shouldWaitForHealthyAddSlotLocked(key queuedKey) bool {
+	if w.closed || w.downstreamUnhealthy || len(w.pending) < w.cfg.QueueSize {
+		return false
+	}
+	_, exists := w.pending[key]
+	return !exists
+}
+
+func (w *QueuingWriter) handleHealthyAddWaitTimeoutLocked(key queuedKey, startCompleted uint64) error {
+	if w.closed {
+		return ErrQueueClosed()
+	}
+	if _, exists := w.pending[key]; !exists && len(w.pending) >= w.cfg.QueueSize && w.completedCount == startCompleted {
+		w.downstreamUnhealthy = true
+		w.notifyStateChangedLocked()
+	}
+	return nil
+}
+
 func (w *QueuingWriter) waitForHealthyAddSlotLocked(key queuedKey) error {
 	startCompleted := w.completedCount
 	timerC, stopTimer := w.startDeleteWaitTimer(w.cfg.HealthyAddBlockTimeout)
 	defer stopTimer()
 
-	for !w.closed && !w.downstreamUnhealthy && len(w.pending) >= w.cfg.QueueSize {
-		if _, exists := w.pending[key]; exists {
-			return nil
-		}
+	for w.shouldWaitForHealthyAddSlotLocked(key) {
 		ch := w.stateChanged
 		w.mu.Unlock()
 
@@ -331,14 +347,7 @@ func (w *QueuingWriter) waitForHealthyAddSlotLocked(key queuedKey) error {
 			w.mu.Lock()
 		case <-timerC:
 			w.mu.Lock()
-			if w.closed {
-				return ErrQueueClosed()
-			}
-			if _, exists := w.pending[key]; !exists && len(w.pending) >= w.cfg.QueueSize && w.completedCount == startCompleted {
-				w.downstreamUnhealthy = true
-				w.notifyStateChangedLocked()
-			}
-			return nil
+			return w.handleHealthyAddWaitTimeoutLocked(key, startCompleted)
 		}
 	}
 

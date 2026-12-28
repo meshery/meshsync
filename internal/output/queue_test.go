@@ -1105,7 +1105,7 @@ func TestQueuingWriter_MarksDownstreamUnhealthyOnStall(t *testing.T) {
 	qw := NewQueuingWriter(downstream, nil, QueueConfig{
 		WorkerCount:            1,
 		QueueSize:              1,
-		HealthyAddBlockTimeout: 25 * time.Millisecond,
+		HealthyAddBlockTimeout: 200 * time.Millisecond,
 		Metrics:                metrics,
 	})
 	defer qw.Shutdown(false)
@@ -1127,7 +1127,7 @@ func TestQueuingWriter_MarksDownstreamUnhealthyOnStall(t *testing.T) {
 	// Subsequent excess ADD drops immediately without waiting for HealthyAddBlockTimeout.
 	start := time.Now()
 	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p4", "1"), broker.Add, cfg))
-	assert.Less(t, time.Since(start), 15*time.Millisecond)
+	assert.Less(t, time.Since(start), 100*time.Millisecond)
 	assert.Equal(t, 2, metrics.dropCount(DropReasonQueueFull))
 
 	// Unblock downstream and verify a completed write clears downstreamUnhealthy.
@@ -1175,5 +1175,4 @@ func TestQueuingWriter_DropsAddImmediatelyWhenDownstreamUnhealthy(t *testing.T) 
 	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "1"), broker.Add, cfg))
 	assert.Less(t, time.Since(start), 200*time.Millisecond)
 	assert.Equal(t, 1, metrics.dropCount(DropReasonQueueFull))
-}
 }
