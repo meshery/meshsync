@@ -104,7 +104,8 @@ func isBlacklisted(blackList []string, name string) bool {
 // for every other version of them while their infrastructure is not enabled: a
 // CRD is registered under the first version it lists, which can differ from the
 // version the signature names. Another version of an enabled infrastructure stays
-// in Tier-1, because Tier-3 only watches the version in the signature.
+// in Tier-1, because Tier-3 only watches the version in the signature. Whitelist
+// entries that name a CRD do not pass through here.
 func (h *Handler) isTier3ManagedCRD(discoveryCfg *config.DiscoveryConfig, name string) bool {
 	if discoveryCfg == nil || discoveryCfg.Mode != config.DiscoveryModeTiered {
 		return false
