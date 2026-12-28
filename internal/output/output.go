@@ -16,13 +16,20 @@ type Writer interface {
 	) error
 }
 
+// ShutdownableWriter is an optional interface implemented by output writers
+// that manage background goroutines or buffers (such as QueuingWriter) and need
+// a graceful stop hook on discovery resync or process shutdown.
+type ShutdownableWriter interface {
+	Shutdown(drain bool)
+}
+
 func isNil(v any) bool {
 	if v == nil {
 		return true
 	}
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
-	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Ptr, reflect.Slice:
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
 		return rv.IsNil()
 	default:
 		return false

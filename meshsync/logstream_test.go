@@ -2,6 +2,7 @@ package meshsync
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -21,14 +22,15 @@ import (
 )
 
 const (
-	testLogNamespace = "default"
-	testLogPod       = "web-0"
-	testLogContainer = "app"
-	testLogSubject   = "logs.test"
-	testViewer1ID    = "viewer-1"
-	testViewer2ID    = "viewer-2"
-	testFirstLine    = "line-1\n"
-	testSecondLine   = "line-2\n"
+	testLogNamespace   = "default"
+	testLogPod         = "web-0"
+	testLogContainer   = "app"
+	testLogSubject     = "logs.test"
+	testViewer1ID      = "viewer-1"
+	testViewer2ID      = "viewer-2"
+	testFirstLine      = "line-1\n"
+	testSecondLine     = "line-2\n"
+	testStopRequestKey = "stop"
 )
 
 func TestPodLogOptionsTailLines(t *testing.T) {
@@ -152,7 +154,7 @@ func TestProcessLogRequestDeduplicatesSameRequestID(t *testing.T) {
 
 	stop := viewer
 	stop.Stop = true
-	if err := h.processLogRequest(model.LogRequests{"stop": stop}, cfg); err != nil {
+	if err := h.processLogRequest(model.LogRequests{testStopRequestKey: stop}, cfg); err != nil {
 		t.Fatalf("stop viewer: %v", err)
 	}
 	waitForSessionAbsent(t, h, logSessionID(viewer))
@@ -368,4 +370,155 @@ func deref(p *int64) any {
 		return nil
 	}
 	return *p
+}
+
+type trackingReadCloser struct {
+	closed atomic.Bool
+}
+
+func (r *trackingReadCloser) Read(_ []byte) (int, error) {
+	return 0, io.EOF
+}
+
+func (r *trackingReadCloser) Close() error {
+	r.closed.Store(true)
+	return nil
+}
+
+func TestStreamLogsNilLogAndStreamErrorDoesNotPanic(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "log stream unavailable", http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+
+	clientset, err := kubernetes.NewForConfig(&rest.Config{Host: srv.URL})
+	if err != nil {
+		t.Fatalf("new clientset: %v", err)
+	}
+
+	stopCh := channels.NewStopChannel()
+	defer close(stopCh)
+
+	h := &Handler{
+		kubeClient:  &mesherykube.Client{KubeClient: clientset},
+		Broker:      channel.NewChannelBrokerHandler(),
+		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+	}
+
+	req := model.LogRequest{ID: "nil-log-err", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
+	id := logSessionID(req)
+	h.addSession(id)
+
+	h.streamLogs(id, req, config.ListenerConfig{PublishTo: testLogSubject})
+
+	if _, ok := h.getSession(id); ok {
+		t.Fatalf("session %q should be deleted after stream error", id)
+	}
+}
+
+func TestStreamLogsNilBrokerDoesNotPanic(t *testing.T) {
+	stopCh := channels.NewStopChannel()
+	defer close(stopCh)
+
+	h := &Handler{
+		kubeClient:  &mesherykube.Client{KubeClient: &kubernetes.Clientset{}},
+		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+	}
+
+	req := model.LogRequest{ID: testNilBrokerID, Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer}
+	id := logSessionID(req)
+	h.addSession(id)
+
+	h.streamLogs(id, req, config.ListenerConfig{PublishTo: testLogSubject})
+
+	if _, ok := h.getSession(id); ok {
+		t.Fatalf("session %q should be deleted when Broker is nil", id)
+	}
+}
+
+func TestAwaitLogStreamStopNilLogDoesNotPanic(t *testing.T) {
+	t.Run("session stop", func(t *testing.T) {
+		stopCh := channels.NewStopChannel()
+		defer close(stopCh)
+
+		h := &Handler{
+			channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+		}
+		id := "logs.default.web-0.app.stop-session"
+		h.addSession(id)
+		h.stopSession(id)
+
+		rc := &trackingReadCloser{}
+		h.awaitLogStreamStop(id, rc, make(chan struct{}))
+
+		if !rc.closed.Load() {
+			t.Fatal("expected resp to be closed on session stop")
+		}
+	})
+
+	t.Run("global stop", func(t *testing.T) {
+		stopCh := channels.NewStopChannel()
+		close(stopCh)
+
+		h := &Handler{
+			channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+		}
+		id := "logs.default.web-0.app.stop-global"
+		h.addSession(id)
+
+		rc := &trackingReadCloser{}
+		h.awaitLogStreamStop(id, rc, make(chan struct{}))
+
+		if !rc.closed.Load() {
+			t.Fatal("expected resp to be closed on global stop")
+		}
+	})
+}
+
+func TestLogStreamStopCancelsInFlightStreamContext(t *testing.T) {
+	inFlight := make(chan struct{})
+	ctxCanceled := make(chan struct{})
+	var inFlightOnce atomic.Bool
+
+	h, _ := newLogStreamServerHarness(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if inFlightOnce.CompareAndSwap(false, true) {
+			close(inFlight)
+		}
+		<-r.Context().Done()
+		close(ctxCanceled)
+	}))
+
+	req := model.LogRequest{
+		ID:        "req-inflight-stop",
+		Namespace: testLogNamespace,
+		Name:      testLogPod,
+		Container: testLogContainer,
+		Follow:    true,
+	}
+	id := logSessionID(req)
+
+	if err := h.processLogRequest(model.LogRequests{"1": req}, config.ListenerConfig{PublishTo: testLogSubject}); err != nil {
+		t.Fatalf("processLogRequest start: %v", err)
+	}
+
+	select {
+	case <-inFlight:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for in-flight pod log Stream(ctx) request")
+	}
+
+	stop := req
+	stop.Stop = true
+	if err := h.processLogRequest(model.LogRequests{testStopRequestKey: stop}, config.ListenerConfig{PublishTo: testLogSubject}); err != nil {
+		t.Fatalf("processLogRequest stop: %v", err)
+	}
+
+	select {
+	case <-ctxCanceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("expected Stop: true to cancel in-flight GetLogs().Stream(ctx) context")
+	}
+
+	waitForSessionAbsent(t, h, id)
+	h.sessionsWg.Wait()
 }

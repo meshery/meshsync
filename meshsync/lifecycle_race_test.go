@@ -40,7 +40,7 @@ func newLifecycleTestHandler(t *testing.T) (*Handler, chan struct{}) {
 			channels.Stop:   channels.StopChannel(stopCh),
 			channels.ReSync: make(channels.ReSyncChannel),
 		},
-		sessions:         make(map[string]channels.StructChannel),
+		sessions:         make(map[string]channels.StopChannel),
 		outputFiltration: internalconfig.OutputFiltrationContainer{},
 		InformerUpdater:  func() error { return nil },
 		DiscoveryStarter: func(ch chan struct{}) { <-ch },
@@ -176,7 +176,9 @@ func (c *raceDetectingConfigHandler) SetObject(key string, value interface{}) er
 }
 
 func (c *raceDetectingConfigHandler) GetObject(key string, result interface{}) error {
-	c.getCount.Add(1)
+	if key == internalconfig.ResourcesKey {
+		c.getCount.Add(1)
+	}
 	if c.inSet.Load() {
 		c.overlap.Store(true)
 	}

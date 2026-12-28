@@ -10,6 +10,7 @@ MeshSync has three tiers: unit tests, integration tests against a real kind clus
 - Single test: `go test ./internal/pipeline/... -run TestName -count=1`
 - `make coverage-report` - `go test -v ./... -coverprofile cover.out` then renders `cover.html`.
 - `make mod-tidy` - `go mod tidy`; run after any dependency change.
+- CLI entry point (`main_test.go`, `main_exec_test.go`): unit tests call `run` with a stub startup function; executable tests re-run the test binary as `meshsync` (via `TestMain`) to check real exit codes, stdout and stderr. `TestBuiltBinaryVersionLdflags` builds the binary with the Dockerfile's `-ldflags` and is skipped under `-short`, so run `go test -run TestBuiltBinaryVersionLdflags -count=1 .` when changing build-time variables.
 
 ## Integration Tests
 
@@ -26,3 +27,4 @@ Tests prove behavior in isolation; they do not prove the discovery pipeline actu
 - `.github/workflows/ci.yml` - lint + unit tests on PRs.
 - `.github/workflows/integration-tests-ci.yml` - the integration-test cycle.
 - `.github/workflows/error-codes-updater.yml` - runs on push to `master` for `**.go` changes; see [errors](errors.md).
+- `.github/workflows/multi-platform.yml` - builds and pushes the multi-arch image. Only a release build (a published release, a pushed `v*` tag, or a manual run given `release-ver`) gets the `stable` channel and the version tags (`X.Y.Z`, `stable-vX.Y.Z`); a push to `master` pushes only `edge-latest` and `edge-<sha>`, so it never replaces a released version's image. A manual run given `release-ver` builds that tag. After changing its checkout, "Identify Release Values", "Docker Meta" or build steps, run `bash .github/scripts/multi-platform-release-values_test.sh`, which runs the step's script for each trigger against a stub tag list and checks the ref the checkout step picks, the image tags the metadata step enables, and that the build and the `{{sha}}` tag both use the workspace checkout. It builds and pushes nothing.
