@@ -1,6 +1,8 @@
 package meshsync
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -9,7 +11,7 @@ import (
 )
 
 func newSessionsHandler() *Handler {
-	return &Handler{sessions: make(map[string]channels.StructChannel)}
+	return &Handler{sessions: make(map[string]channels.StopChannel)}
 }
 
 func TestAddSessionIsIdempotent(t *testing.T) {
@@ -70,19 +72,25 @@ func TestSessionsConcurrentAccess(t *testing.T) {
 	wg.Wait()
 }
 
-func TestAddSessionChannelIsBuffered(t *testing.T) {
+func TestStopSessionBroadcastsAndIsIdempotent(t *testing.T) {
 	h := newSessionsHandler()
 	ch, created := h.addSession("s")
 	if !created {
 		t.Fatal("expected the session to be created")
 	}
-	// The session channel must be buffered: exec/log-stream send stop signals
-	// non-blocking, so a stop that arrives before the receiver is ready must land
-	// in the buffer rather than being dropped.
-	select {
-	case ch <- struct{}{}:
-	default:
-		t.Fatal("session channel is unbuffered: a non-blocking stop signal was dropped")
+
+	// Closing via stopSession must broadcast to multiple observers and never
+	// panic when called repeatedly or for a missing session id.
+	h.stopSession("s")
+	h.stopSession("s")
+	h.stopSession("missing")
+
+	for i := 0; i < 3; i++ {
+		select {
+		case <-ch:
+		default:
+			t.Fatalf("observer %d did not see closed session channel", i)
+		}
 	}
 }
 
@@ -96,5 +104,52 @@ func TestAddSessionInitializesNilMap(t *testing.T) {
 	}
 	if _, ok := h.getSession("s"); !ok {
 		t.Fatal("session should be retrievable after lazy initialization")
+	}
+}
+
+func TestNilHandlerSessionHelpersDoNotPanic(t *testing.T) {
+	var h *Handler
+
+	if ch, created := h.addSession("s"); created || ch != nil {
+		t.Fatalf("nil Handler.addSession = (%v, %v), want (nil, false)", ch, created)
+	}
+	if ch, ok := h.getSession("s"); ok || ch != nil {
+		t.Fatalf("nil Handler.getSession = (%v, %v), want (nil, false)", ch, ok)
+	}
+	h.stopSession("s")
+	h.deleteSession("s")
+	if ids := h.activeSessionIDs(); ids != nil {
+		t.Fatalf("nil Handler.activeSessionIDs = %v, want nil", ids)
+	}
+}
+
+func TestNilHandlerStopHelpersDoNotPanic(t *testing.T) {
+	var h *Handler
+
+	h.SetStopChannel(make(chan struct{}))
+	select {
+	case <-h.stopSignal():
+	default:
+		t.Fatal("nil Handler.stopSignal should return a closed channel")
+	}
+
+	ctx, cancel := h.stopContext()
+	defer cancel()
+	if !errors.Is(ctx.Err(), context.Canceled) {
+		t.Fatalf("nil Handler.stopContext err = %v, want context.Canceled", ctx.Err())
+	}
+
+	sctx, scancel := h.sessionContext(make(chan struct{}))
+	defer scancel()
+	if !errors.Is(sctx.Err(), context.Canceled) {
+		t.Fatalf("nil Handler.sessionContext err = %v, want context.Canceled", sctx.Err())
+	}
+
+	ran := false
+	if h.trackSession(func() { ran = true }) {
+		t.Fatal("nil Handler.trackSession = true, want false")
+	}
+	if ran {
+		t.Fatal("nil Handler.trackSession should not execute callback")
 	}
 }

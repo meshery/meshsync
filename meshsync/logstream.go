@@ -26,15 +26,9 @@ func (h *Handler) processLogRequest(obj interface{}, cfg config.ListenerConfig) 
 	for _, req := range reqs {
 		id := logSessionID(req)
 		if bool(req.Stop) {
-			// Stop request: signal the running stream, if any, to close.
-			// Non-blocking: the stream may already be closing and no longer
-			// receiving, so a plain send could freeze this loop.
-			if ch, ok := h.getSession(id); ok {
-				select {
-				case ch <- struct{}{}:
-				default:
-				}
-			}
+			// Stop request: close the session's broadcast channel, if any, so
+			// both an in-flight Stream(ctx) and awaitLogStreamStop wake up.
+			h.stopSession(id)
 			continue
 		}
 		if _, created := h.addSession(id); created {
@@ -63,7 +57,12 @@ func (h *Handler) streamLogs(id string, req model.LogRequest, cfg config.Listene
 		return
 	}
 
-	ctx, cancel := h.stopContext()
+	sessionCh, ok := h.getSession(id)
+	if !ok {
+		return
+	}
+
+	ctx, cancel := h.sessionContext(sessionCh)
 	defer cancel()
 
 	resp, err := h.kubeClient.KubeClient.CoreV1().Pods(req.Namespace).GetLogs(req.Name, podLogOptions(req)).Stream(ctx)

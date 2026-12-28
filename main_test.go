@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"reflect"
 	"strings"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/meshery/meshsync/internal/config"
+	libmeshsync "github.com/meshery/meshsync/pkg/lib/meshsync"
 )
 
 const (
@@ -16,6 +18,8 @@ const (
 	unknownFlag      = "--not-a-flag"
 	unknownFlagError = "flag provided but not defined: -not-a-flag"
 	positionalArg    = "extra"
+	exitAfterSyncArg = "-" + exitAfterSyncFlag
+	fileOutputArg    = "-output=file"
 	positionalError  = "unexpected argument(s): extra\n"
 	testVersion      = "v1.0.4"
 	testCommit       = "1a2b3c4d"
@@ -71,7 +75,7 @@ func TestRunWithoutVersionStartsMeshSync(t *testing.T) {
 		{
 			name: "defaults",
 			args: nil,
-			want: cliOptions{outputMode: config.OutputModeBroker, stopAfterDuration: -1},
+			want: cliOptions{outputMode: config.OutputModeBroker, stopAfterDuration: -1, syncTimeout: 2 * time.Minute},
 		},
 		{
 			name: "explicit false with options",
@@ -89,6 +93,27 @@ func TestRunWithoutVersionStartsMeshSync(t *testing.T) {
 				outputNamespaces:  []string{"default", "agile-otter"},
 				outputResources:   []string{"pod", "service"},
 				stopAfterDuration: 8 * time.Second,
+				syncTimeout:       2 * time.Minute,
+			},
+		},
+		{
+			name: "one-shot with the default timeout",
+			args: []string{fileOutputArg, exitAfterSyncArg},
+			want: cliOptions{
+				outputMode:        config.OutputModeFile,
+				stopAfterDuration: -1,
+				exitAfterSync:     true,
+				syncTimeout:       2 * time.Minute,
+			},
+		},
+		{
+			name: "one-shot with a timeout",
+			args: []string{fileOutputArg, exitAfterSyncArg, "-syncTimeout", "30s"},
+			want: cliOptions{
+				outputMode:        config.OutputModeFile,
+				stopAfterDuration: -1,
+				exitAfterSync:     true,
+				syncTimeout:       30 * time.Second,
 			},
 		},
 	}
@@ -127,6 +152,12 @@ func TestRunFlagErrorsAndHelp(t *testing.T) {
 		{args: []string{unknownFlag, versionFlag}, wantCode: 2, wantStderr: unknownFlagError},
 		{args: []string{"-stopAfter=soon", versionFlag}, wantCode: 2, wantStderr: `invalid value "soon" for flag -stopAfter`},
 		{args: []string{"-version=maybe"}, wantCode: 2, wantStderr: `invalid boolean value "maybe" for -version`},
+		{args: []string{exitAfterSyncArg}, wantCode: 2, wantStderr: "-exitAfterSync requires -output file"},
+		{args: []string{"-syncTimeout=1m"}, wantCode: 2, wantStderr: "-syncTimeout requires -exitAfterSync"},
+		{args: []string{fileOutputArg, "-exitAfterSync=false", "-syncTimeout=1m"}, wantCode: 2, wantStderr: "-syncTimeout requires -exitAfterSync"},
+		{args: []string{fileOutputArg, exitAfterSyncArg, "-stopAfter=8s"}, wantCode: 2, wantStderr: "-exitAfterSync cannot be used with -stopAfter"},
+		{args: []string{fileOutputArg, exitAfterSyncArg, "-syncTimeout=0"}, wantCode: 2, wantStderr: "-syncTimeout must be greater than zero"},
+		{args: []string{fileOutputArg, exitAfterSyncArg, "-syncTimeout=-1s"}, wantCode: 2, wantStderr: "-syncTimeout must be greater than zero"},
 	}
 
 	for _, tt := range tests {
@@ -212,5 +243,25 @@ func TestRunVersionReportsWriteFailure(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), io.ErrClosedPipe.Error()) {
 		t.Errorf("stderr = %q, want the write error", stderr.String())
+	}
+}
+
+func TestExitCodeFor(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want int
+	}{
+		{name: "success", err: nil, want: 0},
+		{name: "startup error", err: io.ErrUnexpectedEOF, want: 1},
+		{name: "incomplete snapshot", err: &libmeshsync.IncompleteSyncError{Missing: []string{"pods.v1."}}, want: 3},
+		{name: "wrapped incomplete snapshot", err: errors.Join(io.EOF, &libmeshsync.IncompleteSyncError{}), want: 3},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := exitCodeFor(tt.err); got != tt.want {
+				t.Errorf("exit code = %d, want %d", got, tt.want)
+			}
+		})
 	}
 }

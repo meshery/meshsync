@@ -11,6 +11,11 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+const (
+	exitAfterSyncSnapshotFile   = "meshery-cluster-snapshot-integration-test-file-mode-02.yaml"
+	exitAfterSyncIncompleteFile = "meshery-cluster-snapshot-integration-test-file-mode-03.yaml"
+)
+
 var meshSyncBinaryWithK8SClusterFileModeTestCasesData []meshsyncBinaryWithK8SClusterTestsCasesStruct = []meshsyncBinaryWithK8SClusterTestsCasesStruct{
 	{
 		name: "output mode file: must not receive message from queue",
@@ -126,6 +131,46 @@ var meshSyncBinaryWithK8SClusterFileModeTestCasesData []meshsyncBinaryWithK8SClu
 					assert.Equal(t, expectedNamespace, namespace, "namespace must match expected namespace")
 				}
 			}
+		},
+	},
+	{
+		name: "output mode file: exitAfterSync must end by itself with a complete snapshot",
+		meshsyncCMDArgs: []string{
+			"--output=file",
+			"--exitAfterSync",
+			"--syncTimeout", "1m",
+			"--outputResources=namespace,deployment",
+			"--outputFile=" + exitAfterSyncSnapshotFile,
+		},
+		setupHooks: []func(){
+			func() { os.RemoveAll(exitAfterSyncSnapshotFile) },
+		},
+		finalHandler: func(t *testing.T, _ map[string]any) {
+			data, err := os.ReadFile(exitAfterSyncSnapshotFile)
+			assert.NoError(t, err)
+			snapshot := string(data)
+			assert.Contains(t, snapshot, "kind: Deployment")
+			assert.Contains(t, snapshot, "kind: Namespace")
+			assert.Contains(t, snapshot, "name: "+testCustomNamespace)
+		},
+	},
+	{
+		name: "output mode file: exitAfterSync must fail for a requested resource the cluster does not have",
+		meshsyncCMDArgs: []string{
+			"--output=file",
+			"--exitAfterSync",
+			"--syncTimeout", "1m",
+			"--outputResources=deployment,doesnotexist",
+			"--outputFile=" + exitAfterSyncIncompleteFile,
+		},
+		setupHooks: []func(){
+			func() { os.RemoveAll(exitAfterSyncIncompleteFile) },
+		},
+		expectedExitCode: 3,
+		finalHandler: func(t *testing.T, _ map[string]any) {
+			data, err := os.ReadFile(exitAfterSyncIncompleteFile)
+			assert.NoError(t, err)
+			assert.Contains(t, string(data), "kind: Deployment", "the partial file must be kept")
 		},
 	},
 }

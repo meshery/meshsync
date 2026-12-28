@@ -181,6 +181,21 @@ func TestSameWatchListComparesDiscoveryConfig(t *testing.T) {
 		BlackList: []string{testPodsPipeline},
 		Discovery: &DiscoveryConfig{Mode: DiscoveryModeTiered, EnabledInfra: []string{testInfraIstio}},
 	}))
+	assert.True(t, SameWatchList(&MeshsyncConfig{
+		BlackList: []string{testPodsPipeline},
+		Discovery: &DiscoveryConfig{
+			Mode:          DiscoveryModeTiered,
+			EnabledInfra:  []string{testInfraIstio, testInfraLinkerd},
+			DisabledInfra: []string{testInfraLinkerd, testInfraIstio},
+		},
+	}, &MeshsyncConfig{
+		BlackList: []string{testPodsPipeline},
+		Discovery: &DiscoveryConfig{
+			Mode:          DiscoveryModeTiered,
+			EnabledInfra:  []string{" " + testInfraLinkerd + " ", testInfraIstio},
+			DisabledInfra: []string{testInfraIstio, testInfraLinkerd},
+		},
+	}))
 	assert.False(t, SameWatchList(base, withTiered))
 	assert.False(t, SameWatchList(withTiered, withDifferentInfra))
 }

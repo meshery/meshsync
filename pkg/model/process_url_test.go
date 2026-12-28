@@ -13,23 +13,23 @@ import (
 // url.ParseRequestURI rejects the URL, so the Service is published with no URL.
 func TestParseListServiceIPv6ClusterIPURL(t *testing.T) {
 	obj := unstructured.Unstructured{Object: map[string]interface{}{
-		"apiVersion": "v1",
-		"kind":       "Service",
-		"metadata": map[string]interface{}{
-			"name":          "web",
-			k8sKeyNamespace: "default",
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       testServiceKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      testAppLabel,
+			k8sKeyNamespace: testDefaultNamespace,
 			k8sKeyUID:       "svc-uid-2",
 		},
-		"spec": map[string]interface{}{
-			"type":      "ClusterIP",
-			"clusterIP": "fd00::10",
-			"ports": []interface{}{
-				map[string]interface{}{"name": "http", "port": int64(80), "protocol": "TCP"},
+		k8sKeySpec: map[string]interface{}{
+			k8sKeyType:      k8sServiceTypeClusterIP,
+			k8sKeyClusterIP: "fd00::10",
+			k8sKeyPorts: []interface{}{
+				map[string]interface{}{k8sKeyName: k8sPortNameHTTP, k8sKeyPort: int64(80), k8sKeyProtocol: k8sKeyProtocolTCP},
 			},
 		},
 	}}
 
-	kr := ParseList(obj, broker.Add, "cluster-1")
+	kr := ParseList(obj, broker.Add, testClusterID)
 
 	caps, ok := kr.ComponentMetadata["capabilities"].(map[string]interface{})
 	if !ok {

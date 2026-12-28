@@ -5,7 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
-	"slices"
+	"reflect"
+	"strings"
 	"time"
 
 	"github.com/meshery/meshkit/broker"
@@ -13,6 +14,7 @@ import (
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -57,6 +59,7 @@ func (h *Handler) startAndTrackDiscoveryLocked() {
 }
 
 func (h *Handler) runDiscovery(pipelineCh chan struct{}) {
+	defer h.Snapshot.Finish()
 	if h.DiscoveryStarter != nil {
 		h.DiscoveryStarter(pipelineCh)
 		return
@@ -79,6 +82,16 @@ func (h *Handler) stopCurrentDiscoveryLocked() {
 	}
 }
 
+// resyncRequests returns the channel Run takes resync requests from. A one-shot
+// run ignores them: a restart would leave a half-finished snapshot.
+func (h *Handler) resyncRequests() <-chan struct{} {
+	if h.Snapshot != nil {
+		return nil
+	}
+	_, resyncCh := h.getSystemChannels()
+	return resyncCh
+}
+
 func (h *Handler) updateInformer() error {
 	if h.InformerUpdater != nil {
 		return h.InformerUpdater()
@@ -90,7 +103,7 @@ func (h *Handler) updateInformer() error {
 // must not be invoked concurrently on the same Handler: debounce and discovery
 // lifecycle state live on the struct.
 func (h *Handler) Run() {
-	_, resyncCh := h.getSystemChannels()
+	resyncCh := h.resyncRequests()
 	stopCh := h.stopSignal()
 
 	debounceDur := h.DebounceDuration
@@ -116,9 +129,14 @@ func (h *Handler) Run() {
 
 		h.logDebugf("Run: Shutting down Tier-3 pipelines...")
 		h.ShutdownTier3Pipelines()
+		h.stopDelegatedRetry()
 		h.logDebugf("Run: Tier-3 pipelines shut down.")
 
 		h.ShutdownInformer()
+
+		// Drain and shut down the active QueuingWriter after all informers have
+		// stopped emitting, so workers flush pending events and exit before Run returns.
+		h.drainCurrentQueue()
 
 		h.logDebugf("Run: Waiting for active session goroutines to complete...")
 		h.sessionsWg.Wait()
@@ -138,6 +156,11 @@ loop:
 		select {
 		case <-stopCh:
 			h.logDebugf("Run: Received stop signal. Breaking loop.")
+			break loop
+
+		// Never ready in continuous mode, where Snapshot is nil.
+		case <-h.Snapshot.Done():
+			h.logDebugf("Run: One-shot discovery finished. Breaking loop.")
 			break loop
 
 		case <-resyncCh:
@@ -198,10 +221,17 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 		}
 	}
 
-	// Update informer before starting new discovery
+	// Update informer before starting new discovery. If replacement fails, the
+	// previous informer factory may already be stopped, so drain the queue and
+	// leave discovery paused rather than restarting on a dead factory.
 	if err := h.updateInformer(); err != nil {
 		h.logError(ErrNewInformer(err))
+		h.drainCurrentQueue()
+		return false
 	}
+	// Drain the previous discovery run's output queue now that its informers
+	// have been shut down, before starting a fresh discovery run and queue.
+	h.drainCurrentQueue()
 
 	h.lifecycleMu.Lock()
 	if h.stopped {
@@ -239,15 +269,18 @@ func (h *Handler) UpdateInformer() error {
 
 func (h *Handler) ShutdownInformer() {
 	h.lifecycleMu.Lock()
-	defer h.lifecycleMu.Unlock()
-	if h.informer != nil {
+	inf := h.informer
+	// Informer is nulled before shutdown so that the deferred ShutdownInformer call
+	// in pkg/lib/meshsync/meshsync.go remains an idempotent safe no-op.
+	h.informer = nil
+	h.lifecycleMu.Unlock()
+
+	if inf != nil {
 		h.logDebugf("Shutting down informer...")
-		h.informer.Shutdown()
-		// Informer is nulled after shutdown so that the deferred ShutdownInformer call
-		// in pkg/lib/meshsync/meshsync.go remains an idempotent safe no-op.
-		h.informer = nil
+		inf.Shutdown()
 		h.logDebugf("Shutting down informer done.")
 	}
+	h.drainCurrentQueue()
 }
 
 // requestChannelBuffer bounds how many broker requests can queue on reqChan so
@@ -256,17 +289,19 @@ func (h *Handler) ShutdownInformer() {
 // Unsubscribe takes effect (matching execInputChannelBuffer in exec.go).
 const requestChannelBuffer = 256
 
+var (
+	requestSubscribeBaseBackoff = 500 * time.Millisecond
+	requestSubscribeMaxBackoff  = 30 * time.Second
+	onRequestBackoffWait        func()
+)
+
 func (h *Handler) ListenToRequests() {
-	listenerConfigs, err := h.loadListenerConfigs()
-	if err != nil {
-		h.logError(err)
+	reqChan, subject, listenerConfigs, ok := h.subscribeRequestLoop()
+	if !ok {
+		h.logDebugf("Stopping ListenToRequests")
+		return
 	}
-	reqChan, subject, err := h.initRequestListener(listenerConfigs)
-	if err != nil {
-		h.logError(ErrSubscribeRequest(err))
-	} else {
-		defer h.unsubscribeRequestListener(subject)
-	}
+	defer h.unsubscribeRequestListener(subject)
 
 loop:
 	for {
@@ -282,6 +317,83 @@ loop:
 		}
 	}
 	h.logDebugf("Stopping ListenToRequests")
+}
+
+// subscribeRequestLoop retries loading listener config and subscribing to the
+// request subject with bounded exponential backoff so a transient failure
+// never silently black-holes control requests until restart. Repeated identical
+// errors are downgraded to debug after the first error log to avoid flooding
+// logs on permanent failures.
+func (h *Handler) subscribeRequestLoop() (chan *broker.Message, string, map[string]config.ListenerConfig, bool) {
+	stopCh := h.stopSignal()
+	if h.Broker == nil {
+		// No broker will appear later; log once and wait for stop without retry churn.
+		if _, err := h.loadListenerConfigs(); err != nil {
+			h.logError(err)
+		}
+		h.logError(ErrSubscribeRequest(ErrNilBroker()))
+		<-stopCh
+		return nil, "", nil, false
+	}
+
+	delay := requestSubscribeBaseBackoff
+	lastErr := ""
+	for {
+		reqChan, subject, listenerConfigs, err := h.attemptRequestSubscribe()
+		if err == nil {
+			return reqChan, subject, listenerConfigs, true
+		}
+		if msg := err.Error(); msg != lastErr {
+			h.logError(err)
+			lastErr = msg
+		} else {
+			h.logDebugf("Retrying request-stream subscribe after error: %s", msg)
+		}
+		if !waitRequestBackoff(stopCh, jitteredDelay(delay)) {
+			return nil, "", nil, false
+		}
+		delay = min(delay*2, requestSubscribeMaxBackoff)
+	}
+}
+
+func (h *Handler) attemptRequestSubscribe() (chan *broker.Message, string, map[string]config.ListenerConfig, error) {
+	listenerConfigs, err := h.loadListenerConfigs()
+	if err != nil {
+		return nil, "", nil, err
+	}
+	if strings.TrimSpace(listenerConfigs[config.RequestStream].SubscribeTo) == "" {
+		return nil, "", nil, ErrSubscribeRequest(ErrInvalidRequest)
+	}
+	reqChan, subject, subErr := h.initRequestListener(listenerConfigs)
+	if subErr != nil {
+		return nil, "", nil, ErrSubscribeRequest(subErr)
+	}
+	return reqChan, subject, listenerConfigs, nil
+}
+
+func jitteredDelay(d time.Duration) time.Duration {
+	if d <= 1 {
+		return d
+	}
+	half := d / 2
+	return half + time.Duration(rand.Int64N(int64(half)+1))
+}
+
+func waitRequestBackoff(stopCh <-chan struct{}, d time.Duration) bool {
+	if stopChannelClosed(stopCh) {
+		return false
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	if onRequestBackoffWait != nil {
+		onRequestBackoffWait()
+	}
+	select {
+	case <-stopCh:
+		return false
+	case <-timer.C:
+		return true
+	}
 }
 
 // loadListenerConfigs reads the broker listener configuration. ListenersKey is
@@ -374,6 +486,33 @@ func (h *Handler) handleLogRequest(
 	}
 }
 
+// stopChannelClosed reports whether stopCh has already been closed.
+func stopChannelClosed(stopCh <-chan struct{}) bool {
+	if stopCh == nil {
+		return false
+	}
+	select {
+	case <-stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+// tryAcquireSnapshotSlot enforces at most one in-flight informer-store
+// snapshot without queueing extra goroutines behind a busy publish.
+func (h *Handler) tryAcquireSnapshotSlot() (func(), bool) {
+	h.snapshotOnce.Do(func() {
+		h.snapshotSem = make(chan struct{}, 1)
+	})
+	select {
+	case h.snapshotSem <- struct{}{}:
+		return func() { <-h.snapshotSem }, true
+	default:
+		return nil, false
+	}
+}
+
 // TODO: Add this to the broker pkg
 func (h *Handler) handleInformerStoreRequest(request *broker.Message) {
 	if h.Broker == nil {
@@ -394,12 +533,55 @@ func (h *Handler) handleInformerStoreRequest(request *broker.Message) {
 		return
 	}
 
-	objects := splitIntoMultipleSlices(h.listStoreObjects(), 5) //  performance of NATS is bound to degrade if huge messages are sent
-	h.logDebugf("Publishing the data from informer stores to the subject: %s", payload.Reply)
+	stopCh := h.stopSignal()
+	if stopChannelClosed(stopCh) {
+		h.logDebugf("Dropping informer-store request: stop signal received")
+		return
+	}
 
-	for _, batch := range objects {
-		if err := h.Broker.Publish(payload.Reply, &broker.Message{Object: batch}); err != nil {
+	release, ok := h.tryAcquireSnapshotSlot()
+	if !ok {
+		h.logWarnf("Dropping informer-store request for %q: snapshot already in flight", payload.Reply)
+		return
+	}
+
+	if !h.trackSession(func() {
+		h.publishInformerStore(payload.Reply, stopCh)
+		ctx, cancel := h.newInventoryRound()
+		defer cancel()
+		// A slow API server must not hold up the next snapshot.
+		release()
+		h.publishInventories(ctx, h.watchedResources())
+	}) {
+		release()
+		h.logDebugf("Dropping informer-store request: handler already stopped")
+	}
+}
+
+func (h *Handler) publishInformerStore(reply string, stopCh <-chan struct{}) {
+	parsedObjects, ok := h.listStoreObjectsWithStop(stopCh)
+	if !ok {
+		h.logDebugf("Aborting informer-store snapshot publish: stop signal received")
+		return
+	}
+
+	h.logDebugf("Publishing the data from informer stores to the subject: %s", reply)
+
+	for len(parsedObjects) > 0 {
+		if stopChannelClosed(stopCh) {
+			h.logDebugf("Aborting informer-store snapshot publish: stop signal received")
+			return
+		}
+		n := nextBatchLen(parsedObjects)
+		batch := parsedObjects[:n:n]
+		parsedObjects = parsedObjects[n:]
+		// broker.Handler.Publish takes no context: MeshKit's NATS Publish writes
+		// into the client outbound buffer without waiting for the server, and
+		// ChannelBrokerHandler.Publish bounds waits via PublishToChannelDelay.
+		// A custom blocking Publish cannot be interrupted mid-call by stopCh.
+		if err := h.Broker.Publish(reply, &broker.Message{Object: batch}); err != nil {
 			h.logError(err)
+			h.logWarnf("Snapshot is missing: %s", resourceNames(batch))
 		}
 	}
 }
@@ -436,6 +618,20 @@ func (h *Handler) handleActiveExecRequest() {
 	}
 }
 
+func (h *Handler) serverVersion() string {
+	if h.Config != nil {
+		serverCfg := make(map[string]string)
+		if err := h.Config.GetObject(config.ServerKey, &serverCfg); err != nil {
+			if h.Log != nil {
+				h.Log.Debugf("falling back to default server version: %v", err)
+			}
+		} else if serverCfg["version"] != "" {
+			return serverCfg["version"]
+		}
+	}
+	return config.Server["version"]
+}
+
 func (h *Handler) publishMeshSyncMeta() {
 	h.logDebugf("Publishing MeshSync metadata to the subject")
 	if h.Broker == nil {
@@ -443,7 +639,7 @@ func (h *Handler) publishMeshSyncMeta() {
 		return
 	}
 	err := h.Broker.Publish("meshsync-meta", &broker.Message{
-		Object: config.Server["version"],
+		Object: h.serverVersion(),
 	})
 	if err != nil {
 		h.logError(err)
@@ -451,25 +647,67 @@ func (h *Handler) publishMeshSyncMeta() {
 	}
 }
 
-func (h *Handler) listStoreObjects() []model.KubernetesResource {
-	objects := make([]interface{}, 0)
-	h.storesMu.RLock()
-	stores := make([]cache.Store, 0, len(h.stores))
-	for _, v := range h.stores {
-		stores = append(stores, v)
+func appendUniqueStore(stores []cache.Store, seen map[cache.Store]struct{}, store cache.Store) []cache.Store {
+	if store == nil {
+		return stores
 	}
-	h.storesMu.RUnlock()
-	for _, v := range stores {
+	if reflect.TypeOf(store).Comparable() {
+		if _, exists := seen[store]; exists {
+			return stores
+		}
+		seen[store] = struct{}{}
+	}
+	return append(stores, store)
+}
+
+func (h *Handler) collectSnapshotStores() []cache.Store {
+	h.storesMu.RLock()
+	defer h.storesMu.RUnlock()
+
+	stores := make([]cache.Store, 0, len(h.stores))
+	seenStores := make(map[cache.Store]struct{}, len(h.stores))
+	for _, v := range h.stores {
+		stores = appendUniqueStore(stores, seenStores, v)
+	}
+	for _, infraStores := range h.tier3Stores {
+		for _, v := range infraStores {
+			stores = appendUniqueStore(stores, seenStores, v)
+		}
+	}
+	return stores
+}
+
+func (h *Handler) listStoreObjects() []model.KubernetesResource {
+	parsedObjects, _ := h.listStoreObjectsWithStop(nil)
+	return parsedObjects
+}
+
+func (h *Handler) listStoreObjectsWithStop(stopCh <-chan struct{}) ([]model.KubernetesResource, bool) {
+	objects := make([]interface{}, 0)
+	for _, v := range h.collectSnapshotStores() {
+		if stopChannelClosed(stopCh) {
+			return nil, false
+		}
 		objects = append(objects, v.List()...)
 	}
 	parsedObjects := make([]model.KubernetesResource, 0)
+	seenUIDs := make(map[string]struct{})
 	for _, obj := range objects {
+		if stopChannelClosed(stopCh) {
+			return nil, false
+		}
 		resource, ok := obj.(*unstructured.Unstructured)
-		if !ok {
+		if !ok || resource == nil {
 			continue
 		}
 		if !h.outputFiltration.NamespaceSet.Allows(resource.GetNamespace()) {
 			continue
+		}
+		if uid := string(resource.GetUID()); uid != "" {
+			if _, exists := seenUIDs[uid]; exists {
+				continue
+			}
+			seenUIDs[uid] = struct{}{}
 		}
 		parsedObjects = append(
 			parsedObjects,
@@ -480,7 +718,7 @@ func (h *Handler) listStoreObjects() []model.KubernetesResource {
 			),
 		)
 	}
-	return parsedObjects
+	return parsedObjects, true
 }
 
 const (
@@ -575,7 +813,14 @@ func (h *Handler) watchCRDsIteration() error {
 				h.logDebugf("meshsync::Handler::watchCRDsIteration crdWatcher.ResultChan() was closed")
 				return nil
 			}
-			h.handleCRDEvent(event)
+			switch {
+			case isCRDMutationEvent(event.Type):
+				h.handleCRDEvent(event)
+			case event.Type == watch.Error:
+				return ErrWatchCRDs(apierrors.FromObject(event.Object))
+			default:
+				// BOOKMARK carries no CRD spec state.
+			}
 		}
 	}
 }
@@ -595,7 +840,14 @@ func (h *Handler) createCRDWatcher(
 	).Watch(ctx, metav1.ListOptions{})
 }
 
+func isCRDMutationEvent(t watch.EventType) bool {
+	return t == watch.Added || t == watch.Modified || t == watch.Deleted
+}
+
 func (h *Handler) handleCRDEvent(event watch.Event) {
+	if !isCRDMutationEvent(event.Type) {
+		return
+	}
 	if event.Object == nil {
 		h.logDebugf("Handler::WatchCRDs::processEvent event.Object is nil, skipping")
 		return
@@ -716,8 +968,9 @@ func (h *Handler) applyCRDToPipelinesLocked(
 		// duplicate pipeline configs - which in turn register duplicate informer
 		// event handlers and double-publish every resource. Only register (and
 		// resync for) resources we are not already watching. A CRD named in the
-		// watch-list blacklist is never registered.
-		if pipelines.Contains(name) || slices.Contains(h.BlackList, name) {
+		// watch-list blacklist or managed by Tier-3 in tiered mode is not
+		// registered in Tier-1 global pipelines.
+		if pipelines.Contains(name) || isBlacklisted(h.BlackList, name) || h.isTier3ManagedCRD(h.loadDiscoveryConfigLocked(), name) {
 			return pipelines, false
 		}
 		return pipelines.Add(crdPipelineConfigFor(h.watchList, name)), true
@@ -734,27 +987,43 @@ func (h *Handler) applyCRDToPipelinesLocked(
 	}
 }
 
-// TODO: move this to meshkit
-// given [1,2,3,4,5,6,7,5,4,4] and 3 as its arguments, it would
-// return [[1,2,3], [4,5,6], [7,5,4], [4]]
-func splitIntoMultipleSlices(s []model.KubernetesResource, maxItmsPerSlice int) []([]model.KubernetesResource) {
-	result := make([]([]model.KubernetesResource), 0)
-	temp := make([]model.KubernetesResource, 0)
+const (
+	snapshotBatchItems = 5
+	// NATS allows 1048576 bytes by default. The gap is room for the envelope.
+	snapshotBatchBytes = 1_000_000
+)
 
-	for idx, val := range s {
-		temp = append(temp, val)
-		if ((idx + 1) % maxItmsPerSlice) == 0 {
-			result = append(result, temp)
-			temp = nil
-		}
-		if idx+1 == len(s) {
-			if len(temp) != 0 {
-				result = append(result, temp)
-			}
+// nextBatchLen returns how many leading objects fit in one message. It is at
+// least 1, so an object that is too big is sent alone and cannot sink others.
+// An object that fails to marshal is also sent alone, so Publish reports the error.
+func nextBatchLen(objects []model.KubernetesResource) int {
+	limit := min(len(objects), snapshotBatchItems)
+	total := 0
+	for i := range limit {
+		// Measure the JSON, since escaping can make it much bigger.
+		data, err := json.Marshal(objects[i])
+		total += len(data) + 1 // comma
+		if err != nil || total > snapshotBatchBytes {
+			return max(i, 1)
 		}
 	}
+	return limit
+}
 
-	return result
+func resourceNames(objects []model.KubernetesResource) string {
+	names := make([]string, 0, len(objects))
+	for _, obj := range objects {
+		name := obj.Kind
+		if meta := obj.KubernetesResourceMeta; meta != nil {
+			if meta.Namespace == "" {
+				name = fmt.Sprintf("%s %s", obj.Kind, meta.Name)
+			} else {
+				name = fmt.Sprintf("%s %s/%s", obj.Kind, meta.Namespace, meta.Name)
+			}
+		}
+		names = append(names, name)
+	}
+	return strings.Join(names, ", ")
 }
 
 // TODO: this is temp fix, original is here

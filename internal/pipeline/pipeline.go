@@ -11,6 +11,21 @@ import (
 
 var Name = internalconfig.PipelineNameKey
 
+// Option adjusts a Pipeline built by New.
+type Option func(*options)
+
+type options struct {
+	snapshot *Snapshot
+}
+
+// WithSnapshot makes the pipeline report to snapshot and wait on its deadline,
+// for one-shot runs. A nil snapshot changes nothing.
+func WithSnapshot(snapshot *Snapshot) Option {
+	return func(o *options) {
+		o.snapshot = snapshot
+	}
+}
+
 func New(
 	log logger.Handler,
 	informer dynamicinformer.DynamicSharedInformerFactory,
@@ -19,19 +34,27 @@ func New(
 	stopChan chan struct{},
 	clusterID string,
 	outputFiltration internalconfig.OutputFiltrationContainer,
+	opts ...Option,
 ) *Pipeline {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
+
 	// Stages are built fresh on every call. New runs once per discovery and again
 	// on each resync, so stages/steps never retain shut-down informer factories
 	// or closed stop channels across runs, and Run executes entirely per-instance
 	// without shared global state.
-	gdstage := newRegisterStage(internalconfig.GlobalResourceKey, log, informer, plConfigs[internalconfig.GlobalResourceKey], emit, clusterID, outputFiltration)
-	ldstage := newRegisterStage(internalconfig.LocalResourceKey, log, informer, plConfigs[internalconfig.LocalResourceKey], emit, clusterID, outputFiltration)
+	gdstage := newRegisterStage(internalconfig.GlobalResourceKey, log, informer, plConfigs[internalconfig.GlobalResourceKey], emit, clusterID, outputFiltration, o.snapshot)
+	ldstage := newRegisterStage(internalconfig.LocalResourceKey, log, informer, plConfigs[internalconfig.LocalResourceKey], emit, clusterID, outputFiltration, o.snapshot)
 
 	strtInfmrs := &Stage{
 		Name:  "StartInformers",
 		Steps: []Step{},
 	}
-	strtInfmrs.AddStep(newStartInformersStep(stopChan, log, informer))
+	startStep := newStartInformersStep(stopChan, log, informer)
+	startStep.snapshot = o.snapshot
+	strtInfmrs.AddStep(startStep)
 
 	clusterPipeline := &Pipeline{Name: Name}
 	if len(gdstage.Steps) > 0 {
@@ -53,6 +76,7 @@ func newRegisterStage(
 	emit discovery.EmitFunc,
 	clusterID string,
 	outputFiltration internalconfig.OutputFiltrationContainer,
+	snapshot *Snapshot,
 ) *Stage {
 	stage := &Stage{
 		Name:  stageName,
@@ -62,7 +86,9 @@ func newRegisterStage(
 		if shouldFilterOutByName(cfg.Name, outputFiltration.ResourceSet) {
 			continue
 		}
-		stage.AddStep(newRegisterInformerStep(log, informer, cfg, emit, clusterID, outputFiltration))
+		step := newRegisterInformerStep(log, informer, cfg, emit, clusterID, outputFiltration)
+		step.snapshot = snapshot
+		stage.AddStep(step)
 	}
 	return stage
 }

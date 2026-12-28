@@ -36,6 +36,8 @@ var (
 	ErrNilBrokerCode         = "1024"
 	ErrNilConfigCode         = "1030"
 	ErrNilPipelineResultCode = "1031"
+	ErrWatchCRDsCode         = "1040"
+	ErrNilEmitFuncCode       = "1041"
 
 	ErrInvalidRequest = errors.New(ErrInvalidRequestCode, errors.Alert, []string{"Request is invalid"}, []string{}, []string{"Stale request on the broker"}, []string{"Make sure the request format is correctly configured"})
 )
@@ -88,6 +90,14 @@ func ErrWatchMeshsyncCR(err error) error {
 	return errors.New(ErrWatchMeshsyncCRCode, errors.Alert, []string{"Error watching the MeshSync custom resource"}, []string{err.Error()}, []string{"The watch expired or the Kubernetes API server returned an error"}, []string{"No action is usually needed: MeshSync re-establishes the watch and rereads the custom resource"})
 }
 
+func ErrWatchCRDs(err error) error {
+	var details []string
+	if err != nil {
+		details = []string{err.Error()}
+	}
+	return errors.New(ErrWatchCRDsCode, errors.Alert, []string{"Error watching CustomResourceDefinitions"}, details, []string{"The watch expired or the Kubernetes API server returned an error"}, []string{"No action is usually needed: MeshSync re-establishes the CRD watch with backoff"})
+}
+
 func ErrNilClient() error {
 	return errors.New(ErrNilClientCode, errors.Alert, []string{"Kubernetes client is nil"}, []string{"Handler has no active kubernetes client initialized"}, []string{"Handler was invoked with an uninitialized or nil Kubernetes client"}, []string{"Supply a valid Kubernetes client to meshsync.New"})
 }
@@ -102,4 +112,8 @@ func ErrNilConfig() error {
 
 func ErrNilPipelineResult() error {
 	return errors.New(ErrNilPipelineResultCode, errors.Alert, []string{"Pipeline returned nil result"}, []string{"Discovery pipeline Run() returned a nil result"}, []string{"Discovery pipeline exited without producing a result"}, []string{"Check the discovery pipeline configuration and informer state"})
+}
+
+func ErrNilEmitFunc() error {
+	return errors.New(ErrNilEmitFuncCode, errors.Alert, []string{"Emit function is nil"}, []string{"emitFuncWriter was invoked with a nil receiver or nil emit function"}, []string{"Discovery emit adapter was not initialized with a non-nil EmitFunc"}, []string{"Supply a non-nil discovery.EmitFunc before writing"})
 }

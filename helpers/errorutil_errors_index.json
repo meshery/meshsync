@@ -257,15 +257,7 @@
         "name": "meshsync",
         "type": "controller"
       },
-      "numericCode": "1017",
-      "severity": "alert",
-      "shortDescription": "Unable to build the discoverer",
-      "probableCause": [
-        "The platform client could not be initialized"
-      ],
-      "suggestedRemediation": [
-        "Check that the platform is reachable and its credentials are valid"
-      ]
+      "numericCode": "1017"
     },
     {
       "code": "meshsync-1018",
@@ -608,6 +600,137 @@
       ],
       "suggestedRemediation": [
         "Populate at least one stage and step before calling Pipeline.Run"
+      ]
+    },
+    {
+      "code": "meshsync-1038",
+      "moniker": "ErrNilWriterCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1038",
+      "severity": "alert",
+      "shortDescription": "Output writer is nil",
+      "longDescription": "WriterEmitFunc was invoked with a nil output.Writer",
+      "probableCause": [
+        "The discovery emit adapter was initialized with a nil or typed-nil output writer"
+      ],
+      "suggestedRemediation": [
+        "Pass a non-nil output.Writer to WriterEmitFunc"
+      ]
+    },
+    {
+      "code": "meshsync-1039",
+      "moniker": "ErrNilDynamicClientCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1039",
+      "severity": "alert",
+      "shortDescription": "Dynamic Kubernetes client is nil",
+      "longDescription": "MeshSync config was invoked with a nil dynamic.Interface client",
+      "probableCause": [
+        "The dynamic Kubernetes client was not initialized before reading or watching the MeshSync custom resource"
+      ],
+      "suggestedRemediation": [
+        "Initialize a non-nil dynamic.Interface client before calling GetMeshsyncCRD or WatchMeshsyncCR"
+      ]
+    },
+    {
+      "code": "meshsync-1040",
+      "moniker": "ErrWatchCRDsCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1040"
+    },
+    {
+      "code": "meshsync-1041",
+      "moniker": "ErrNilEmitFuncCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1041",
+      "severity": "alert",
+      "shortDescription": "Emit function is nil",
+      "longDescription": "emitFuncWriter was invoked with a nil receiver or nil emit function",
+      "probableCause": [
+        "Discovery emit adapter was not initialized with a non-nil EmitFunc"
+      ],
+      "suggestedRemediation": [
+        "Supply a non-nil discovery.EmitFunc before writing"
+      ]
+    },
+    {
+      "code": "meshsync-1042",
+      "moniker": "ErrInvalidExitAfterSyncCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1042",
+      "severity": "alert",
+      "shortDescription": "Invalid one-shot snapshot options",
+      "probableCause": [
+        "Exit-after-sync was combined with an option it does not support"
+      ],
+      "suggestedRemediation": [
+        "Use exit-after-sync in file output mode, with a positive sync timeout and without a stop-after duration"
+      ]
+    },
+    {
+      "code": "meshsync-1043",
+      "moniker": "ErrOutputFileNotEmptyCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1043",
+      "severity": "alert",
+      "shortDescription": "Output file already has content",
+      "probableCause": [
+        "The file holds an earlier snapshot, whose objects may no longer exist in the cluster"
+      ],
+      "suggestedRemediation": [
+        "Remove the file or choose another output file"
+      ]
+    },
+    {
+      "code": "meshsync-1044",
+      "moniker": "ErrIncompleteSnapshotCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1044",
+      "severity": "alert",
+      "shortDescription": "Cluster snapshot is incomplete",
+      "probableCause": [
+        "The cluster does not have a requested resource, MeshSync is not allowed to list it, the sync timeout is too short, the watch-list excludes ADDED events for a resource, no resource is available to load, or the output file is not writable"
+      ],
+      "suggestedRemediation": [
+        "Check the resource names, the permissions of the kubeconfig user and the free disk space, or raise the sync timeout"
+      ]
+    },
+    {
+      "code": "meshsync-1045",
+      "moniker": "ErrReachAPIServerCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1045",
+      "severity": "alert",
+      "shortDescription": "Unable to reach the Kubernetes API server",
+      "probableCause": [
+        "The API server is down, or the kubeconfig points to the wrong address"
+      ],
+      "suggestedRemediation": [
+        "Check that kubectl can reach the cluster with the same kubeconfig"
       ]
     }
   ],

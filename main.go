@@ -20,6 +20,17 @@ import (
 // notSet is the placeholder for build values that the build did not embed.
 const notSet = "Not Set"
 
+const (
+	stopAfterFlag     = "stopAfter"
+	exitAfterSyncFlag = "exitAfterSync"
+	syncTimeoutFlag   = "syncTimeout"
+
+	defaultSyncTimeout = 2 * time.Minute
+
+	// exitCodeIncomplete reports a one-shot snapshot that is missing something.
+	exitCodeIncomplete = 3
+)
+
 // version and commitsha are set at build time with
 // -ldflags "-X main.version=... -X main.commitsha=..." (see Dockerfile).
 // They must stay constant-initialized string variables for -X to apply.
@@ -41,6 +52,8 @@ type cliOptions struct {
 	outputNamespaces  []string
 	outputResources   []string
 	stopAfterDuration time.Duration
+	exitAfterSync     bool
+	syncTimeout       time.Duration
 	printVersion      bool
 }
 
@@ -106,8 +119,7 @@ func startMeshSync(opts cliOptions) int {
 		return 1
 	}
 
-	if err := libmeshsync.Run(
-		log,
+	runOptions := []libmeshsync.OptionsSetter{
 		libmeshsync.WithOutputMode(opts.outputMode),
 		libmeshsync.WithOutputFileName(opts.outputFileName),
 		libmeshsync.WithOnlyK8sNamespaces(opts.outputNamespaces...),
@@ -116,11 +128,50 @@ func startMeshSync(opts cliOptions) int {
 		libmeshsync.WithVersion(version),
 		libmeshsync.WithPingEndpoint(pingEndpoint),
 		libmeshsync.WithMeshkitConfigProvider(provider),
-	); err != nil {
+	}
+	if opts.exitAfterSync {
+		runOptions = append(runOptions, libmeshsync.WithExitAfterSync(opts.syncTimeout))
+	}
+
+	err := libmeshsync.Run(log, runOptions...)
+	if err != nil {
 		log.Error(err)
+	}
+	return exitCodeFor(err)
+}
+
+// exitCodeFor maps the error Run returned to the process exit code.
+func exitCodeFor(err error) int {
+	var incomplete *libmeshsync.IncompleteSyncError
+	switch {
+	case err == nil:
+		return 0
+	case errors.As(err, &incomplete):
+		return exitCodeIncomplete
+	default:
 		return 1
 	}
-	return 0
+}
+
+// checkSyncFlags returns why the one-shot flags in fs cannot be used together,
+// or "" when they can.
+func checkSyncFlags(fs *flag.FlagSet, opts cliOptions) string {
+	set := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+
+	switch {
+	case !opts.exitAfterSync && set[syncTimeoutFlag]:
+		return "-syncTimeout requires -exitAfterSync"
+	case !opts.exitAfterSync:
+		return ""
+	case opts.outputMode != config.OutputModeFile:
+		return "-exitAfterSync requires -output file"
+	case set[stopAfterFlag]:
+		return "-exitAfterSync cannot be used with -stopAfter"
+	case opts.syncTimeout <= 0:
+		return "-syncTimeout must be greater than zero"
+	}
+	return ""
 }
 
 // parseFlags parses args with a FlagSet of its own, so parsing has no
@@ -166,9 +217,21 @@ func parseFlags(program string, args []string, output io.Writer) (opts cliOption
 	)
 	fs.DurationVar(
 		&opts.stopAfterDuration,
-		"stopAfter",
+		stopAfterFlag,
 		-1,
 		"stop meshsync execution after specified duration, excepts value which is parsable by time.ParseDuration,  f.e. 8s",
+	)
+	fs.BoolVar(
+		&opts.exitAfterSync,
+		exitAfterSyncFlag,
+		false,
+		"exit once every resource is loaded and written, only applicable for file output mode; exits with code 3 when the snapshot is incomplete",
+	)
+	fs.DurationVar(
+		&opts.syncTimeout,
+		syncTimeoutFlag,
+		defaultSyncTimeout,
+		"maximum time to wait for the resources, only applicable with -exitAfterSync",
 	)
 	fs.BoolVar(
 		&opts.printVersion,
@@ -189,6 +252,12 @@ func parseFlags(program string, args []string, output io.Writer) (opts cliOption
 	// and start MeshSync.
 	if fs.NArg() > 0 {
 		_, _ = fmt.Fprintf(output, "unexpected argument(s): %s\n", strings.Join(fs.Args(), " "))
+		fs.Usage()
+		return cliOptions{}, 2, false
+	}
+
+	if problem := checkSyncFlags(fs, opts); problem != "" {
+		_, _ = fmt.Fprintln(output, problem)
 		fs.Usage()
 		return cliOptions{}, 2, false
 	}

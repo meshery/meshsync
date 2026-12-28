@@ -316,3 +316,30 @@ func TestWatchWaitsForRequestListenerUnsubscribeBeforeReturning(t *testing.T) {
 		t.Fatal("Watch did not return after Unsubscribe completed")
 	}
 }
+
+func TestDiscovererNilGuards(t *testing.T) {
+	var nilD *Discoverer
+	zeroD := &Discoverer{}
+
+	for _, tc := range []struct {
+		name string
+		d    *Discoverer
+	}{
+		{name: "nil receiver", d: nilD},
+		{name: "nil handler", d: zeroD},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, model.PlatformKubernetes, tc.d.Platform())
+
+			scopeID, err := tc.d.ScopeID(context.Background())
+			require.NoError(t, err)
+			assert.Empty(t, scopeID)
+
+			require.NotPanics(t, func() { tc.d.Shutdown() })
+
+			watchErr := tc.d.Watch(context.Background(), nil, nil)
+			require.Error(t, watchErr)
+			assert.Equal(t, discovery.ErrBuildDiscovererCode, meshkiterrors.GetCode(watchErr))
+		})
+	}
+}

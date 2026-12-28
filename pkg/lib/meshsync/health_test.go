@@ -2,6 +2,7 @@ package meshsync
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/meshery/meshkit/logger"
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
+	"go.uber.org/goleak"
 	"k8s.io/apimachinery/pkg/runtime"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 )
@@ -86,22 +88,46 @@ func TestHealthServerMarkReadyNilClearsCheck(t *testing.T) {
 }
 
 func TestHealthServerStartNilLogDoesNotPanic(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
 	h := newHealthServer()
 	stop := h.start(nil, "127.0.0.1:0")
 	stop()
+	// Calling stop a second time must be a safe no-op.
+	stop()
 
 	errStop := h.start(nil, "127.0.0.1:-1")
-	time.Sleep(20 * time.Millisecond)
 	errStop()
+}
+
+func TestHealthServerStartRapidSequentialBindDoesNotLeak(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	log := newLibTestLogger(t)
+
+	// Reserve and release an ephemeral port, then reuse that exact addr across
+	// rapid start/stop cycles; if stop() returned before Serve exited, a
+	// subsequent bind would fail with address-already-in-use.
+	probeLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("net.Listen: %v", err)
+	}
+	addr := probeLn.Addr().String()
+	_ = probeLn.Close()
+
+	h := newHealthServer()
+	for range 5 {
+		stop := h.start(log, addr)
+		stop()
+	}
 }
 
 func TestLibMeshsyncNilLoggerHelpersDoNotPanic(t *testing.T) {
 	osCh := make(chan os.Signal)
-	waitForShutdown(context.Background(), osCh, 5*time.Millisecond, nil)
+	waitForShutdown(context.Background(), osCh, nil, 5*time.Millisecond, nil)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	waitForShutdown(ctx, osCh, -1, nil)
+	waitForShutdown(ctx, osCh, nil, -1, nil)
 
 	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
 	if useCRD := determineUseCRDFlag(startingOptions(), nil, &mesherykube.Client{DynamicKubeClient: client}); useCRD {

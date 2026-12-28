@@ -48,6 +48,10 @@ func TestNewKubernetesResource(t *testing.T) {
 	// Labels carry over from the Kubernetes metadata into the flat envelope map.
 	assert.Equal(t, map[string]string{"tier": discoveredResourceTestTier}, res.Labels)
 
+	// Stable resource ID is populated by ParseList and propagated to the envelope.
+	assert.NotEmpty(t, kr.ID)
+	assert.Equal(t, kr.ID, res.ID)
+
 	// The envelope must not change the Kubernetes payload in any way.
 	assert.Equal(t, kr, *res.Kubernetes)
 }
@@ -71,6 +75,7 @@ func TestDiscoveredResourceJSONRoundTrip(t *testing.T) {
 	assert.Equal(t, PlatformKubernetes, fields["platform"])
 	assert.Equal(t, discoveredResourceTestCluster, fields["scopeId"])
 	assert.Equal(t, DiscoveredResourceSchemaVersion, fields["schemaVersion"])
+	assert.NotEmpty(t, fields["id"])
 	assert.Contains(t, fields, PlatformKubernetes)
 
 	// Compare re-marshaled JSON: empty slices tagged omitempty in the legacy

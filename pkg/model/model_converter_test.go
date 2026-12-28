@@ -1,6 +1,7 @@
 package model
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -12,22 +13,25 @@ import (
 )
 
 const (
-	k8sKeyAPIVersion = "apiVersion"
-	k8sKeyKind       = "kind"
-	k8sKeyMetadata   = "metadata"
-	k8sKeyName       = "name"
-	k8sKeyNamespace  = "namespace"
-	k8sKeyUID        = "uid"
-	k8sKeyLabels     = "labels"
-	k8sKeyType       = "type"
-	k8sKeyData       = "data"
-	k8sKeySpec       = "spec"
-	k8sKeyStatus     = "status"
-	k8sKeyStringData = "stringData"
-	k8sKeyBinaryData = "binaryData"
-	k8sKeyManager    = "manager"
-	k8sKeyOperation  = "operation"
-	k8sKeyApp        = "app"
+	k8sKeyAPIVersion  = "apiVersion"
+	k8sKeyKind        = "kind"
+	k8sKeyMetadata    = "metadata"
+	k8sKeyName        = "name"
+	k8sKeyNamespace   = "namespace"
+	k8sKeyUID         = "uid"
+	k8sKeyLabels      = "labels"
+	k8sKeyAnnotations = "annotations"
+	k8sKeyType        = "type"
+	k8sKeyData        = "data"
+	k8sKeySpec        = "spec"
+	k8sKeyStatus      = "status"
+	k8sKeyStringData  = "stringData"
+	k8sKeyBinaryData  = "binaryData"
+	k8sKeyManager     = "manager"
+	k8sKeyOperation   = "operation"
+	k8sKeyApp         = "app"
+	testKeyReason     = "reason"
+	testKeyCount      = "count"
 
 	testDefaultNamespace     = "default"
 	testConfigMapKind        = "ConfigMap"
@@ -565,6 +569,156 @@ func TestParseList_InvalidUUIDLabelString(t *testing.T) {
 	}
 }
 
+// TestParseList_PopulatesDeterministicIDs verifies that ParseList calls SetID
+// so published resources carry a stable non-empty ID across sub-structs and
+// produce byte-identical JSON across repeated conversions (preserving
+// ContentDeduplicatorWriter stability).
+func TestParseList_PopulatesDeterministicIDs(t *testing.T) {
+	const (
+		clusterID     = "cluster-1"
+		resourceName  = "api"
+		annotationKey = "note"
+	)
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: testWidgetAPIVersion,
+		k8sKeyKind:       testWidgetKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      resourceName,
+			k8sKeyNamespace: testDefaultNamespace,
+			k8sKeyLabels: map[string]interface{}{
+				k8sKeyApp: testAppLabel,
+			},
+			k8sKeyAnnotations: map[string]interface{}{
+				annotationKey: "note-value",
+			},
+		},
+		k8sKeySpec:   map[string]interface{}{"enabled": true},
+		k8sKeyStatus: map[string]interface{}{"ready": true},
+	})
+
+	wantID := base64.StdEncoding.EncodeToString([]byte(
+		clusterID + "." + testWidgetKind + "." + testWidgetAPIVersion + "." + testDefaultNamespace + "." + resourceName,
+	))
+
+	first := ParseList(obj, broker.Add, clusterID)
+	second := ParseList(obj, broker.Update, clusterID)
+
+	assertResourceIDs(t, first, wantID)
+	assertParseListJSONIdentical(t, first, second)
+}
+
+func assertResourceIDs(t *testing.T, res KubernetesResource, wantID string) {
+	t.Helper()
+	if res.ID != wantID || res.KubernetesResourceMeta.ID != wantID {
+		t.Fatalf("got IDs (%q, %q), want %q", res.ID, res.KubernetesResourceMeta.ID, wantID)
+	}
+	if res.Spec.ID != wantID || res.Status.ID != wantID {
+		t.Fatalf("got spec/status IDs (%q, %q), want %q", res.Spec.ID, res.Status.ID, wantID)
+	}
+	labelUID := assertSingleKeyValueID(t, "label", res.KubernetesResourceMeta.Labels, wantID)
+	annotationUID := assertSingleKeyValueID(t, "annotation", res.KubernetesResourceMeta.Annotations, wantID)
+	if labelUID == annotationUID {
+		t.Fatal("label and annotation UniqueID must differ")
+	}
+}
+
+func assertSingleKeyValueID(t *testing.T, kind string, kvs []*KubernetesKeyValue, wantID string) string {
+	t.Helper()
+	if len(kvs) != 1 {
+		t.Fatalf("expected 1 %s entry, got %d", kind, len(kvs))
+	}
+	if kvs[0].ID != wantID || kvs[0].UniqueID == "" {
+		t.Fatalf("unexpected %s IDs: %+v", kind, kvs[0])
+	}
+	return kvs[0].UniqueID
+}
+
+func assertParseListJSONIdentical(t *testing.T, first, second KubernetesResource) {
+	t.Helper()
+	firstJSON, err := json.Marshal(first)
+	if err != nil {
+		t.Fatalf("marshal first: %v", err)
+	}
+	secondJSON, err := json.Marshal(second)
+	if err != nil {
+		t.Fatalf("marshal second: %v", err)
+	}
+	if string(firstJSON) != string(secondJSON) {
+		t.Fatalf("repeated ParseList JSON differed:\nfirst:  %s\nsecond: %s", firstJSON, secondJSON)
+	}
+}
+
+func TestParseList_MissingMetadataLeavesIDEmpty(t *testing.T) {
+	result := ParseList(newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: testWidgetAPIVersion,
+		k8sKeyKind:       testWidgetKind,
+	}), broker.Add, "cluster-1")
+
+	if result.ID != "" {
+		t.Fatalf("result.ID = %q, want empty when metadata is missing", result.ID)
+	}
+}
+
+func TestAssignKeyValueIDs_SkipsNilEntries(t *testing.T) {
+	kv := &KubernetesKeyValue{Kind: KindLabel, Key: k8sKeyApp, Value: testAppLabel}
+	assignKeyValueIDs("res-id", []*KubernetesKeyValue{nil, kv})
+
+	if kv.ID != "res-id" || kv.UniqueID == "" {
+		t.Fatalf("unexpected key/value after assignKeyValueIDs: %+v", kv)
+	}
+}
+
+// TestParseList_KeyValueUniqueIDStableAcrossValueChange pins identity-of-key
+// semantics: changing a label or annotation value keeps the same UniqueID,
+// while the serialized JSON still changes so content-hash deduplication
+// forwards the update.
+func TestParseList_KeyValueUniqueIDStableAcrossValueChange(t *testing.T) {
+	const (
+		clusterID     = "cluster-1"
+		resourceName  = "api"
+		annotationKey = "note"
+	)
+	build := func(labelVal, annotationVal string) KubernetesResource {
+		return ParseList(newUnstructured(map[string]interface{}{
+			k8sKeyAPIVersion: testWidgetAPIVersion,
+			k8sKeyKind:       testWidgetKind,
+			k8sKeyMetadata: map[string]interface{}{
+				k8sKeyName:        resourceName,
+				k8sKeyNamespace:   testDefaultNamespace,
+				k8sKeyLabels:      map[string]interface{}{k8sKeyApp: labelVal},
+				k8sKeyAnnotations: map[string]interface{}{annotationKey: annotationVal},
+			},
+		}), broker.Update, clusterID)
+	}
+
+	before := build("v1", "old-note")
+	after := build("v2", "new-note")
+
+	if before.ID != after.ID {
+		t.Fatalf("resource ID changed across value update: %q vs %q", before.ID, after.ID)
+	}
+	if before.KubernetesResourceMeta.Labels[0].UniqueID != after.KubernetesResourceMeta.Labels[0].UniqueID {
+		t.Fatalf("label UniqueID changed across value update: %q vs %q",
+			before.KubernetesResourceMeta.Labels[0].UniqueID, after.KubernetesResourceMeta.Labels[0].UniqueID)
+	}
+	if before.KubernetesResourceMeta.Annotations[0].UniqueID != after.KubernetesResourceMeta.Annotations[0].UniqueID {
+		t.Fatalf("annotation UniqueID changed across value update: %q vs %q",
+			before.KubernetesResourceMeta.Annotations[0].UniqueID, after.KubernetesResourceMeta.Annotations[0].UniqueID)
+	}
+
+	beforeJSON, err := json.Marshal(before)
+	if err != nil {
+		t.Fatalf("marshal before: %v", err)
+	}
+	afterJSON, err := json.Marshal(after)
+	if err != nil {
+		t.Fatalf("marshal after: %v", err)
+	}
+	if string(beforeJSON) == string(afterJSON) {
+		t.Fatal("serialized JSON did not change after label/annotation value update")
+	}
+}
+
 // assertJSONEqual compares a JSON string against an expected key/value map,
 // tolerating key-ordering differences that json.Marshal does not guarantee.
 func assertJSONEqual(t *testing.T, got string, want map[string]string) {
@@ -721,4 +875,285 @@ func TestParseList_PreservesNullAndTypedOpaqueFields(t *testing.T) {
 	if gotTyped.Type != "7" {
 		t.Errorf("Type = %q, want %q", gotTyped.Type, "7")
 	}
+}
+
+func assertEventSpec(t *testing.T, result KubernetesResource, wantReason, wantMsgKey, wantMsg, wantType, wantRefKey string) {
+	t.Helper()
+	if result.Spec == nil || result.Spec.Attribute == "" {
+		t.Fatalf("expected Spec.Attribute to be populated for Event")
+	}
+	if result.Spec.ID != result.ID {
+		t.Errorf("Spec.ID = %q, want %q", result.Spec.ID, result.ID)
+	}
+	var specMap map[string]interface{}
+	if err := json.Unmarshal([]byte(result.Spec.Attribute), &specMap); err != nil {
+		t.Fatalf("unmarshal Spec.Attribute: %v", err)
+	}
+	if specMap["reason"] != wantReason {
+		t.Errorf("reason = %v, want %q", specMap["reason"], wantReason)
+	}
+	if specMap[wantMsgKey] != wantMsg {
+		t.Errorf("%s = %v, want %q", wantMsgKey, specMap[wantMsgKey], wantMsg)
+	}
+	if specMap[k8sKeyType] != wantType {
+		t.Errorf("type = %v, want %q", specMap[k8sKeyType], wantType)
+	}
+	if _, ok := specMap[wantRefKey].(map[string]interface{}); !ok {
+		t.Errorf("expected %s object in Spec.Attribute, got %T", wantRefKey, specMap[wantRefKey])
+	}
+}
+
+func assertEventStatus(t *testing.T, result KubernetesResource, wantCount float64) {
+	t.Helper()
+	if result.Status == nil || result.Status.Attribute == "" {
+		t.Fatalf("expected Status.Attribute to carry Event count")
+	}
+	if result.Status.ID != result.ID {
+		t.Errorf("Status.ID = %q, want %q", result.Status.ID, result.ID)
+	}
+	var statusMap map[string]interface{}
+	if err := json.Unmarshal([]byte(result.Status.Attribute), &statusMap); err != nil {
+		t.Fatalf("unmarshal Status.Attribute: %v", err)
+	}
+	if statusMap["count"] != wantCount {
+		t.Errorf("Status count = %v, want %v", statusMap["count"], wantCount)
+	}
+}
+
+func TestParseList_PreservesEventsV1Fields(t *testing.T) {
+	const (
+		testEventReason = "Scheduled"
+		testEventNote   = "Successfully assigned default/web-0 to node-a"
+		testEventType   = "Normal"
+		testPodKind     = "Pod"
+	)
+
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "events.k8s.io/v1",
+		k8sKeyKind:       eventKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "web-0.17a",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		testKeyReason:         testEventReason,
+		"note":                testEventNote,
+		k8sKeyType:            testEventType,
+		"action":              "Binding",
+		"reportingController": "default-scheduler",
+		"regarding": map[string]interface{}{
+			k8sKeyKind:      testPodKind,
+			k8sKeyName:      "web-0",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		"series": map[string]interface{}{
+			testKeyCount:       int64(3),
+			"lastObservedTime": "2026-12-24T10:00:00Z",
+		},
+	})
+
+	result := ParseList(obj, broker.Add, "cluster-1")
+	assertEventSpec(t, result, testEventReason, "note", testEventNote, testEventType, "regarding")
+	assertEventStatus(t, result, 3)
+}
+
+func TestParseList_PreservesCoreV1EventFields(t *testing.T) {
+	const (
+		testEventReason = "BackOff"
+		testEventMsg    = "Back-off restarting failed container"
+		testEventType   = "Warning"
+		testPodKind     = "Pod"
+	)
+
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       eventKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "web-0.17b",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		testKeyReason: testEventReason,
+		"message":     testEventMsg,
+		k8sKeyType:    testEventType,
+		"involvedObject": map[string]interface{}{
+			k8sKeyKind:      testPodKind,
+			k8sKeyName:      "web-0",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		testKeyCount: int64(5),
+	})
+
+	result := ParseList(obj, broker.Add, "cluster-1")
+	assertEventSpec(t, result, testEventReason, "message", testEventMsg, testEventType, "involvedObject")
+	assertEventStatus(t, result, 5)
+}
+
+func TestParseList_MinimalEventLeavesNilSpecAndStatus(t *testing.T) {
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "events.k8s.io/v1",
+		k8sKeyKind:       eventKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "empty-event",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+	})
+
+	result := ParseList(obj, broker.Add, "cluster-1")
+	if result.Spec != nil {
+		t.Errorf("expected nil Spec for minimal Event, got %+v", result.Spec)
+	}
+	if result.Status != nil {
+		t.Errorf("expected nil Status for minimal Event, got %+v", result.Status)
+	}
+}
+
+func TestParseList_CustomEventCRDNotTreatedAsK8sEvent(t *testing.T) {
+	const testCustomEventType = "release"
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: testWidgetAPIVersion,
+		k8sKeyKind:       eventKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "custom-release-event",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		k8sKeyType:    testCustomEventType,
+		testKeyReason: "promoted",
+		testKeyCount:  int64(2),
+	})
+
+	result := ParseList(obj, broker.Add, "cluster-1")
+	if result.Spec != nil {
+		t.Errorf("expected nil Spec for custom CRD named Event, got %+v", result.Spec)
+	}
+	if result.Status != nil {
+		t.Errorf("expected nil Status for custom CRD named Event, got %+v", result.Status)
+	}
+	if result.Type != testCustomEventType {
+		t.Errorf("Type = %q, want %q", result.Type, testCustomEventType)
+	}
+}
+
+func TestParseList_ClusterRolePreservesRulesAndAggregationRule(t *testing.T) {
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "rbac.authorization.k8s.io/v1",
+		k8sKeyKind:       "ClusterRole",
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName: "view-pods",
+		},
+		"rules": []interface{}{
+			map[string]interface{}{
+				"apiGroups": []interface{}{""},
+				"resources": []interface{}{"pods"},
+				"verbs":     []interface{}{"get", "list"},
+			},
+		},
+		"aggregationRule": map[string]interface{}{
+			"clusterRoleSelectors": []interface{}{
+				map[string]interface{}{"matchLabels": map[string]interface{}{"rbac": "view"}},
+			},
+		},
+	})
+
+	got := unmarshalAdditionalFields(t, ParseList(obj, broker.Add, "cluster-1"))
+	if _, ok := got["rules"]; !ok {
+		t.Errorf("expected rules in AdditionalFields, got %v", got)
+	}
+	if _, ok := got["aggregationRule"]; !ok {
+		t.Errorf("expected aggregationRule in AdditionalFields, got %v", got)
+	}
+}
+
+func TestParseList_ClusterRoleBindingPreservesRoleRefAndSubjects(t *testing.T) {
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "rbac.authorization.k8s.io/v1",
+		k8sKeyKind:       "ClusterRoleBinding",
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName: "bind-view",
+		},
+		"roleRef": map[string]interface{}{
+			"apiGroup": "rbac.authorization.k8s.io",
+			"kind":     "ClusterRole",
+			"name":     "view-pods",
+		},
+		"subjects": []interface{}{
+			map[string]interface{}{
+				"kind":      "ServiceAccount",
+				"name":      "meshsync",
+				"namespace": "meshery",
+			},
+		},
+	})
+
+	got := unmarshalAdditionalFields(t, ParseList(obj, broker.Add, "cluster-1"))
+	if _, ok := got["roleRef"]; !ok {
+		t.Errorf("expected roleRef in AdditionalFields, got %v", got)
+	}
+	if _, ok := got["subjects"]; !ok {
+		t.Errorf("expected subjects in AdditionalFields, got %v", got)
+	}
+}
+
+func TestParseList_StorageClassAndServiceAccountPreserveTopLevelFields(t *testing.T) {
+	sc := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "storage.k8s.io/v1",
+		k8sKeyKind:       "StorageClass",
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName: "fast",
+		},
+		"provisioner":       "kubernetes.io/no-provisioner",
+		"reclaimPolicy":     "Delete",
+		"volumeBindingMode": "WaitForFirstConsumer",
+	})
+	scGot := unmarshalAdditionalFields(t, ParseList(sc, broker.Add, "cluster-1"))
+	if scGot["provisioner"] != "kubernetes.io/no-provisioner" || scGot["reclaimPolicy"] != "Delete" {
+		t.Errorf("unexpected StorageClass AdditionalFields: %v", scGot)
+	}
+
+	sa := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       "ServiceAccount",
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "meshsync",
+			k8sKeyNamespace: "meshery",
+		},
+		"automountServiceAccountToken": false,
+	})
+	saGot := unmarshalAdditionalFields(t, ParseList(sa, broker.Add, "cluster-1"))
+	if val, ok := saGot["automountServiceAccountToken"]; !ok || val != false {
+		t.Errorf("expected automountServiceAccountToken=false, got %v", saGot)
+	}
+}
+
+func TestParseList_StandardResourcesLeaveAdditionalFieldsEmpty(t *testing.T) {
+	cm := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       testConfigMapKind,
+		k8sKeyMetadata:   map[string]interface{}{k8sKeyName: "cm", k8sKeyNamespace: testDefaultNamespace},
+		k8sKeyData:       map[string]interface{}{"k": "v"},
+	})
+	if got := ParseList(cm, broker.Add, "cluster-1").AdditionalFields; got != "" {
+		t.Errorf("expected empty AdditionalFields for ConfigMap, got %q", got)
+	}
+
+	ev := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       eventKind,
+		k8sKeyMetadata:   map[string]interface{}{k8sKeyName: "ev", k8sKeyNamespace: testDefaultNamespace},
+		testKeyReason:    "Started",
+		testKeyCount:     int64(1),
+	})
+	if got := ParseList(ev, broker.Add, "cluster-1").AdditionalFields; got != "" {
+		t.Errorf("expected empty AdditionalFields for Event, got %q", got)
+	}
+}
+
+func unmarshalAdditionalFields(t *testing.T, res KubernetesResource) map[string]interface{} {
+	t.Helper()
+	if res.AdditionalFields == "" {
+		t.Fatalf("expected AdditionalFields to be populated for %s", res.Kind)
+	}
+	var got map[string]interface{}
+	if err := json.Unmarshal([]byte(res.AdditionalFields), &got); err != nil {
+		t.Fatalf("unmarshal AdditionalFields: %v", err)
+	}
+	return got
 }

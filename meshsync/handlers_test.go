@@ -38,50 +38,6 @@ const (
 	k8sKeyName       = "name"
 )
 
-// TestSplitIntoMultipleSlices tests the splitIntoMultipleSlices function
-// by providing different input test cases and comparing the output with the expected output.
-func TestSplitIntoMultipleSlices(t *testing.T) {
-	testCases := []struct {
-		name            string
-		input           []model.KubernetesResource
-		maxItmsPerSlice int
-		expectedOutput  [][]model.KubernetesResource
-	}{
-		{
-			name:            "test with 0 items",
-			input:           []model.KubernetesResource{},
-			maxItmsPerSlice: 10,
-			expectedOutput:  [][]model.KubernetesResource{},
-		},
-
-		{
-			name: "test with 1 item",
-			input: []model.KubernetesResource{
-				{
-					Kind: "test",
-				},
-			},
-			maxItmsPerSlice: 10,
-			expectedOutput: [][]model.KubernetesResource{
-				{
-					{
-						Kind: "test",
-					},
-				},
-			},
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			output := splitIntoMultipleSlices(tc.input, tc.maxItmsPerSlice)
-			if !reflect.DeepEqual(output, tc.expectedOutput) {
-				t.Errorf("expected %v, but got %v", tc.expectedOutput, output)
-			}
-		})
-	}
-}
-
 func newConfigTestHandler(t *testing.T, seed config.PipelineConfigs) *Handler {
 	t.Helper()
 	cfg, err := configprovider.NewInMem(configprovider.Options{})
@@ -279,7 +235,7 @@ func crdEvent(eventType watch.EventType, group, plural, version string) watch.Ev
 		Object: &unstructured.Unstructured{Object: map[string]interface{}{
 			k8sKeyAPIVersion: "apiextensions.k8s.io/v1",
 			k8sKeyKind:       "CustomResourceDefinition",
-			"metadata":       map[string]interface{}{k8sKeyName: plural + "." + group},
+			k8sKeyMetadata:   map[string]interface{}{k8sKeyName: plural + "." + group},
 			"spec": map[string]interface{}{
 				"group":    group,
 				"names":    map[string]interface{}{"plural": plural},
@@ -1054,6 +1010,62 @@ func TestRunLifecycleAndChannelsNilLogDoNotPanic(t *testing.T) {
 	assertRunResyncAndStop(t, h, stopCh, resyncCh, restarted)
 }
 
+func TestRestartDiscovery_AbortsWhenUpdateInformerFails(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	var starts atomic.Int32
+	started := make(chan struct{}, 2)
+	updateErr := ErrNilClient()
+	h := &Handler{
+		Log: newTestLogger(t),
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: channels.NewStopChannel(),
+		},
+		InformerUpdater: func() error {
+			return updateErr
+		},
+		DiscoveryStarter: func(ch chan struct{}) {
+			starts.Add(1)
+			started <- struct{}{}
+			<-ch
+		},
+	}
+	defer func() {
+		h.lifecycleMu.Lock()
+		h.stopped = true
+		h.stopCurrentDiscoveryLocked()
+		h.lifecycleMu.Unlock()
+		h.discoveryWg.Wait()
+	}()
+
+	// Simulate an active discovery run that restartDiscovery drains first.
+	h.lifecycleMu.Lock()
+	h.startAndTrackDiscoveryLocked()
+	h.lifecycleMu.Unlock()
+	<-started
+
+	if stopped := h.restartDiscovery(nil); stopped {
+		t.Fatal("restartDiscovery() returned stopped=true on updateInformer error")
+	}
+	if got := starts.Load(); got != 1 {
+		t.Fatalf("DiscoveryStarter called %d times after failed UpdateInformer, want 1", got)
+	}
+
+	// A later resync where UpdateInformer succeeds must resume discovery.
+	updateErr = nil
+	if stopped := h.restartDiscovery(nil); stopped {
+		t.Fatal("restartDiscovery() returned stopped=true after UpdateInformer recovered")
+	}
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DiscoveryStarter did not resume after UpdateInformer recovered")
+	}
+	if got := starts.Load(); got != 2 {
+		t.Fatalf("DiscoveryStarter called %d times after recovery, want 2", got)
+	}
+}
+
 func TestWatchIteration_StopsWhenStopChannelCloses(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
@@ -1113,4 +1125,244 @@ func TestWatchIteration_StopsWhenStopChannelCloses(t *testing.T) {
 
 	runCase(t, "watchCRDsIteration", func(h *Handler) error { return h.watchCRDsIteration() })
 	runCase(t, "watchMeshsyncCRIteration", func(h *Handler) error { return h.watchMeshsyncCRIteration() })
+}
+
+func TestWatchCRDsIterationHandlesErrorAndBookmark(t *testing.T) {
+	t.Run("watch.Error returns ErrWatchCRDsCode and stops watcher", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			obj  *metav1.Status
+		}{
+			{
+				name: "status error",
+				obj: &metav1.Status{
+					Status:  metav1.StatusFailure,
+					Reason:  metav1.StatusReasonExpired,
+					Message: "too old resource version",
+					Code:    410,
+				},
+			},
+			{
+				name: "nil object",
+				obj:  nil,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				fakeWatcher := watch.NewFake()
+				client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+				client.PrependWatchReactor("customresourcedefinitions", func(k8stesting.Action) (bool, watch.Interface, error) {
+					return true, fakeWatcher, nil
+				})
+
+				stopCh := channels.NewStopChannel()
+				defer stopCh.Stop()
+
+				h := &Handler{
+					kubeClient:  &mesherykube.Client{DynamicKubeClient: client},
+					channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+				}
+
+				done := make(chan error, 1)
+				go func() {
+					done <- h.watchCRDsIteration()
+				}()
+
+				if tc.obj != nil {
+					fakeWatcher.Error(tc.obj)
+				} else {
+					fakeWatcher.Action(watch.Error, nil)
+				}
+
+				select {
+				case err := <-done:
+					if got := meshkiterrors.GetCode(err); got != ErrWatchCRDsCode {
+						t.Fatalf("error code = %q, want %q (err=%v)", got, ErrWatchCRDsCode, err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("watchCRDsIteration did not return on watch.Error")
+				}
+
+				if !fakeWatcher.IsStopped() {
+					t.Fatal("expected watcher to be stopped on watch.Error")
+				}
+			})
+		}
+	})
+
+	t.Run("watch.Bookmark is ignored without parsing or error", func(t *testing.T) {
+		fakeWatcher := watch.NewFake()
+		client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
+		client.PrependWatchReactor("customresourcedefinitions", func(k8stesting.Action) (bool, watch.Interface, error) {
+			return true, fakeWatcher, nil
+		})
+
+		stopCh := channels.NewStopChannel()
+		h := &Handler{
+			kubeClient:  &mesherykube.Client{DynamicKubeClient: client},
+			channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+		}
+
+		done := make(chan error, 1)
+		go func() {
+			done <- h.watchCRDsIteration()
+		}()
+
+		fakeWatcher.Action(watch.Bookmark, &unstructured.Unstructured{})
+		stopCh.Stop()
+
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("watchCRDsIteration returned error = %v, want nil", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("watchCRDsIteration did not exit after stop signal")
+		}
+	})
+}
+
+func TestRunWatchLoopBacksOffAfterErrWatchCRDs(t *testing.T) {
+	stopCh := channels.NewStopChannel()
+	h := &Handler{
+		channelPool: map[string]channels.GenericChannel{channels.Stop: stopCh},
+	}
+
+	attempts := make(chan time.Time, 4)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.runWatchLoop("TestWatchCRDsBackoff", func() error {
+			attempts <- time.Now()
+			return ErrWatchCRDs(nil)
+		})
+	}()
+
+	var first time.Time
+	select {
+	case first = <-attempts:
+	case <-time.After(2 * time.Second):
+		stopCh.Stop()
+		t.Fatal("timed out waiting for first watch attempt")
+	}
+
+	var second time.Time
+	select {
+	case second = <-attempts:
+	case <-time.After(watchBaseDelay + time.Second):
+		stopCh.Stop()
+		t.Fatal("timed out waiting for backed-off retry after ErrWatchCRDs")
+	}
+	if delta := second.Sub(first); delta < watchBaseDelay/2 {
+		stopCh.Stop()
+		t.Fatalf("retry delay = %s, want >= %s", delta, watchBaseDelay/2)
+	}
+
+	stopCh.Stop()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runWatchLoop did not stop after stop signal")
+	}
+}
+
+func TestListStoreObjectsWithStopSkipsTypedNil(t *testing.T) {
+	valid := &unstructured.Unstructured{}
+	valid.SetNamespace("default")
+	valid.SetName("pod-1")
+	valid.SetUID("uid-1")
+
+	var typedNil *unstructured.Unstructured
+	typedNilStore := &staticListStore{items: []interface{}{typedNil, valid}}
+
+	h := &Handler{
+		stores: map[string]cache.Store{"pods.v1.": typedNilStore},
+	}
+
+	got, ok := h.listStoreObjectsWithStop(nil)
+	if !ok {
+		t.Fatal("expected listStoreObjectsWithStop to succeed")
+	}
+	if len(got) != 1 {
+		t.Fatalf("got %d objects, want 1", len(got))
+	}
+}
+
+type staticListStore struct {
+	cache.Store
+	items []interface{}
+}
+
+func (s *staticListStore) List() []interface{} {
+	return s.items
+}
+
+type metaCaptureBroker struct {
+	noopBroker
+	mu       sync.Mutex
+	subject  string
+	messages []*broker.Message
+}
+
+func (b *metaCaptureBroker) Publish(subject string, msg *broker.Message) error {
+	b.mu.Lock()
+	b.subject = subject
+	b.messages = append(b.messages, msg)
+	b.mu.Unlock()
+	return b.noopBroker.Publish(subject, msg)
+}
+
+func TestPublishMeshSyncMetaUsesConfigServerVersion(t *testing.T) {
+	log, err := logger.New("test", logger.Options{Format: logger.SyslogLogFormat})
+	if err != nil {
+		t.Fatalf("logger.New: %v", err)
+	}
+
+	makeHandler := func(seededVersion string, rawServerJSON string) (*Handler, *metaCaptureBroker) {
+		cfg, err := configprovider.NewInMem(configprovider.Options{})
+		if err != nil {
+			t.Fatalf("NewInMem: %v", err)
+		}
+		if rawServerJSON != "" {
+			cfg.SetKey(config.ServerKey, rawServerJSON)
+		} else if seededVersion != "" {
+			if err := cfg.SetObject(config.ServerKey, map[string]string{"version": seededVersion}); err != nil {
+				t.Fatalf("SetObject: %v", err)
+			}
+		}
+		br := &metaCaptureBroker{}
+		return &Handler{
+			Config: cfg,
+			Log:    log,
+			Broker: br,
+		}, br
+	}
+
+	h1, br1 := makeHandler("v1.2.3", "")
+	h2, br2 := makeHandler("v9.9.9", "")
+	hFallback, brFallback := makeHandler("", "")
+	hMalformed, brMalformed := makeHandler("", "{invalid")
+
+	h1.publishMeshSyncMeta()
+	h2.publishMeshSyncMeta()
+	hFallback.publishMeshSyncMeta()
+	hMalformed.publishMeshSyncMeta()
+
+	for name, tc := range map[string]struct {
+		br   *metaCaptureBroker
+		want string
+	}{
+		"first run config version":  {br: br1, want: "v1.2.3"},
+		"second run config version": {br: br2, want: "v9.9.9"},
+		"default fallback version":  {br: brFallback, want: config.Server["version"]},
+		"malformed config fallback": {br: brMalformed, want: config.Server["version"]},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if tc.br.subject != "meshsync-meta" {
+				t.Fatalf("subject = %q, want %q", tc.br.subject, "meshsync-meta")
+			}
+			if len(tc.br.messages) != 1 || tc.br.messages[0].Object != tc.want {
+				t.Fatalf("published = %#v, want version %q", tc.br.messages, tc.want)
+			}
+		})
+	}
 }

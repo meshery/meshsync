@@ -16,7 +16,9 @@ package meshsync
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -201,12 +203,7 @@ loop:
 }
 
 // streamSession wires up one exec session: its input subscription and teardown,
-// the TTY exec stream, stdout publishing, and the input loop. Its branch count
-// (the four-case select plus the teardown/streaming closures) exceeds cyclop's
-// default; the body is a linear setup-then-loop sequence, so splitting it would
-// scatter the shared pipes/channels and hurt readability more than it helps.
-//
-//nolint:cyclop
+// the TTY exec stream, stdout publishing, and the stdin pump.
 func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.ListenerConfig) {
 	if h.kubeClient == nil || h.kubeClient.KubeClient == nil {
 		h.deleteSession(id)
@@ -216,6 +213,13 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 	if h.Broker == nil {
 		h.deleteSession(id)
 		h.logError(ErrNilBroker())
+		return
+	}
+	// Resolve the stop channel for this session instance before launching
+	// child goroutines so a fast teardown cannot rebind a reused ID.
+	sessionCh, ok := h.getSession(id)
+	if !ok {
+		h.logDebugf("Session closed for: %s", id)
 		return
 	}
 
@@ -237,6 +241,11 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 	// stdout reader and any in-flight stdin write, so no goroutine is left blocked.
 	done := make(chan struct{})
 	var once sync.Once
+	// inputSubscribed is only written on this goroutine before any child
+	// goroutine that can call terminate() is spawned, so reading it inside
+	// terminate() has no concurrent writer. Keep the assignment before the
+	// child goroutines start (or guard it with a mutex/atomic if reordered).
+	var inputSubscribed bool
 	terminate := func() {
 		once.Do(func() {
 			close(done)
@@ -246,7 +255,15 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 			// without this the subscription and its goroutine would leak for the
 			// process lifetime. Unsubscribe is idempotent, so the repeated
 			// terminate() calls (defer + TTY goroutine) are safe.
-			h.unsubscribeSessionInput(inputSubject)
+			//
+			// Skipping unsubscribe when SubscribeWithChannel returns an error
+			// relies on the broker leaving no registration behind on failure:
+			// meshkit/broker/nats.SubscribeWithChannel closes/cancels before
+			// returning on every error path, and broker/channel never returns
+			// an error.
+			if inputSubscribed {
+				h.unsubscribeSessionInput(inputSubject)
+			}
 			// Closing both ends of both pipes unblocks the TTY streamer, the
 			// stdout reader (Read returns io.ErrClosedPipe) and any stdin writer.
 			_ = putStdin.Close()
@@ -256,15 +273,17 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 			h.deleteSession(id)
 		})
 	}
-	var childWg sync.WaitGroup
-	childWg.Add(2)
-	defer childWg.Wait()
-
 	defer terminate()
 
 	if err := h.Broker.SubscribeWithChannel(inputSubject, generateID(), subCh); err != nil {
-		h.logError(ErrExecTerminal(err))
+		h.publishExecError(id, err)
+		return
 	}
+	inputSubscribed = true
+
+	var childWg sync.WaitGroup
+	childWg.Add(3)
+	defer childWg.Wait()
 
 	// Put the terminal into raw mode to prevent it echoing characters twice.
 	t := term.TTY{
@@ -275,82 +294,111 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 	}
 	sizeQueue := newTerminalSizeQueueAdapter(t.MonitorSize(t.GetSize()))
 
-	ctx, cancel := h.stopContext()
+	ctx, cancel := h.sessionContext(sessionCh)
 	defer cancel()
 
-	// TTY request GoRoutine
-	go func() {
-		defer childWg.Done()
+	go h.runExecTTY(ctx, id, req, t, sizeQueue, terminate, &childWg)
+	go h.streamExecStdout(id, getStdout, &childWg)
+	// Writing to putStdin is synchronous and blocks until StreamWithContext
+	// drains tstdin, so keeping it off the control select prevents a slow
+	// handshake or non-reading container from blocking Stop or shutdown.
+	go h.pumpExecInput(id, subCh, putStdin, done, terminate, &childWg)
 
-		defer terminate()
+	select {
+	case <-sessionCh:
+		h.logDebugf("Closing session %s", id)
+	case <-h.stopSignal():
+		h.logDebugf("Stopping session %s on global stop", id)
+	case <-done:
+		h.logDebugf("Session closed for: %s", id)
+	}
+}
 
-		fn := func() error {
-			request := h.kubeClient.KubeClient.CoreV1().RESTClient().Post().
-				Namespace(req.Namespace).
-				Resource("pods").
-				Name(req.Name).
-				SubResource("exec")
-			request.VersionedParams(&corev1.PodExecOptions{
-				Container: req.Container,
-				Command:   []string{"/bin/sh"},
-				Stdin:     true,
-				Stdout:    true,
-				Stderr:    true,
-				TTY:       true,
-			}, scheme.ParameterCodec)
+func (h *Handler) runExecTTY(
+	ctx context.Context,
+	id string,
+	req model.ExecRequest,
+	tty term.TTY,
+	sizeQueue remotecommand.TerminalSizeQueue,
+	terminate func(),
+	childWg *sync.WaitGroup,
+) {
+	defer childWg.Done()
+	defer terminate()
 
-			exec, postErr := remotecommand.NewSPDYExecutor(&h.kubeClient.RestConfig, "POST", request.URL())
-			if postErr != nil {
-				return postErr
-			}
+	fn := func() error {
+		request := h.kubeClient.KubeClient.CoreV1().RESTClient().Post().
+			Namespace(req.Namespace).
+			Resource("pods").
+			Name(req.Name).
+			SubResource("exec")
+		request.VersionedParams(&corev1.PodExecOptions{
+			Container: req.Container,
+			Command:   []string{"/bin/sh"},
+			Stdin:     true,
+			Stdout:    true,
+			Stderr:    true,
+			TTY:       true,
+		}, scheme.ParameterCodec)
 
-			return exec.StreamWithContext(ctx, remotecommand.StreamOptions{
-				Stdin:             stdin,
-				Stdout:            stdout,
-				Stderr:            stdout,
-				Tty:               true,
-				TerminalSizeQueue: sizeQueue})
+		exec, postErr := remotecommand.NewSPDYExecutor(&h.kubeClient.RestConfig, "POST", request.URL())
+		if postErr != nil {
+			return postErr
 		}
 
-		if err := t.Safe(fn); err != nil {
-			h.logError(ErrExecTerminal(err))
-
-			// If the TTY fails then send the error message to the client
-			if pubErr := h.Broker.Publish(id, &broker.Message{
-				ObjectType: broker.ErrorObject,
-				Object:     err.Error(),
-			}); pubErr != nil {
-				h.logError(ErrExecTerminal(pubErr))
-			}
-		}
-	}()
-
-	// TTY stdout streaming Goroutine
-	go func() {
-		defer childWg.Done()
-		// forwardChunks keeps UTF-8 characters whole across 1KB reads. EOF or a
-		// closed pipe (session terminated) ends the reader, so its error is not
-		// logged. No cleanup on EOF alone as it can be a false positive
-		// mid-session.
-		_ = forwardChunks(bufio.NewReader(getStdout), 1*KB, func(out string) {
-			if pubErr := h.Broker.Publish(id, &broker.Message{
-				ObjectType: broker.ExecOutputObject,
-				Object:     out,
-			}); pubErr != nil {
-				h.logError(ErrExecTerminal(pubErr))
-			}
+		return exec.StreamWithContext(ctx, remotecommand.StreamOptions{
+			Stdin:             tty.In,
+			Stdout:            tty.Out,
+			Stderr:            tty.Out,
+			Tty:               true,
+			TerminalSizeQueue: sizeQueue,
 		})
-	}()
+	}
+
+	if err := tty.Safe(fn); err != nil {
+		h.publishExecError(id, err)
+	}
+}
+
+func (h *Handler) publishExecError(id string, err error) {
+	h.logError(ErrExecTerminal(err))
+	if pubErr := h.Broker.Publish(id, &broker.Message{
+		ObjectType: broker.ErrorObject,
+		Object:     err.Error(),
+	}); pubErr != nil {
+		h.logError(ErrExecTerminal(pubErr))
+	}
+}
+
+func (h *Handler) streamExecStdout(id string, getStdout io.Reader, childWg *sync.WaitGroup) {
+	defer childWg.Done()
+	// forwardChunks keeps UTF-8 characters whole across 1KB reads. EOF or a
+	// closed pipe (session terminated) ends the reader, so its error is not
+	// logged. No cleanup on EOF alone as it can be a false positive mid-session.
+	_ = forwardChunks(bufio.NewReader(getStdout), 1*KB, func(out string) {
+		if pubErr := h.Broker.Publish(id, &broker.Message{
+			ObjectType: broker.ExecOutputObject,
+			Object:     out,
+		}); pubErr != nil {
+			h.logError(ErrExecTerminal(pubErr))
+		}
+	})
+}
+
+func (h *Handler) pumpExecInput(
+	id string,
+	subCh <-chan *broker.Message,
+	putStdin io.Writer,
+	done <-chan struct{},
+	terminate func(),
+	childWg *sync.WaitGroup,
+) {
+	defer childWg.Done()
 
 	for {
-		// If terminate() has already removed the session, bail out.
-		sessionCh, ok := h.getSession(id)
-		if !ok {
-			h.logDebugf("Session closed for: %s", id)
-			return
-		}
-
 		select {
+		case <-done:
+			return
 		case msg, ok := <-subCh:
 			if !ok {
 				// A broker implementation that closes the delivery channel on
@@ -358,28 +406,36 @@ func (h *Handler) streamSession(id string, req model.ExecRequest, cfg config.Lis
 				// session rather than spin on the closed channel or dereference a
 				// nil message.
 				h.logDebugf("Input channel closed for session %s", id)
+				terminate()
 				return
 			}
-			// Guard the payload assertion too: a malformed ExecInput message with a
-			// non-string object must not panic the session loop.
-			if msg != nil && msg.ObjectType == broker.ExecInputObject {
-				if input, isStr := msg.Object.(string); isStr {
-					if _, err := io.CopyBuffer(putStdin, strings.NewReader(input+"\n"), nil); err != nil {
-						h.logError(ErrExecTerminal(err))
-					}
-				}
+			if !h.forwardExecInputMessage(msg, putStdin) {
+				// Stop pumping stdin on write error (for example, if the container
+				// closed stdin while still emitting stdout) without tearing down
+				// the active session.
+				return
 			}
-		case <-sessionCh:
-			h.logDebugf("Closing session %s", id)
-			return
-		case <-h.stopSignal():
-			h.logDebugf("Stopping session %s on global stop", id)
-			return
-		case <-done:
-			h.logDebugf("Session closed for: %s", id)
-			return
 		}
 	}
+}
+
+func (h *Handler) forwardExecInputMessage(msg *broker.Message, putStdin io.Writer) bool {
+	if msg == nil || msg.ObjectType != broker.ExecInputObject {
+		return true
+	}
+	// Guard the payload assertion: a malformed ExecInput message with a
+	// non-string object must not panic the stdin pump.
+	input, ok := msg.Object.(string)
+	if !ok {
+		return true
+	}
+	if _, err := io.WriteString(putStdin, input+"\n"); err != nil {
+		if !errors.Is(err, io.ErrClosedPipe) {
+			h.logError(ErrExecTerminal(err))
+		}
+		return false
+	}
+	return true
 }
 
 // unsubscribeSessionInput tears down an exec session's stdin subscription
@@ -398,19 +454,7 @@ func (h *Handler) unsubscribeSessionInput(subject string) {
 }
 
 func execCleanup(h *Handler, id string) {
-	structChan, ok := h.getSession(id)
-	if !ok {
-		return
-	}
-
-	// Non-blocking: the session's loop terminates and stops receiving on this
-	// channel from several paths, so a plain send could deadlock the caller once
-	// the session has already ended. Dropping the signal is safe because the
-	// session tears itself down independently.
-	select {
-	case structChan <- struct{}{}:
-	default:
-	}
+	h.stopSession(id)
 }
 
 func generateID() string {

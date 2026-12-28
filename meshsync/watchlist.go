@@ -15,6 +15,8 @@
 package meshsync
 
 import (
+	"errors"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -154,7 +156,7 @@ func (h *Handler) applyWatchList(newCfg *config.MeshsyncConfig) (changed bool, e
 	}
 	global := resources[config.GlobalResourceKey]
 	for _, name := range slices.Sorted(maps.Keys(h.knownCRDs)) {
-		if global.Contains(name) || slices.Contains(newCfg.BlackList, name) {
+		if global.Contains(name) || isBlacklisted(newCfg.BlackList, name) || h.isTier3ManagedCRD(newCfg.Discovery, name) {
 			continue
 		}
 		global = global.Add(crdPipelineConfigFor(newCfg, name))
@@ -163,12 +165,40 @@ func (h *Handler) applyWatchList(newCfg *config.MeshsyncConfig) (changed bool, e
 		resources[config.GlobalResourceKey] = global
 	}
 
-	if err := h.Config.SetObject(config.ResourcesKey, resources); err != nil {
+	if err := h.persistWatchListLocked(resources, newCfg); err != nil {
 		return false, err
 	}
 	h.BlackList = newCfg.BlackList
 	h.watchList = newCfg
 	return true, nil
+}
+
+// persistWatchListLocked writes DiscoveryKey before ResourcesKey and restores
+// the previous effective discovery config (including any stored fallback when
+// h.watchList is nil) if writing ResourcesKey fails.
+func (h *Handler) persistWatchListLocked(resources map[string]config.PipelineConfigs, newCfg *config.MeshsyncConfig) error {
+	prevDiscovery := config.DiscoveryConfig{}
+	if prev := h.loadDiscoveryConfigLocked(); prev != nil {
+		prevDiscovery = *prev
+	}
+	discovery := discoveryConfigValue(newCfg)
+	if err := h.Config.SetObject(config.DiscoveryKey, discovery); err != nil {
+		return err
+	}
+	if err := h.Config.SetObject(config.ResourcesKey, resources); err != nil {
+		if rbErr := h.Config.SetObject(config.DiscoveryKey, prevDiscovery); rbErr != nil {
+			return errors.Join(err, fmt.Errorf("rollback %s: %w", config.DiscoveryKey, rbErr))
+		}
+		return err
+	}
+	return nil
+}
+
+func discoveryConfigValue(cfg *config.MeshsyncConfig) config.DiscoveryConfig {
+	if cfg == nil || cfg.Discovery == nil {
+		return config.DiscoveryConfig{}
+	}
+	return *cfg.Discovery
 }
 
 // rememberCRDLocked records a CRD pipeline name seen by the CRD watch. The
