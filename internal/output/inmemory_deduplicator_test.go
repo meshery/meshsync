@@ -13,6 +13,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+const testUID1 = "uid-1"
+
 // mockWriter is a mock implementation of Writer that records written objects
 type mockWriter struct {
 	written []model.KubernetesResource
@@ -36,12 +38,12 @@ func TestInMemoryDeduplicatorWriter(t *testing.T) {
 	// UID-based resources
 	resource1 := model.KubernetesResource{
 		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
-			UID: "uid-1",
+			UID: testUID1,
 		},
 	}
 	resource1Update := model.KubernetesResource{
 		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
-			UID: "uid-1",
+			UID: testUID1,
 		},
 	}
 
@@ -87,7 +89,7 @@ func TestInMemoryDeduplicatorWriter(t *testing.T) {
 	}
 
 	assert.Equal(t, 2, len(uidMap))
-	assert.Contains(t, uidMap, "uid-1")
+	assert.Contains(t, uidMap, testUID1)
 	assert.Contains(t, uidMap, "uid-2")
 	assert.Equal(t, 2, noUIDCount)
 }
@@ -95,7 +97,7 @@ func TestInMemoryDeduplicatorWriter(t *testing.T) {
 func TestInMemoryDeduplicatorWriter_NilUnderlyingWriter(t *testing.T) {
 	writer := NewInMemoryDeduplicatorWriter(nil)
 	assert.NoError(t, writer.Write(model.KubernetesResource{
-		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{UID: "uid-1"},
+		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{UID: testUID1},
 	}, broker.Add, config.PipelineConfig{}))
 
 	err := writer.Flush()

@@ -3,14 +3,16 @@ package meshsync
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"unicode/utf8"
 )
 
 // forwardChunks reads r until Read returns an error and hands the data to
 // publish as strings. It is the read loop shared by log streams and exec
-// output. It returns nil when r ends with io.EOF (or an error wrapping it) and
-// the read error otherwise.
+// output. A nil reader, a non-positive size, or a nil publish callback returns
+// an error before anything is read or published. Otherwise it returns nil when r
+// ends with io.EOF (or an error wrapping it) and the read error otherwise.
 //
 // Two rules apply:
 //
@@ -23,6 +25,18 @@ import (
 //     become two invalid halves that JSON encoding replaces with U+FFFD. See
 //     utf8Splitter for how incomplete and invalid bytes are handled.
 func forwardChunks(r io.Reader, size int, publish func(string)) error {
+	// Reject invalid inputs up front instead of panicking (nil reader/publish)
+	// or spinning on zero-byte reads (size <= 0).
+	if r == nil {
+		return errors.New("nil stream reader")
+	}
+	if size <= 0 {
+		return fmt.Errorf("invalid chunk size %d: must be positive", size)
+	}
+	if publish == nil {
+		return errors.New("nil publish callback")
+	}
+
 	buf := make([]byte, size)
 	var text utf8Splitter
 	for {

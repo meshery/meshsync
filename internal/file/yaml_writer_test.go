@@ -8,8 +8,14 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/meshery/meshkit/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+)
+
+const (
+	testYAMLKindKey       = "kind"
+	testYAMLKindConfigMap = "ConfigMap"
 )
 
 type trackingWriteCloser struct {
@@ -49,9 +55,9 @@ func TestYAMLWriter_WriteAndClose(t *testing.T) {
 		writeCloser: dest,
 	}
 
-	_, err := w.Write(map[string]string{"kind": "Pod", "name": "web-0"})
+	_, err := w.Write(map[string]string{testYAMLKindKey: "Pod", "name": "web-0"})
 	require.NoError(t, err)
-	_, err = w.Write(map[string]string{"kind": "Service", "name": "svc-0"})
+	_, err = w.Write(map[string]string{testYAMLKindKey: "Service", "name": "svc-0"})
 	require.NoError(t, err)
 	require.NoError(t, w.Close())
 
@@ -127,7 +133,7 @@ func TestYAMLWriter_CloseWaitsForInFlightWrite(t *testing.T) {
 
 	writeDone := make(chan error, 1)
 	go func() {
-		_, err := w.Write(map[string]string{"kind": "Pod"})
+		_, err := w.Write(map[string]string{testYAMLKindKey: "Pod"})
 		writeDone <- err
 	}()
 
@@ -146,4 +152,62 @@ func TestYAMLWriter_CloseWaitsForInFlightWrite(t *testing.T) {
 	require.NoError(t, <-closeDone)
 	assert.True(t, dest.closed.Load())
 	assert.False(t, dest.closeOverlap.Load(), "YAMLWriter.Close must not overlap an in-flight Write")
+}
+
+func TestYAMLWriter_NilGuards(t *testing.T) {
+	t.Run("nil receiver", func(t *testing.T) {
+		var w *YAMLWriter
+		n, err := w.Write(map[string]string{testYAMLKindKey: testYAMLKindConfigMap})
+		assert.Equal(t, 0, n)
+		require.Error(t, err)
+		assert.Equal(t, ErrNilYAMLWriterCode, errors.GetCode(err))
+
+		closeErr := w.Close()
+		require.Error(t, closeErr)
+		assert.Equal(t, ErrNilYAMLWriterCode, errors.GetCode(closeErr))
+	})
+
+	t.Run("nil writeCloser", func(t *testing.T) {
+		w := &YAMLWriter{}
+		n, err := w.Write(map[string]string{testYAMLKindKey: testYAMLKindConfigMap})
+		assert.Equal(t, 0, n)
+		require.Error(t, err)
+		assert.Equal(t, ErrNilYAMLWriterCode, errors.GetCode(err))
+
+		closeErr := w.Close()
+		require.Error(t, closeErr)
+		assert.Equal(t, ErrNilYAMLWriterCode, errors.GetCode(closeErr))
+	})
+
+	t.Run("typed-nil writeCloser", func(t *testing.T) {
+		var dest *trackingWriteCloser
+		w := &YAMLWriter{writeCloser: dest}
+		n, err := w.Write(map[string]string{testYAMLKindKey: testYAMLKindConfigMap})
+		assert.Equal(t, 0, n)
+		require.Error(t, err)
+		assert.Equal(t, ErrNilYAMLWriterCode, errors.GetCode(err))
+
+		closeErr := w.Close()
+		require.Error(t, closeErr)
+		assert.Equal(t, ErrNilYAMLWriterCode, errors.GetCode(closeErr))
+	})
+
+	t.Run("double-close and write-after-close", func(t *testing.T) {
+		dest := &trackingWriteCloser{}
+		w := &YAMLWriter{
+			filename:    "closed.yaml",
+			writeCloser: dest,
+		}
+		require.NoError(t, w.Close())
+		assert.True(t, dest.closed)
+
+		secondCloseErr := w.Close()
+		require.Error(t, secondCloseErr)
+		assert.Equal(t, ErrNilYAMLWriterCode, errors.GetCode(secondCloseErr))
+
+		n, writeErr := w.Write(map[string]string{testYAMLKindKey: testYAMLKindConfigMap})
+		assert.Equal(t, 0, n)
+		require.Error(t, writeErr)
+		assert.Equal(t, ErrNilYAMLWriterCode, errors.GetCode(writeErr))
+	})
 }
