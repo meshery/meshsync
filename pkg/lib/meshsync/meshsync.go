@@ -256,6 +256,7 @@ func runWithPlatformRegistry(
 	// that arrives once discovery is running is never missed.
 	osCh := chPool[channels.OS].(channels.OSChannel)
 	signal.Notify(osCh, syscall.SIGTERM, os.Interrupt)
+	defer signal.Stop(osCh)
 
 	watchDone := make(chan struct{})
 	var errWatch error
@@ -274,7 +275,6 @@ func runWithPlatformRegistry(
 	logInfo(log, "meshsync: run started")
 
 	if snapshot != nil {
-		defer signal.Stop(osCh)
 		return finishSnapshot(log, options, snapshot, files, snapshotRun{
 			osCh: osCh, watchDone: watchDone, stopCh: stopCh, discoverer: discoverer, watchErr: &errWatch,
 		})
