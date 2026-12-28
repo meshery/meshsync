@@ -47,6 +47,8 @@ func requireInterruptEndsWrite(t *testing.T, w *YAMLWriter) {
 }
 
 func TestYAMLWriter_InterruptEndsABlockedWrite(t *testing.T) {
+	// An anonymous pipe, not NewYAMLWriter on a named one: macOS has no write
+	// deadlines for named pipes.
 	reader, writer, err := os.Pipe()
 	require.NoError(t, err)
 	defer func() { _ = reader.Close() }()

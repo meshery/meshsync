@@ -111,7 +111,7 @@ func TestConnectivityTestMultiServerSeedList(t *testing.T) {
 	// healthySrv binds 127.0.0.1 only, so the first seed, on the IPv6 loopback,
 	// fails at once while the second succeeds. Another 127.x address would hang
 	// on macOS, which configures only 127.0.0.1.
-	seedList := "nats://[::1]:4222, nats://" + healthyHostPort
+	seedList := "nats://[::1]:" + healthyPort + ", nats://" + healthyHostPort
 	if err := connectivityTest(newLibTestLogger(t), ":"+healthyPort+"/connz", seedList, 2*time.Second); err != nil {
 		t.Fatalf("connectivityTest with one healthy seed in multi-server list failed: %v", err)
 	}
