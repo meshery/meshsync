@@ -56,11 +56,11 @@ type snapshotRun struct {
 }
 
 func serve(resources ...string) ResourceLookup {
-	return func(_ context.Context, gv schema.GroupVersion) (map[string]bool, error) {
-		served := make(map[string]bool)
+	return func(_ context.Context, gv schema.GroupVersion) (map[string]string, error) {
+		served := make(map[string]string)
 		if gv.Group == testPipelineGroup {
 			for _, resource := range resources {
-				served[resource] = true
+				served[resource] = "Kind"
 			}
 		}
 		return served, nil
@@ -153,7 +153,7 @@ func TestSnapshot_WaitsUntilEveryInitialObjectIsWritten(t *testing.T) {
 }
 
 func TestSnapshot_Results(t *testing.T) {
-	forbiddenLookup := func(ctx context.Context, gv schema.GroupVersion) (map[string]bool, error) {
+	forbiddenLookup := func(ctx context.Context, gv schema.GroupVersion) (map[string]string, error) {
 		if gv.Group == otherGroup {
 			return nil, apierrors.NewServiceUnavailable("aggregated API is down")
 		}
@@ -278,7 +278,7 @@ func TestSnapshot_LookupAndWaitShareOneDeadline(t *testing.T) {
 	start := time.Now()
 	result := snapshotRun{
 		configs: []string{gadgetsName}, forbidden: gadgets, timeout: timeout,
-		served: func(ctx context.Context, gv schema.GroupVersion) (map[string]bool, error) {
+		served: func(ctx context.Context, gv schema.GroupVersion) (map[string]string, error) {
 			time.Sleep(700 * time.Millisecond)
 			return serve(gadgets)(ctx, gv)
 		},
@@ -291,7 +291,7 @@ func TestSnapshot_LookupAndWaitShareOneDeadline(t *testing.T) {
 func TestSnapshot_StuckLookupIsBoundByTheDeadline(t *testing.T) {
 	result := snapshotRun{
 		configs: []string{widgetsName}, timeout: 100 * time.Millisecond,
-		served: func(ctx context.Context, _ schema.GroupVersion) (map[string]bool, error) {
+		served: func(ctx context.Context, _ schema.GroupVersion) (map[string]string, error) {
 			<-ctx.Done()
 			return nil, ctx.Err()
 		},
@@ -375,7 +375,7 @@ func TestSnapshot_StoppedBeforeCompletion(t *testing.T) {
 func TestSnapshot_UnreachableAPIServerIsAnError(t *testing.T) {
 	result := snapshotRun{
 		configs: []string{widgetsName, othersName},
-		served: func(context.Context, schema.GroupVersion) (map[string]bool, error) {
+		served: func(context.Context, schema.GroupVersion) (map[string]string, error) {
 			return nil, errors.New("connection refused")
 		},
 	}.run(t)
