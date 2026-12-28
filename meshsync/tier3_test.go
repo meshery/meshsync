@@ -862,14 +862,17 @@ func TestTier3_DelegatedInfraRetriesAddUpdateDeleteWithoutResync(t *testing.T) {
 	h.tier3Signatures = sig
 	h.delegatedRetryBaseDelay = 10 * time.Millisecond
 	h.delegatedRetryMaxDelay = 30 * time.Millisecond
-	t.Cleanup(h.ShutdownTier3Pipelines)
+	t.Cleanup(func() {
+		h.ShutdownTier3Pipelines()
+		h.stopDelegatedRetry()
+	})
 
 	br := &mockTier3Broker{nextErr: transientErr}
 	h.Broker = br
 
 	// Add fails once, then auto-retries without another resync.
 	h.runInfraDetectionAndTier3(cfg, baseStores)
-	assert.Equal(t, 1, br.attemptCount())
+	require.GreaterOrEqual(t, br.attemptCount(), 1)
 	br.setNextErr(nil)
 	require.Eventually(t, func() bool {
 		msgs := br.snapshot()
@@ -895,6 +898,110 @@ func TestTier3_DelegatedInfraRetriesAddUpdateDeleteWithoutResync(t *testing.T) {
 	require.Eventually(t, func() bool {
 		msgs := br.snapshot()
 		return len(msgs) == 3 && msgs[2].msg.EventType == broker.Delete
+	}, testWaitTimeout, 5*time.Millisecond)
+}
+
+func TestTier3_DelegatedInfraDeleteRetrySurvivesLeavingTieredMode(t *testing.T) {
+	sig := []infra.InfraSignature{
+		{
+			Name:              infra.InfraIstio,
+			IndicatorCRDs:     []string{testIstioVSName},
+			Tier3ResourceKey:  infra.InfraIstio,
+			DelegateToAdapter: true,
+		},
+	}
+	stores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+		),
+	}
+	tieredCfg := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
+	transientErr := meshkiterrors.New("TEST", meshkiterrors.Alert, []string{"transient delete error"}, nil, nil, nil)
+
+	h, _ := newTier3TestHandler(t)
+	h.tier3Signatures = sig
+	h.delegatedRetryBaseDelay = 10 * time.Millisecond
+	h.delegatedRetryMaxDelay = 30 * time.Millisecond
+	t.Cleanup(func() {
+		h.ShutdownTier3Pipelines()
+		h.stopDelegatedRetry()
+	})
+
+	br := &mockTier3Broker{}
+	h.Broker = br
+
+	h.runInfraDetectionAndTier3(tieredCfg, stores)
+	require.Len(t, br.snapshot(), 1)
+	assert.Equal(t, broker.Add, br.snapshot()[0].msg.EventType)
+
+	// Leaving tiered mode calls reconcileDelegatedInfra(nil) followed immediately
+	// by ShutdownTier3Pipelines(). The failed Delete retry must stay alive.
+	br.setNextErr(transientErr)
+	h.runInfraDetectionAndTier3(nil, stores)
+	br.setNextErr(nil)
+
+	require.Eventually(t, func() bool {
+		msgs := br.snapshot()
+		return len(msgs) == 2 && msgs[1].msg.EventType == broker.Delete
+	}, testWaitTimeout, 5*time.Millisecond)
+}
+
+func TestTier3_DelegatedInfraFailureDuringSuccessfulRetryExitReschedules(t *testing.T) {
+	sig := []infra.InfraSignature{
+		{
+			Name:              infra.InfraIstio,
+			IndicatorCRDs:     []string{testIstioVSName},
+			Tier3ResourceKey:  infra.InfraIstio,
+			DelegateToAdapter: true,
+		},
+	}
+	stores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t,
+			struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion},
+		),
+	}
+	cfg := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
+	transientErr := meshkiterrors.New("TEST", meshkiterrors.Alert, []string{"transient error"}, nil, nil, nil)
+
+	h, _ := newTier3TestHandler(t)
+	h.tier3Signatures = sig
+	h.delegatedRetryBaseDelay = 10 * time.Millisecond
+	h.delegatedRetryMaxDelay = 30 * time.Millisecond
+	t.Cleanup(func() {
+		h.ShutdownTier3Pipelines()
+		h.stopDelegatedRetry()
+	})
+
+	// Hold the publish mutex across a successful retry's completion check:
+	// the retry must have already cleared tier3DelegatedRetryCancel before
+	// releasing tier3DelegatedPublishMu so an immediately following failed
+	// reconcile schedules a new retry.
+	br := &mockTier3Broker{nextErr: transientErr}
+	h.Broker = br
+
+	h.runInfraDetectionAndTier3(cfg, stores)
+	br.setNextErr(nil)
+	require.Eventually(t, func() bool {
+		msgs := br.snapshot()
+		return len(msgs) == 1 && msgs[0].msg.EventType == broker.Add
+	}, testWaitTimeout, 5*time.Millisecond)
+
+	// Acquire the publish mutex right after the retry succeeded: retry ownership
+	// must already be cleared before the mutex was released.
+	h.tier3DelegatedPublishMu.Lock()
+	h.tier3Mu.Lock()
+	retryHandle := h.tier3DelegatedRetryCancel
+	h.tier3Mu.Unlock()
+	h.tier3DelegatedPublishMu.Unlock()
+	assert.Nil(t, retryHandle, "successful retry must clear tier3DelegatedRetryCancel before releasing tier3DelegatedPublishMu")
+
+	// A failing transition right after must schedule a fresh retry and converge.
+	br.setNextErr(transientErr)
+	h.reconcileDelegatedInfra(nil)
+	br.setNextErr(nil)
+	require.Eventually(t, func() bool {
+		msgs := br.snapshot()
+		return len(msgs) == 2 && msgs[1].msg.EventType == broker.Delete
 	}, testWaitTimeout, 5*time.Millisecond)
 }
 
@@ -927,12 +1034,16 @@ func TestTier3_DelegatedInfraRetryStopsOnStopSignal(t *testing.T) {
 	h.Broker = br
 
 	h.runInfraDetectionAndTier3(cfg, stores)
-	assert.Equal(t, 1, br.attemptCount())
+	require.GreaterOrEqual(t, br.attemptCount(), 1)
 
+	h.tier3DelegatedPublishMu.Lock()
+	attemptsAtClose := br.attemptCount()
 	close(stopCh)
+	h.tier3DelegatedPublishMu.Unlock()
+
 	done := make(chan struct{})
 	go func() {
-		h.tier3Wg.Wait()
+		h.tier3DelegatedRetryWg.Wait()
 		close(done)
 	}()
 	select {
@@ -940,7 +1051,7 @@ func TestTier3_DelegatedInfraRetryStopsOnStopSignal(t *testing.T) {
 	case <-time.After(testWaitTimeout):
 		t.Fatal("delegated infra retry goroutine did not exit after stopCh closed")
 	}
-	assert.Equal(t, 1, br.attemptCount(), "expected no retry publish after stopCh closed")
+	assert.Equal(t, attemptsAtClose, br.attemptCount(), "expected no retry publish after stopCh closed")
 }
 
 type serializingMockBroker struct {

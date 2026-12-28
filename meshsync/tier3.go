@@ -237,11 +237,11 @@ func (h *Handler) scheduleDelegatedRetryLocked() {
 	}
 	cancelCh := make(chan struct{})
 	h.tier3DelegatedRetryCancel = cancelCh
-	h.tier3Wg.Add(1)
+	h.tier3DelegatedRetryWg.Add(1)
 	h.tier3Mu.Unlock()
 
 	go func() {
-		defer h.tier3Wg.Done()
+		defer h.tier3DelegatedRetryWg.Done()
 		h.runDelegatedRetryLoop(stopCh, cancelCh)
 	}()
 }
@@ -268,18 +268,39 @@ func (h *Handler) runDelegatedRetryLoop(stopCh <-chan struct{}, cancelCh chan st
 
 		h.tier3DelegatedPublishMu.Lock()
 		if stopChannelClosed(stopCh) || stopChannelClosed(cancelCh) {
+			h.clearDelegatedRetry(cancelCh)
 			h.tier3DelegatedPublishMu.Unlock()
 			return
 		}
 		desired := h.snapshotDelegatedDesired()
 		failed := h.reconcileDelegatedInfraLocked(desired)
-		h.tier3DelegatedPublishMu.Unlock()
-
 		if !failed {
+			// Clear retry ownership while holding tier3DelegatedPublishMu so a
+			// concurrent reconcile that fails right after acquiring this mutex
+			// always schedules a fresh retry instead of seeing this exiting handle.
+			h.clearDelegatedRetry(cancelCh)
+			h.tier3DelegatedPublishMu.Unlock()
 			return
 		}
+		h.tier3DelegatedPublishMu.Unlock()
+
 		delay = min(delay*2, maxDelay)
 	}
+}
+
+// stopDelegatedRetry cancels any active delegated-infra retry goroutine and
+// waits for it to exit. It is called on handler shutdown (not in
+// ShutdownTier3Pipelines) so pending Delete retries survive mode transitions
+// and informer-factory restarts.
+func (h *Handler) stopDelegatedRetry() {
+	h.tier3Mu.Lock()
+	if h.tier3DelegatedRetryCancel != nil {
+		close(h.tier3DelegatedRetryCancel)
+		h.tier3DelegatedRetryCancel = nil
+	}
+	h.tier3Mu.Unlock()
+
+	h.tier3DelegatedRetryWg.Wait()
 }
 
 func (h *Handler) clearDelegatedRetry(cancelCh chan struct{}) {
@@ -605,10 +626,6 @@ func (h *Handler) registerTier3Stores(name string, result *pipeline.Result, stop
 // multiple times.
 func (h *Handler) ShutdownTier3Pipelines() {
 	h.tier3Mu.Lock()
-	if h.tier3DelegatedRetryCancel != nil {
-		close(h.tier3DelegatedRetryCancel)
-		h.tier3DelegatedRetryCancel = nil
-	}
 	for name, mgr := range h.tier3Managers {
 		h.logDebugf("Shutting down Tier-3 pipeline for %q", name)
 		mgr.stop()

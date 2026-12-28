@@ -90,6 +90,7 @@ type Handler struct {
 	tier3DelegatedDesired     map[string]infra.DetectedInfra
 	tier3DelegatedRetryCancel chan struct{}
 	tier3DelegatedPublishMu   sync.Mutex
+	tier3DelegatedRetryWg     sync.WaitGroup
 	tier3Wg                   sync.WaitGroup
 	// Optional test/extension hooks; nil uses defaults in tier3.go.
 	tier3Signatures         []infra.InfraSignature
