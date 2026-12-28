@@ -67,7 +67,7 @@ func runWithMeshsyncLibraryAndk8sClusterCustomBrokerTestCase(
 		// Step 1: subscribe to the queue
 		if err := br.SubscribeWithChannel(
 			testMeshsyncTopic,
-			// impotant to have a different queue group per test case
+			// important to have a different queue group per test case
 			// so that every test case receive message for each event
 			fmt.Sprintf("meshsync-as-library-queue-group-%02d", tcIndex),
 			out,

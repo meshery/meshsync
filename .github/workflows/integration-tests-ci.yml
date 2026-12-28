@@ -8,6 +8,8 @@ on:
       - "go.mod"
       - "go.sum"
       - "Makefile"
+      - "integration-tests/infrastructure/docker-compose.yaml"
+      - "integration-tests/infrastructure/setup.sh"
       - ".github/workflows/integration-tests-ci.yml"
   pull_request:
     branches:
@@ -17,6 +19,8 @@ on:
       - "go.mod"
       - "go.sum"
       - "Makefile"
+      - "integration-tests/infrastructure/docker-compose.yaml"
+      - "integration-tests/infrastructure/setup.sh"
       - ".github/workflows/integration-tests-ci.yml"
   workflow_dispatch:
     inputs:

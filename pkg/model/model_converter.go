@@ -5,9 +5,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 
-	"github.com/buger/jsonparser"
 	"github.com/google/uuid"
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/orchestration"
@@ -30,6 +30,35 @@ const redactedSecretPlaceholder = "[REDACTED]"
 
 // secretKind is the Kubernetes Kind for which Secret redaction applies.
 const secretKind = "Secret"
+
+// eventKind is the Kubernetes Kind for both core v1 and events.k8s.io/v1 Events.
+const eventKind = "Event"
+
+var eventSpecKeys = []string{
+	"reason",
+	"note",
+	"message",
+	"type",
+	"regarding",
+	"involvedObject",
+	"series",
+	"action",
+	"eventTime",
+	"reportingController",
+	"reportingComponent",
+	"reportingInstance",
+	"source",
+	"firstTimestamp",
+	"lastTimestamp",
+	"deprecatedSource",
+	"deprecatedFirstTimestamp",
+	"deprecatedLastTimestamp",
+}
+
+// lastAppliedConfigAnnotation is the annotation kubectl apply writes with the
+// full manifest it applied. For a Secret that manifest includes data,
+// stringData and binaryData, so it has to be redacted along with them.
+const lastAppliedConfigAnnotation = "kubectl.kubernetes.io/last-applied-configuration"
 
 // redactSecretsEnabled reports whether Secret redaction has been opted into via
 // the MESHSYNC_REDACT_SECRETS environment variable. It mirrors the truthy
@@ -67,20 +96,124 @@ func redactSecretData(raw []byte) string {
 	return string(out)
 }
 
-// jsonStringValue returns the decoded form of a value returned by jsonparser.
-// jsonparser returns string values without the surrounding quotes but with
-// JSON escape sequences (\", \n, \\, \uXXXX) still in place, so they are
-// decoded here. Non-string values, and strings that fail to decode, are
-// returned unchanged.
-func jsonStringValue(value []byte, dataType jsonparser.ValueType) string {
-	if dataType != jsonparser.String {
-		return string(value)
+func marshalField(v interface{}) string {
+	if s, ok := v.(string); ok {
+		return s
 	}
-	decoded, err := jsonparser.ParseString(value)
+	b, err := json.Marshal(v)
 	if err != nil {
-		return string(value)
+		return ""
 	}
-	return decoded
+	return string(b)
+}
+
+func marshalOpaqueField(v interface{}, redact bool) string {
+	if s, ok := v.(string); ok {
+		if redact {
+			return redactSecretData([]byte(s))
+		}
+		return s
+	}
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return ""
+	}
+	if redact {
+		return redactSecretData(raw)
+	}
+	return string(raw)
+}
+
+func appendKeyValue(kvs []*KubernetesKeyValue, kind, k, val string, patternResource *uuid.UUID) ([]*KubernetesKeyValue, *uuid.UUID) {
+	kvs = append(kvs, &KubernetesKeyValue{
+		Kind:  kind,
+		Key:   k,
+		Value: val,
+	})
+	if kind == KindLabel && k == orchestration.ResourceSourceDesignIdLabelKey {
+		if id, err := uuid.Parse(val); err == nil {
+			patternResource = &id
+		}
+	}
+	return kvs, patternResource
+}
+
+func extractKeyValues(raw interface{}, kind string) ([]*KubernetesKeyValue, *uuid.UUID) {
+	var patternResource *uuid.UUID
+	switch m := raw.(type) {
+	case map[string]interface{}:
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		kvs := make([]*KubernetesKeyValue, 0, len(m))
+		for _, k := range keys {
+			v := m[k]
+			val := ""
+			if v != nil {
+				val = fmt.Sprint(v)
+			}
+			kvs, patternResource = appendKeyValue(kvs, kind, k, val, patternResource)
+		}
+		return kvs, patternResource
+	case map[string]string:
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		kvs := make([]*KubernetesKeyValue, 0, len(m))
+		for _, k := range keys {
+			kvs, patternResource = appendKeyValue(kvs, kind, k, m[k], patternResource)
+		}
+		return kvs, patternResource
+	default:
+		return []*KubernetesKeyValue{}, nil
+	}
+}
+
+func int64FromMap(m map[string]interface{}, key string) *int64 {
+	switch v := m[key].(type) {
+	case int64:
+		return &v
+	case int:
+		val := int64(v)
+		return &val
+	case float64:
+		val := int64(v)
+		return &val
+	default:
+		return nil
+	}
+}
+
+// redactLastAppliedConfiguration redacts the Secret values inside a stored
+// last-applied-configuration manifest with redactSecretData, keeping the keys
+// and the rest of the manifest. A value that is not a JSON object cannot be
+// checked, so it is replaced whole with redactedSecretPlaceholder.
+func redactLastAppliedConfiguration(value string) string {
+	var manifest map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(value), &manifest); err != nil || manifest == nil {
+		return redactedSecretPlaceholder
+	}
+	for _, field := range []string{"data", "stringData", "binaryData"} {
+		raw, ok := manifest[field]
+		if !ok {
+			continue
+		}
+		var kv map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &kv); err != nil || kv == nil {
+			manifest[field] = json.RawMessage(`"` + redactedSecretPlaceholder + `"`)
+			continue
+		}
+		manifest[field] = json.RawMessage(redactSecretData(raw))
+	}
+	out, err := json.Marshal(manifest)
+	if err != nil {
+		return redactedSecretPlaceholder
+	}
+	return string(out)
 }
 
 // TODO fix cyclop error
@@ -92,120 +225,212 @@ func ParseList(
 	eventType broker.EventType,
 	clusterID string,
 ) KubernetesResource {
-	data, _ := object.MarshalJSON()
-	result := KubernetesResource{}
-	_ = json.Unmarshal(data, &result)
-
-	processorInstance := GetProcessorInstance(result.Kind)
-	// ObjectMeta internal models
-	labels := make([]*KubernetesKeyValue, 0)
-	_ = jsonparser.ObjectEach(data, func(key []byte, value []byte, dataType jsonparser.ValueType, offset int) error {
-		labels = append(labels, &KubernetesKeyValue{
-			Kind:  KindLabel,
-			Key:   string(key),
-			Value: jsonStringValue(value, dataType),
-		})
-
-		if string(key) == orchestration.ResourceSourceDesignIdLabelKey {
-			id, _ := uuid.FromBytes(value)
-			result.PatternResource = &id
-		}
-
-		return nil
-	}, "metadata", "labels")
-	result.KubernetesResourceMeta.Labels = labels
-
-	annotations := make([]*KubernetesKeyValue, 0)
-	_ = jsonparser.ObjectEach(data, func(key []byte, value []byte, dataType jsonparser.ValueType, offset int) error {
-		annotations = append(annotations, &KubernetesKeyValue{
-			Kind:  KindAnnotation,
-			Key:   string(key),
-			Value: jsonStringValue(value, dataType),
-		})
-		return nil
-	}, "metadata", "annotations")
-	result.KubernetesResourceMeta.Annotations = annotations
-
-	if finalizers, _, _, err := jsonparser.Get(data, "metadata", "finalizers"); err == nil {
-		result.KubernetesResourceMeta.Finalizers = string(finalizers)
+	result := KubernetesResource{
+		APIVersion: object.GetAPIVersion(),
+		Kind:       object.GetKind(),
 	}
 
-	// metadata.managedFields is intentionally NOT captured. It is large,
-	// high-churn server-side-apply bookkeeping that is never persisted
-	// (the ManagedFields struct field is gorm:"-"), yet it was previously
-	// serialized and published over the broker on every event, inflating
-	// every message. The ManagedFields struct field is left in place
-	// (unpopulated) because KubernetesResourceObjectMeta is a shared contract
-	// consumed by meshery-server; removing the field would be a breaking change.
-
-	if ownerReferences, _, _, err := jsonparser.Get(data, "metadata", "ownerReferences"); err == nil {
-		result.KubernetesResourceMeta.OwnerReferences = string(ownerReferences)
-	}
-
-	// A JSON null leaves pointer fields nil while jsonparser.Get still reports
-	// success. Guard against nil pointer dereference.
-	if spec, _, _, err := jsonparser.Get(data, "spec"); err == nil && result.Spec != nil {
-		result.Spec.Attribute = string(spec)
-	}
-
-	if status, _, _, err := jsonparser.Get(data, "status"); err == nil && result.Status != nil {
-		result.Status.Attribute = string(status)
-	}
-
-	if immutable, _, _, err := jsonparser.Get(data, "immutable"); err == nil {
-		result.Immutable = string(immutable)
-	}
-
-	// Secret contents (data/stringData/binaryData) are captured and shipped
-	// over the broker. Meshery Server may consume this data, so the default
-	// behavior is unchanged (values pass through as-is). When an operator opts
-	// in via MESHSYNC_REDACT_SECRETS, Secret values are redacted here while the
-	// keys are preserved, keeping plaintext/base64 secrets from leaving the
-	// cluster. Redaction applies to Secret resources only; ConfigMap data is
-	// left untouched.
-	// result.Kind is checked first so redactSecretsEnabled() (which reads the
-	// environment) is only evaluated for Secret resources, not on the hot path
-	// for every non-Secret resource.
+	processorInstance := GetProcessorInstanceForResource(result.APIVersion, result.Kind)
 	redactSecrets := result.Kind == secretKind && redactSecretsEnabled()
-
-	if objData, _, _, err := jsonparser.Get(data, "data"); err == nil {
+	if metaMap, ok := object.Object["metadata"].(map[string]interface{}); ok && metaMap != nil {
+		creationTS, _ := metaMap["creationTimestamp"].(string)
+		deletionTS, _ := metaMap["deletionTimestamp"].(string)
+		generateName, _ := metaMap["generateName"].(string)
+		selfLink, _ := metaMap["selfLink"].(string)
+		clusterName, _ := metaMap["clusterName"].(string)
+		labels, patternResource := extractKeyValues(metaMap["labels"], KindLabel)
+		annotations, _ := extractKeyValues(metaMap["annotations"], KindAnnotation)
 		if redactSecrets {
-			result.Data = redactSecretData(objData)
-		} else {
-			result.Data = string(objData)
+			// kubectl stores a copy of the applied manifest in this annotation.
+			for _, annotation := range annotations {
+				if annotation.Key == lastAppliedConfigAnnotation {
+					annotation.Value = redactLastAppliedConfiguration(annotation.Value)
+					break
+				}
+			}
 		}
+
+		meta := &KubernetesResourceObjectMeta{
+			Name:                       object.GetName(),
+			GenerateName:               generateName,
+			Namespace:                  object.GetNamespace(),
+			SelfLink:                   selfLink,
+			UID:                        string(object.GetUID()),
+			ResourceVersion:            object.GetResourceVersion(),
+			Generation:                 object.GetGeneration(),
+			CreationTimestamp:          creationTS,
+			DeletionTimestamp:          deletionTS,
+			DeletionGracePeriodSeconds: int64FromMap(metaMap, "deletionGracePeriodSeconds"),
+			ClusterName:                clusterName,
+			Labels:                     labels,
+			Annotations:                annotations,
+		}
+		if finalizers, ok := metaMap["finalizers"]; ok {
+			meta.Finalizers = marshalField(finalizers)
+		}
+		// metadata.managedFields is intentionally NOT captured (see contract note).
+		if ownerReferences, ok := metaMap["ownerReferences"]; ok {
+			meta.OwnerReferences = marshalField(ownerReferences)
+		}
+		result.KubernetesResourceMeta = meta
+		result.PatternResource = patternResource
 	}
 
-	if binaryData, _, _, err := jsonparser.Get(data, "binaryData"); err == nil {
-		if redactSecrets {
-			result.BinaryData = redactSecretData(binaryData)
-		} else {
-			result.BinaryData = string(binaryData)
-		}
+	if spec, ok := object.Object["spec"]; ok && spec != nil {
+		result.Spec = &KubernetesResourceSpec{Attribute: marshalField(spec)}
+	}
+	if status, ok := object.Object["status"]; ok && status != nil {
+		result.Status = &KubernetesResourceStatus{Attribute: marshalField(status)}
+	}
+	populateEventAttributes(&result, object.Object)
+	if immutable, ok := object.Object["immutable"]; ok {
+		result.Immutable = marshalField(immutable)
 	}
 
-	if stringData, _, _, err := jsonparser.Get(data, "stringData"); err == nil {
-		if redactSecrets {
-			result.StringData = redactSecretData(stringData)
-		} else {
-			result.StringData = string(stringData)
-		}
+	if objData, ok := object.Object["data"]; ok {
+		result.Data = marshalOpaqueField(objData, redactSecrets)
 	}
-
-	if objType, _, _, err := jsonparser.Get(data, "type"); err == nil {
-		result.Type = string(objType)
+	if binaryData, ok := object.Object["binaryData"]; ok {
+		result.BinaryData = marshalOpaqueField(binaryData, redactSecrets)
+	}
+	if stringData, ok := object.Object["stringData"]; ok {
+		result.StringData = marshalOpaqueField(stringData, redactSecrets)
+	}
+	if objType, ok := object.Object["type"]; ok {
+		result.Type = marshalField(objType)
+	}
+	if additional := extractAdditionalFields(object.Object, isKubernetesEvent(result.APIVersion, result.Kind)); len(additional) > 0 {
+		result.AdditionalFields = marshalField(additional)
 	}
 
 	result.ClusterID = clusterID
 	if processorInstance != nil {
+		data, _ := object.MarshalJSON()
 		_ = processorInstance.Process(data, &result, eventType)
 	}
+	SetID(&result)
 
 	return result
 }
 
+func isKubernetesEvent(apiVersion, kind string) bool {
+	if kind != eventKind {
+		return false
+	}
+	return apiVersion == "v1" || strings.HasPrefix(apiVersion, "events.k8s.io/")
+}
+
+func populateEventAttributes(result *KubernetesResource, obj map[string]interface{}) {
+	if result == nil || !isKubernetesEvent(result.APIVersion, result.Kind) || obj == nil {
+		return
+	}
+	if result.Spec == nil {
+		if specMap := extractEventSpecMap(obj); len(specMap) > 0 {
+			result.Spec = &KubernetesResourceSpec{Attribute: marshalField(specMap)}
+		}
+	}
+	if result.Status == nil {
+		if statusMap := extractEventStatusMap(obj); len(statusMap) > 0 {
+			result.Status = &KubernetesResourceStatus{Attribute: marshalField(statusMap)}
+		}
+	}
+}
+
+func extractEventSpecMap(obj map[string]interface{}) map[string]interface{} {
+	specMap := make(map[string]interface{})
+	for _, key := range eventSpecKeys {
+		if val, ok := obj[key]; ok && val != nil {
+			specMap[key] = val
+		}
+	}
+	return specMap
+}
+
+func extractEventStatusMap(obj map[string]interface{}) map[string]interface{} {
+	statusMap := make(map[string]interface{})
+	if count, ok := obj["count"]; ok && count != nil {
+		statusMap["count"] = count
+		return statusMap
+	}
+	if depCount, ok := obj["deprecatedCount"]; ok && depCount != nil {
+		statusMap["count"] = depCount
+		return statusMap
+	}
+	if series, ok := obj["series"].(map[string]interface{}); ok {
+		if sc, ok := series["count"]; ok && sc != nil {
+			statusMap["count"] = sc
+		}
+	}
+	return statusMap
+}
+
+// knownTopLevelKeys lists top-level Kubernetes object keys already mapped to
+// dedicated fields on KubernetesResource.
+var knownTopLevelKeys = map[string]struct{}{
+	"apiVersion": {},
+	"kind":       {},
+	"metadata":   {},
+	"spec":       {},
+	"status":     {},
+	"immutable":  {},
+	"data":       {},
+	"binaryData": {},
+	"stringData": {},
+	"type":       {},
+}
+
+func extractAdditionalFields(obj map[string]interface{}, isEvent bool) map[string]interface{} {
+	if obj == nil {
+		return nil
+	}
+	var additional map[string]interface{}
+	for key, val := range obj {
+		if val == nil {
+			continue
+		}
+		if _, known := knownTopLevelKeys[key]; known {
+			continue
+		}
+		if isEvent && isEventTopLevelKey(key) {
+			continue
+		}
+		if additional == nil {
+			additional = make(map[string]interface{})
+		}
+		additional[key] = val
+	}
+	return additional
+}
+
+func isEventTopLevelKey(key string) bool {
+	if key == "count" || key == "deprecatedCount" {
+		return true
+	}
+	for _, k := range eventSpecKeys {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
 func IsObject(obj KubernetesResource) bool {
 	return obj.KubernetesResourceMeta != nil
+}
+
+func assignKeyValueIDs(id string, kvs []*KubernetesKeyValue) {
+	for _, kv := range kvs {
+		if kv == nil {
+			continue
+		}
+		kv.ID = id
+		// Use a deterministic UUIDv5 keyed by (id, kind, key) so repeated
+		// ParseList calls stay byte-identical for content-hash deduplication
+		// and a key keeps a stable identity when its value changes. Content
+		// dedup hashes the full JSON (including Value), so value updates still
+		// publish.
+		kv.UniqueID = uuid.NewSHA1(uuid.NameSpaceOID, []byte(id+"\x00"+kv.Kind+"\x00"+kv.Key)).String()
+	}
 }
 
 func SetID(obj *KubernetesResource) {
@@ -216,19 +441,8 @@ func SetID(obj *KubernetesResource) {
 		obj.ID = id
 		obj.KubernetesResourceMeta.ID = id
 
-		if len(obj.KubernetesResourceMeta.Labels) > 0 {
-			for _, label := range obj.KubernetesResourceMeta.Labels {
-				label.ID = id
-				label.UniqueID = uuid.New().String()
-			}
-		}
-
-		if len(obj.KubernetesResourceMeta.Annotations) > 0 {
-			for _, annotation := range obj.KubernetesResourceMeta.Annotations {
-				annotation.ID = id
-				annotation.UniqueID = uuid.New().String()
-			}
-		}
+		assignKeyValueIDs(id, obj.KubernetesResourceMeta.Labels)
+		assignKeyValueIDs(id, obj.KubernetesResourceMeta.Annotations)
 
 		if obj.Spec != nil {
 			obj.Spec.ID = id

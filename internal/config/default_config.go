@@ -25,23 +25,23 @@ var (
 			},
 			{
 				Name:      "configmaps.v1.",
-				PublishTo: "meshery.meshsync.core",
+				PublishTo: DefaultPublishingSubject,
 			},
 			{
 				Name:      "nodes.v1.",
-				PublishTo: "meshery.meshsync.core",
+				PublishTo: DefaultPublishingSubject,
 			},
 			{
 				Name:      "secrets.v1.",
-				PublishTo: "meshery.meshsync.core",
+				PublishTo: DefaultPublishingSubject,
 			},
 			{
 				Name:      "persistentvolumes.v1.",
-				PublishTo: "meshery.meshsync.core",
+				PublishTo: DefaultPublishingSubject,
 			},
 			{
 				Name:      "persistentvolumeclaims.v1.",
-				PublishTo: "meshery.meshsync.core",
+				PublishTo: DefaultPublishingSubject,
 			},
 		},
 		LocalResourceKey: []PipelineConfig{
@@ -90,11 +90,6 @@ var (
 				Name:      "endpointslices.v1.discovery.k8s.io",
 				PublishTo: DefaultPublishingSubject,
 			},
-			// Added container support
-			{
-				Name:      "container.v1.core",
-				PublishTo: DefaultPublishingSubject,
-			},
 			// Added job  support
 			{
 				Name:      "job.v1.batch",
@@ -120,11 +115,6 @@ var (
 				Name:      "csistoragecapacity.v1.storage.k8s.io",
 				PublishTo: DefaultPublishingSubject,
 			},
-			// Added volume support
-			{
-				Name:      "volume.v1.",
-				PublishTo: DefaultPublishingSubject,
-			},
 			// Added volumeattributesclass support
 			{
 				Name:      "volumeattributesclass.v1alpha1.storage.k8s.io",
@@ -140,9 +130,9 @@ var (
 				Name:      "controllerrevision.v1.apps",
 				PublishTo: DefaultPublishingSubject,
 			},
-			// Added customresourcedefinition support
+			// Added customresourcedefinitions support
 			{
-				Name:      "customresourcedefinition.v1.apiextensions.k8s.io",
+				Name:      "customresourcedefinitions.v1.apiextensions.k8s.io",
 				PublishTo: DefaultPublishingSubject,
 			},
 			// Added  event support
@@ -215,11 +205,6 @@ var (
 				Name:      "validatingadmissionpolicybinding.v1beta1.admissionregistration.k8s.io",
 				PublishTo: DefaultPublishingSubject,
 			},
-			// Added  binding support
-			{
-				Name:      "binding.v1.",
-				PublishTo: DefaultPublishingSubject,
-			},
 			// Added certificatesigningrequest support
 			{
 				Name:      "certificatesigningrequest.v1.certificates.k8s.io",
@@ -249,16 +234,6 @@ var (
 			// Added Lease support
 			{
 				Name:      "lease.v1.coordination.k8s.io",
-				PublishTo: DefaultPublishingSubject,
-			},
-			// Added LocalSubjectAccessReview support
-			{
-				Name:      "localsubjectaccessreview.v1.authorization.k8s.io",
-				PublishTo: DefaultPublishingSubject,
-			},
-			// Added Node support
-			{
-				Name:      "node.v1.",
 				PublishTo: DefaultPublishingSubject,
 			},
 			// Added NetworkPolicy support
@@ -291,21 +266,6 @@ var (
 				Name:      "runtimeclass.v1.node.k8s.io",
 				PublishTo: DefaultPublishingSubject,
 			},
-			// Added SelfSubjectAccessReview support
-			{
-				Name:      "selfsubjectaccessreview.v1.authorization.k8s.io",
-				PublishTo: DefaultPublishingSubject,
-			},
-			// Added SelfSubjectReview support
-			{
-				Name:      "selfsubjectreview.v1.authentication.k8s.io",
-				PublishTo: DefaultPublishingSubject,
-			},
-			// Added selfsubjectrulesreview support
-			{
-				Name:      "selfsubjectrulesreview.v1.authorization.k8s.io",
-				PublishTo: DefaultPublishingSubject,
-			},
 			// Added ServiceAccount support
 			{
 				Name:      "serviceaccount.v1.",
@@ -319,21 +279,6 @@ var (
 			// Added StorageVersion support
 			{
 				Name:      "storageversion.v1alpha1.internal.apiserver.k8s.io",
-				PublishTo: DefaultPublishingSubject,
-			},
-			// Added subjectaccessreview support
-			{
-				Name:      "subjectaccessreview.v1.authorization.k8s.io",
-				PublishTo: DefaultPublishingSubject,
-			},
-			// Added TokenRequest support
-			{
-				Name:      "tokenrequest.v1.authentication.k8s.io",
-				PublishTo: DefaultPublishingSubject,
-			},
-			// Added TokenReview support
-			{
-				Name:      "tokenreview.v1.authentication.k8s.io",
 				PublishTo: DefaultPublishingSubject,
 			},
 			// Added cronJob support
@@ -412,6 +357,11 @@ func init() {
 		for i := range pipelines {
 			if len(pipelines[i].Events) == 0 {
 				pipelines[i].Events = DefaultEvents
+			}
+			// Mark existing default Global/Local entries explicitly as Tier 1
+			// without changing current discovery behavior.
+			if pipelines[i].Tier == TierUnspecified {
+				pipelines[i].Tier = Tier1
 			}
 		}
 	}

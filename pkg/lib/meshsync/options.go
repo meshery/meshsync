@@ -2,14 +2,18 @@ package meshsync
 
 import (
 	"context"
+	"reflect"
 	"time"
 
 	"github.com/meshery/meshkit/broker"
 	mcp "github.com/meshery/meshkit/config/provider"
 	"github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/pkg/model"
 )
 
 type Options struct {
+	// Platform selects the discovery platform; one of AllowedPlatforms.
+	Platform           string
 	OutputMode         string
 	StopAfterDuration  time.Duration
 	KubeConfig         []byte
@@ -23,11 +27,18 @@ type Options struct {
 	Version               string
 	PingEndpoint          string
 	MeshkitConfigProvider string
+
+	// Set together by WithExitAfterSync.
+	exitAfterSync bool
+	syncTimeout   time.Duration
 }
 
-var DefautOptions = Options{
+// DefaultOptions are the options Run starts from before applying the
+// OptionsSetter arguments it is given.
+var DefaultOptions = Options{
+	Platform:           model.PlatformKubernetes,
 	StopAfterDuration:  -1,    // -1 turns it off
-	KubeConfig:         nil,   // if nil, truies to detekt kube config by the means of github.com/meshery/meshkit/utils/kubernetes/client.go:DetectKubeConfig
+	KubeConfig:         nil,   // if nil, tries to detect kube config by the means of github.com/meshery/meshkit/utils/kubernetes/client.go:DetectKubeConfig
 	OutputExtendedFile: false, // if true, then extended output file is generated in addition to general one
 	BrokerHandler:      nil,   // if nil, will instantiate broker connection itself
 	Context:            context.Background(),
@@ -37,12 +48,49 @@ var DefautOptions = Options{
 	MeshkitConfigProvider: mcp.ViperKey,
 }
 
+// DefautOptions is the original, misspelled name of DefaultOptions. It
+// starts with the same value. Callers that still assign to it keep working:
+// when only DefautOptions has been changed, Run starts from it instead of
+// DefaultOptions (see startingOptions).
+//
+// Deprecated: use DefaultOptions.
+var DefautOptions = DefaultOptions
+
+// initialDefaultOptions is the value DefaultOptions and DefautOptions both
+// hold at package initialization. startingOptions compares against it to tell
+// which of the two names a caller has changed.
+var initialDefaultOptions = DefaultOptions
+
+// startingOptions returns the options Run starts from. That is DefaultOptions,
+// unless a caller changed only the deprecated DefautOptions, in which case it
+// is DefautOptions, so code written against the old name behaves as before.
+// If both were changed, DefaultOptions wins.
+func startingOptions() Options {
+	if reflect.DeepEqual(DefaultOptions, initialDefaultOptions) &&
+		!reflect.DeepEqual(DefautOptions, initialDefaultOptions) {
+		return DefautOptions
+	}
+	return DefaultOptions
+}
+
+// AllowedPlatforms lists the discovery platforms Run accepts.
+var AllowedPlatforms = []string{
+	model.PlatformKubernetes,
+}
+
 var AllowedOutputModes = []string{
 	config.OutputModeBroker,
 	config.OutputModeFile,
 }
 
 type OptionsSetter func(*Options)
+
+// value is one of the AllowedPlatforms
+func WithPlatform(value string) OptionsSetter {
+	return func(o *Options) {
+		o.Platform = value
+	}
+}
 
 // value is one of the AllowedOutputModes
 func WithOutputMode(value string) OptionsSetter {
@@ -54,6 +102,19 @@ func WithOutputMode(value string) OptionsSetter {
 func WithStopAfterDuration(value time.Duration) OptionsSetter {
 	return func(o *Options) {
 		o.StopAfterDuration = value
+	}
+}
+
+// WithExitAfterSync makes Run take one snapshot: it returns once every resource
+// is loaded and written, or after syncTimeout at the latest. Run returns an
+// *IncompleteSyncError when the snapshot is not complete.
+//
+// It needs the file output mode and a positive syncTimeout, and cannot be
+// combined with WithStopAfterDuration.
+func WithExitAfterSync(syncTimeout time.Duration) OptionsSetter {
+	return func(o *Options) {
+		o.exitAfterSync = true
+		o.syncTimeout = syncTimeout
 	}
 }
 
@@ -82,6 +143,8 @@ func WithBrokerHandler(value broker.Handler) OptionsSetter {
 	}
 }
 
+// WithContext sets the cancellation context for Run. A nil value is treated as
+// context.Background().
 func WithContext(value context.Context) OptionsSetter {
 	return func(o *Options) {
 		o.Context = value

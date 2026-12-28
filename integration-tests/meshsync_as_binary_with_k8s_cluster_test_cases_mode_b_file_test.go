@@ -11,18 +11,23 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
+const (
+	exitAfterSyncSnapshotFile   = "meshery-cluster-snapshot-integration-test-file-mode-02.yaml"
+	exitAfterSyncIncompleteFile = "meshery-cluster-snapshot-integration-test-file-mode-03.yaml"
+)
+
 var meshSyncBinaryWithK8SClusterFileModeTestCasesData []meshsyncBinaryWithK8SClusterTestsCasesStruct = []meshsyncBinaryWithK8SClusterTestsCasesStruct{
 	{
 		name: "output mode file: must not receive message from queue",
 		meshsyncCMDArgs: []string{
-			"--stopAfter", "8s",
+			flagStopAfter, "8s",
 			"--output", "file",
 			"--outputFile", "meshery-cluster-snapshot-integration-test-file-mode-00.yaml",
 		},
 		setupHooks: []func(){
 			func() {
 				// put this in setupHooks and not in cleanupHooks
-				// as it is convinient to have files stay after test run
+				// as it is convenient to have files stay after test run
 				// but need to clear them before the test run
 				os.RemoveAll("meshery-cluster-snapshot-integration-test-file-mode-00-extended.yaml")
 				os.RemoveAll("meshery-cluster-snapshot-integration-test-file-mode-00.yaml")
@@ -60,16 +65,16 @@ var meshSyncBinaryWithK8SClusterFileModeTestCasesData []meshsyncBinaryWithK8SClu
 		// unable to decode "integration-tests/meshery-cluster-snapshot-integration-test-file-mode-01.yaml": json: cannot unmarshal array into Go struct field ObjectMeta.metadata.labels of type map[string]string
 		name: "output mode file: must have yaml with kind pod and kind deployment only and from dedicated namespace",
 		meshsyncCMDArgs: []string{
-			"--stopAfter", "8s",
+			flagStopAfter, "8s",
 			"--output", "file",
 			"--outputResources", "pod,deployment",
-			"--outputNamespaces", "agile-otter",
+			"--outputNamespaces", testCustomNamespace,
 			"--outputFile", "meshery-cluster-snapshot-integration-test-file-mode-01.yaml",
 		},
 		setupHooks: []func(){
 			func() {
 				// put this in setupHooks and not in cleanupHooks
-				// as it is convinient to have files stay after test run
+				// as it is convenient to have files stay after test run
 				// but need to clear them before the test run
 				os.RemoveAll("meshery-cluster-snapshot-integration-test-file-mode-01-extended.yaml")
 				os.RemoveAll("meshery-cluster-snapshot-integration-test-file-mode-01.yaml")
@@ -77,7 +82,7 @@ var meshSyncBinaryWithK8SClusterFileModeTestCasesData []meshsyncBinaryWithK8SClu
 		},
 		finalHandler: func(t *testing.T, resultData map[string]any) {
 			expectedKinds := []string{"pod", "deployment"}
-			expectedNamespace := "agile-otter"
+			expectedNamespace := testCustomNamespace
 
 			type K8sMetadata struct {
 				Kind     string `yaml:"kind"`
@@ -126,6 +131,46 @@ var meshSyncBinaryWithK8SClusterFileModeTestCasesData []meshsyncBinaryWithK8SClu
 					assert.Equal(t, expectedNamespace, namespace, "namespace must match expected namespace")
 				}
 			}
+		},
+	},
+	{
+		name: "output mode file: exitAfterSync must end by itself with a complete snapshot",
+		meshsyncCMDArgs: []string{
+			"--output=file",
+			"--exitAfterSync",
+			"--syncTimeout", "1m",
+			"--outputResources=namespace,deployment",
+			"--outputFile=" + exitAfterSyncSnapshotFile,
+		},
+		setupHooks: []func(){
+			func() { os.RemoveAll(exitAfterSyncSnapshotFile) },
+		},
+		finalHandler: func(t *testing.T, _ map[string]any) {
+			data, err := os.ReadFile(exitAfterSyncSnapshotFile)
+			assert.NoError(t, err)
+			snapshot := string(data)
+			assert.Contains(t, snapshot, "kind: Deployment")
+			assert.Contains(t, snapshot, "kind: Namespace")
+			assert.Contains(t, snapshot, "name: "+testCustomNamespace)
+		},
+	},
+	{
+		name: "output mode file: exitAfterSync must fail for a requested resource the cluster does not have",
+		meshsyncCMDArgs: []string{
+			"--output=file",
+			"--exitAfterSync",
+			"--syncTimeout", "1m",
+			"--outputResources=deployment,doesnotexist",
+			"--outputFile=" + exitAfterSyncIncompleteFile,
+		},
+		setupHooks: []func(){
+			func() { os.RemoveAll(exitAfterSyncIncompleteFile) },
+		},
+		expectedExitCode: 3,
+		finalHandler: func(t *testing.T, _ map[string]any) {
+			data, err := os.ReadFile(exitAfterSyncIncompleteFile)
+			assert.NoError(t, err)
+			assert.Contains(t, string(data), "kind: Deployment", "the partial file must be kept")
 		},
 	},
 }

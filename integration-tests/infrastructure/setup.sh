@@ -53,7 +53,7 @@ setup() {
   echo "Applying $CUSTOM_NAMESPACE resources..."
   kubectl --namespace $CUSTOM_NAMESPACE apply -f $SCRIPT_DIR/test-deployment.yaml
 
-  echo "Outputing cluster resources..."
+  echo "Outputting cluster resources..."
   kubectl --namespace default get deployment
   kubectl --namespace default get rs
   kubectl --namespace default get po
@@ -64,6 +64,24 @@ setup() {
   kubectl --namespace $CUSTOM_NAMESPACE get po
   kubectl --namespace $CUSTOM_NAMESPACE get service
   kubectl --namespace $CUSTOM_NAMESPACE get configmap
+}
+
+wait_for_nats() {
+  local deadline=$((SECONDS + 45))
+  local remaining status
+  while (( (remaining = deadline - SECONDS) > 0 )); do
+    if ! read -r -t "$remaining" status < <(docker compose -f "$SCRIPT_DIR/docker-compose.yaml" \
+        ps --all --format '{{.State}} {{.Health}}' nats); then
+      break
+    fi
+    case "$status" in
+      'running healthy') return 0 ;;
+      'running starting'|'created'*|'restarting'*) sleep 1 ;;
+      *) break ;;
+    esac
+  done
+  echo "NATS did not become healthy (Docker status: ${status:-unavailable})." >&2
+  return 1
 }
 
 cleanup() {
@@ -77,7 +95,7 @@ cleanup() {
 }
 
 print_help() {
-  echo "Usage: $0 {check_dependencies|setup|cleanup|help}"
+  echo "Usage: $0 {check_dependencies|setup|wait_for_nats|cleanup|help}"
 }
 
 # Main dispatcher
@@ -87,6 +105,9 @@ case "$1" in
     ;;
   setup)
     setup
+    ;;
+  wait_for_nats)
+    wait_for_nats
     ;;
   cleanup)
     cleanup

@@ -2,13 +2,15 @@
 package meshsync
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -21,9 +23,10 @@ import (
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
-	"github.com/meshery/meshsync/internal/file"
+	"github.com/meshery/meshsync/internal/discovery"
+	k8sdiscovery "github.com/meshery/meshsync/internal/discovery/kubernetes"
 	"github.com/meshery/meshsync/internal/output"
-	"github.com/meshery/meshsync/meshsync"
+	"github.com/meshery/meshsync/pkg/model"
 )
 
 // TODO fix cyclop error
@@ -31,12 +34,24 @@ import (
 //
 //nolint:cyclop
 func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
-	options := DefautOptions
+	return runWithPlatformRegistry(log, nil, optsSetters...)
+}
+
+//nolint:cyclop
+func runWithPlatformRegistry(
+	log logger.Handler,
+	registerPlatforms func(*discovery.Registry),
+	optsSetters ...OptionsSetter,
+) error {
+	options := startingOptions()
 	for _, setOptions := range optsSetters {
 		// test case: "output mode channel: must not fail when has nil in options setter"
 		if setOptions != nil {
 			setOptions(&options)
 		}
+	}
+	if options.Context == nil {
+		options.Context = context.Background()
 	}
 	if !slices.Contains(AllowedOutputModes, options.OutputMode) {
 		return fmt.Errorf(
@@ -44,6 +59,12 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 			options.OutputMode,
 			strings.Join(AllowedOutputModes, ", "),
 		)
+	}
+	if !slices.Contains(AllowedPlatforms, options.Platform) {
+		return discovery.ErrUnknownPlatform(options.Platform)
+	}
+	if err := options.validateExitAfterSync(); err != nil {
+		return err
 	}
 
 	// Serve liveness/readiness endpoints as early as possible so that
@@ -65,7 +86,7 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 	crdConfigs, errGetMeshsyncCRDConfigs := getMeshsyncCRDConfigs(useCRDFlag, kubeClient)
 	if errGetMeshsyncCRDConfigs != nil {
 		// no configs found from meshsync CRD log warning
-		log.Warnf("meshsync: %v", errGetMeshsyncCRDConfigs)
+		logWarnf(log, "meshsync: %v", errGetMeshsyncCRDConfigs)
 	}
 	// Config init and seed
 	cfg, err := config.New(options.MeshkitConfigProvider)
@@ -73,8 +94,9 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 		return err
 	}
 
-	config.Server["version"] = options.Version
-	err = cfg.SetObject(config.ServerKey, config.Server)
+	serverCfg := maps.Clone(config.Server)
+	serverCfg["version"] = options.Version
+	err = cfg.SetObject(config.ServerKey, serverCfg)
 	if err != nil {
 		return err
 	}
@@ -85,31 +107,37 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 	// controller and can roll the Deployment to the reporter's own version.
 	// The running version is still advertised over the broker (meshsync-meta).
 
-	// pass configs from crd to default configs
+	// Keep package-level defaults immutable so concurrent embedded Run calls
+	// neither race on globals nor overwrite another cluster's watch list.
+	pipelines := config.Pipelines
+	listeners := config.Listeners
 	if crdConfigs != nil {
-		// Assign the CRD-derived pipelines whenever a config was produced, even
+		// Use the CRD-derived pipelines whenever a config was produced, even
 		// if the watch-list filtered down to zero pipelines: an explicit
 		// whitelist/blacklist that matches nothing means "watch nothing" and must
 		// not silently fall back to the full default set. The default pipelines
 		// apply only when there was no CRD config at all (crdConfigs == nil), e.g.
-		// a CRD read/parse error; in that case config.Pipelines keeps its package
-		// default, whose Events are backfilled in config's init() so it still
-		// publishes rather than silently dropping everything.
-		config.Pipelines = crdConfigs.Pipelines
+		// a CRD read/parse error; their Events are backfilled in config's init()
+		// so they still publish rather than silently dropping everything.
+		//
+		// config.Pipelines itself is left untouched: it is the template every
+		// watch-list is filtered from, and the MeshSync CR watch re-parses the
+		// watch-list against it on every change.
+		pipelines = crdConfigs.Pipelines
 
 		if len(crdConfigs.Listeners) > 0 {
-			config.Listeners = crdConfigs.Listeners
+			listeners = crdConfigs.Listeners
 		}
 	}
 
 	cfg.SetKey(config.BrokerURL, os.Getenv("BROKER_URL"))
 
-	err = cfg.SetObject(config.ResourcesKey, config.Pipelines)
+	err = cfg.SetObject(config.ResourcesKey, pipelines)
 	if err != nil {
 		return err
 	}
 
-	err = cfg.SetObject(config.ListenersKey, config.Listeners)
+	err = cfg.SetObject(config.ListenersKey, listeners)
 	if err != nil {
 		return err
 	}
@@ -129,11 +157,17 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 			if errNatsNew != nil {
 				return errNatsNew
 			}
+			// Run owns this connection, so release it (and its infinite
+			// reconnect loop) when Run returns: on normal exit this runs after
+			// close(stopCh) and discoverer.Shutdown(), and it also covers early
+			// error returns such as registry.Build failing. A caller-supplied
+			// options.BrokerHandler is never closed here.
+			defer brokerHandler.CloseConnection()
 			br = brokerHandler
 		}
 		// the broker handler exists (nats.New succeeded or a custom
-		// handler was provided): report ready on /readyz
-		health.markReady()
+		// handler was provided): report ready on /readyz while it is connected
+		health.markReady(br.IsConnected)
 
 		var brokerWriter output.Writer = output.NewBrokerWriter(br)
 		// Opt-in content deduplication (OFF by default). The dedup cache persists
@@ -141,167 +175,162 @@ func Run(log logger.Handler, optsSetters ...OptionsSetter) error {
 		// default is to republish everything. Operators who want to trade a small
 		// amount of memory for reduced broker/DB churn enable it explicitly.
 		if brokerContentDedupEnabled() {
-			log.Info("meshsync: broker content deduplication enabled")
+			logInfo(log, "meshsync: broker content deduplication enabled")
 			brokerWriter = output.NewContentDeduplicatorWriter(brokerWriter)
 		}
 		outputProcessor.SetOutput(brokerWriter)
 	}
 
+	var files *fileOutput
 	if options.OutputMode == config.OutputModeFile {
-		fileWriter, closeFiles, errFileWriter := prepareFileOutputWriter(options)
-		if errFileWriter != nil {
-			return errFileWriter
+		files, err = openFileOutput(options)
+		if err != nil {
+			return err
 		}
-		defer closeFiles()
-
-		outputProcessor.SetOutput(fileWriter)
+		outputProcessor.SetOutput(files.writer)
 	}
+	// Covers the early returns. Closing twice is harmless.
+	defer func() { _ = files.close() }()
 
 	chPool := channels.NewChannelPool()
-	meshsyncHandler, err := meshsync.New(
-		cfg,
-		kubeClient,
-		log,
-		br,
-		outputProcessor,
-		chPool,
-		config.NewOutputFiltrationContainer(
-			config.NewOutputNamespaceSet(options.OnlyK8sNamespaces...),
-			config.NewOutputResourceSet(options.OnlyK8sResources),
-		),
-	)
+
+	var blackList []string
+	if crdConfigs != nil {
+		blackList = crdConfigs.BlackList
+	}
+
+	// Nil unless this is a one-shot run. The CRD and MeshSync CR watches can
+	// restart discovery, so a one-shot run does not start them.
+	snapshot := newSnapshot(options, kubeClient, files.interrupt)
+	watchCRDs := useCRDFlag && snapshot == nil
+	if useCRDFlag && snapshot != nil {
+		logInfo(log, "meshsync: one-shot snapshot covers the configured watch-list and enabled Tier-3 infrastructure, not every CRD installed in the cluster")
+	}
+
+	// Each platform registers a factory; Build constructs a fresh Discoverer.
+	registry := discovery.NewRegistry()
+	if registerPlatforms != nil {
+		registerPlatforms(registry)
+	} else {
+		registry.Register(model.PlatformKubernetes, func() (discovery.Discoverer, error) {
+			return k8sdiscovery.New(k8sdiscovery.Options{
+				Config:     cfg,
+				KubeClient: kubeClient,
+				Log:        normalizeLogger(log),
+				Broker:     br,
+				// The Kubernetes Discoverer's Handler needs a writer at construction;
+				// Watch replaces its emit with the one passed below.
+				OutputWriter: outputProcessor,
+				ChannelPool:  chPool,
+				OutputFiltration: config.NewOutputFiltrationContainer(
+					config.NewOutputNamespaceSet(options.OnlyK8sNamespaces...),
+					config.NewOutputResourceSet(options.OnlyK8sResources),
+				),
+				BlackList: blackList,
+				// WatchCRDs also starts the MeshSync CR watch, which hot-reloads
+				// the watch-list; crdConfigs is the watch-list in effect now (nil
+				// when the CR could not be read or parsed at startup).
+				WatchCRDs: watchCRDs,
+				WatchList: crdConfigs,
+				// even so the config param name starts with OutputMode
+				// it is not only output but also input
+				// in that case if  OutputMode is not OutputModeBroker
+				// there is no nats at all, so we do not subscribe to any topic
+				ListenToRequests: options.OutputMode == config.OutputModeBroker,
+				// File snapshots have no broker ReSync listener and may also write
+				// an -extended all-events log, so bypass the dropping queue to keep
+				// snapshot output lossless.
+				DisableQueue: options.OutputMode == config.OutputModeFile,
+				Snapshot:     snapshot,
+			})
+		})
+	}
+	discoverer, err := registry.Build(options.Platform)
 	if err != nil {
 		return err
 	}
-	if crdConfigs != nil {
-		meshsyncHandler.BlackList = crdConfigs.BlackList
-	}
 
-	if useCRDFlag {
-		go meshsyncHandler.WatchCRDs()
-	}
-
-	// Start the main meshsync run and wait for it to finish shutting down
-	// informers before closing output files on return.
-	handlerDone := make(chan struct{})
-	go func() {
-		defer close(handlerDone)
-		meshsyncHandler.Run()
-	}()
-
-	if options.OutputMode == config.OutputModeBroker {
-		// even so the config param name starts with OutputMode
-		// it is not only output but also input
-		// in that case if  OutputMode is not OutputModeBroker
-		// there is no nats at all, so we do not subscribe to any topic
-		go meshsyncHandler.ListenToRequests()
-	}
-
-	chTimeout := make(chan struct{})
-	if options.StopAfterDuration > -1 {
-		go func(ch chan struct{}) {
-			<-time.After(options.StopAfterDuration)
-			log.Debugf("meshsync: stopping after %s", options.StopAfterDuration)
-			close(chTimeout)
-		}(chTimeout)
-	}
-
-	log.Info("meshsync: run started")
-	// Handle graceful shutdown
+	// Start the main meshsync run
+	stopCh := chPool[channels.Stop].(channels.StopChannel)
+	// Handle graceful shutdown. Registered before discovery starts, so a signal
+	// that arrives once discovery is running is never missed.
 	osCh := chPool[channels.OS].(channels.OSChannel)
 	signal.Notify(osCh, syscall.SIGTERM, os.Interrupt)
 	defer signal.Stop(osCh)
 
+	watchDone := make(chan struct{})
+	var errWatch error
+	go func() {
+		defer close(watchDone)
+		errWatch = discoverer.Watch(
+			options.Context,
+			stopCh,
+			discovery.WriterEmitFunc(outputProcessor),
+		)
+		if errWatch != nil {
+			logError(log, errWatch)
+		}
+	}()
+
+	logInfo(log, "meshsync: run started")
+
+	if snapshot != nil {
+		return finishSnapshot(log, options, snapshot, files, snapshotRun{
+			osCh: osCh, watchDone: watchDone, stopCh: stopCh, discoverer: discoverer, watchErr: &errWatch,
+		})
+	}
+
+	watchExited := waitForShutdown(options.Context, osCh, watchDone, options.StopAfterDuration, log)
+
+	// StopChannel.Stop() is idempotent and mutex-guarded so an earlier Stop call
+	// cannot trigger a double-close panic on shutdown.
+	stopCh.Stop()
+	discoverer.Shutdown()
+	<-watchDone
+	logInfo(log, "meshsync: shutting down")
+
+	// When shutdown was triggered externally (signal, context cancel, or
+	// stopAfter), treat a cancellation error from Watch as a clean exit.
+	if !watchExited && (errors.Is(errWatch, context.Canceled) || errors.Is(errWatch, context.DeadlineExceeded)) {
+		return nil
+	}
+	return errWatch
+}
+
+// waitForShutdown blocks until stopAfter elapses (when > -1), an OS signal
+// arrives on osCh, ctx is canceled, or watchDone closes (early Watch exit).
+// A nil ctx is accepted and simply never fires. It reports true only when
+// watchDone fired first. Using time.NewTimer with defer Stop avoids leaking a
+// timer or helper goroutine when shutdown is triggered early.
+func waitForShutdown(
+	ctx context.Context,
+	osCh <-chan os.Signal,
+	watchDone <-chan struct{},
+	stopAfter time.Duration,
+	log logger.Handler,
+) bool {
+	var timeoutCh <-chan time.Time
+	if stopAfter > -1 {
+		stopTimer := time.NewTimer(stopAfter)
+		defer stopTimer.Stop()
+		timeoutCh = stopTimer.C
+	}
+	var ctxDone <-chan struct{}
+	if ctx != nil {
+		ctxDone = ctx.Done()
+	}
+
 	select {
-	case <-chTimeout:
+	case <-timeoutCh:
+		logDebugf(log, "meshsync: stopping after %s", stopAfter)
 	case <-osCh:
-	case <-options.Context.Done():
-		log.Debug("meshsync: cancellation signal received from client code")
+	case <-ctxDone:
+		logDebug(log, "meshsync: cancellation signal received from client code")
+	case <-watchDone:
+		logDebug(log, "meshsync: discoverer watch exited; initiating shutdown")
+		return true
 	}
-
-	// close stop channel
-	// as there are many goroutines which wait for channels.Stop to be closed to stop their execution
-	close(chPool[channels.Stop].(channels.StopChannel))
-	<-handlerDone
-
-	log.Info("meshsync: shutting down")
-
-	return nil
-}
-
-type yamlWriteCloser interface {
-	file.Writer
-	io.Closer
-}
-
-func prepareFileOutputWriter(options Options) (output.Writer, func(), error) {
-	return prepareFileOutputWriterWithOpener(options, func(name string) (yamlWriteCloser, error) {
-		return file.NewYAMLWriter(name)
-	})
-}
-
-func prepareFileOutputWriterWithOpener(
-	options Options,
-	openWriter func(string) (yamlWriteCloser, error),
-) (output.Writer, func(), error) {
-	filename := options.OutputFileName
-	defaultFormat := "yaml"
-	if filename == "" {
-		fname, errGenerateUniqueFileNameForSnapshot := file.GenerateUniqueFileNameForSnapshot(defaultFormat)
-		if errGenerateUniqueFileNameForSnapshot != nil {
-			return nil, nil, errGenerateUniqueFileNameForSnapshot
-		}
-		filename = fname
-	}
-	ext := path.Ext(filename)
-	if ext == "" {
-		ext = "." + defaultFormat
-	}
-
-	writerPool := make([]output.Writer, 0, 2)
-	closers := make([]io.Closer, 0, 2)
-	closeAll := func() {
-		for _, c := range closers {
-			_ = c.Close()
-		}
-	}
-
-	if options.OutputExtendedFile {
-		// this is a file which contains all messages from nats
-		// (hence it also contains more than one yaml manifest for the same entity)
-		fw, errNewYAMLWriter := openWriter(
-			fmt.Sprintf(
-				"%s-extended%s",
-				strings.TrimSuffix(filename, ext),
-				ext,
-			),
-		)
-		if errNewYAMLWriter != nil {
-			return nil, nil, errNewYAMLWriter
-		}
-		closers = append(closers, fw)
-
-		writerPool = append(
-			writerPool,
-			output.NewFileWriter(fw),
-		)
-	}
-
-	// this is a file which contains only unique resource's messages from nats
-	// it filters out duplicates and writes only unique message from nats per resource
-	fw, errNewYAMLWriter := openWriter(filename)
-	if errNewYAMLWriter != nil {
-		closeAll()
-		return nil, nil, errNewYAMLWriter
-	}
-	closers = append(closers, fw)
-	outputInMemoryDeduplicatorWriter := output.NewInMemoryDeduplicatorStreamingWriter(
-		output.NewFileWriter(fw),
-	)
-
-	writerPool = append(writerPool, outputInMemoryDeduplicatorWriter)
-
-	return output.NewCompositeWriter(writerPool...), closeAll, nil
+	return false
 }
 
 // brokerContentDedupEnabled reports whether the operator opted into broker
@@ -337,42 +366,131 @@ func brokerHost(brokerURL string) (string, error) {
 	return host, nil
 }
 
-// connectivityTest makes sure the broker monitoring endpoint is reachable
-// before the NATS client is started. It retries once per second and gives up
-// once the timeout elapses, returning an error so that the caller exits
+// brokerPingURL builds the URL of the broker monitoring endpoint. pingEndpoint
+// holds the port and path, such as ":8222/connz". An IPv6 host gets the
+// brackets a URL needs around it.
+func brokerPingURL(brokerURL, pingEndpoint string) (string, error) {
+	host, err := brokerHost(brokerURL)
+	if err != nil {
+		return "", err
+	}
+	if strings.Contains(host, ":") {
+		host = "[" + host + "]"
+	}
+	return "http://" + host + pingEndpoint, nil
+}
+
+// brokerPingURLs parses a single broker URL or a comma-separated NATS seed
+// list into per-endpoint HTTP monitoring URLs.
+func brokerPingURLs(brokerURL, pingEndpoint string) ([]string, error) {
+	if strings.TrimSpace(brokerURL) == "" {
+		single, err := brokerPingURL("", pingEndpoint)
+		if err != nil {
+			return nil, err
+		}
+		return []string{single}, nil
+	}
+	parts := strings.Split(brokerURL, ",")
+	pingURLs := make([]string, 0, len(parts))
+	for _, part := range parts {
+		pingURL, err := brokerPingURL(strings.TrimSpace(part), pingEndpoint)
+		if err != nil {
+			return nil, err
+		}
+		pingURLs = append(pingURLs, pingURL)
+	}
+	return pingURLs, nil
+}
+
+const brokerPingTimeout = 5 * time.Second
+
+// connectivityTest makes sure at least one broker monitoring endpoint is
+// reachable before the NATS client is started. It retries once per second and
+// gives up once the timeout elapses, returning an error so that the caller exits
 // visibly instead of spinning forever.
 func connectivityTest(log logger.Handler, pingEndpoint string, brokerURL string, timeout time.Duration) error {
-	host, err := brokerHost(brokerURL)
+	pingURLs, err := brokerPingURLs(brokerURL, pingEndpoint)
 	if err != nil {
 		return err
 	}
-	pingURL := "http://" + host + pingEndpoint
+	client := &http.Client{Timeout: brokerPingTimeout}
+	defer client.CloseIdleConnections()
+
 	deadline := time.Now().Add(timeout)
 	for {
-		errPing := pingBroker(pingURL)
+		failedURL, errPing := probeAnyBrokerPingURLUntil(client, pingURLs, deadline)
 		if errPing == nil {
 			return nil
 		}
-		log.Warnf("meshsync: broker connectivity test failed for %s: %v, retrying...", pingURL, errPing)
-		if time.Now().After(deadline) {
-			return fmt.Errorf("broker connectivity test did not succeed within %s: %s: %w", timeout, pingURL, errPing)
+		logWarnf(log, "meshsync: broker connectivity test failed for %s: %v, retrying...", failedURL, errPing)
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("broker connectivity test did not succeed within %s: %s: %w", timeout, failedURL, errPing)
 		}
 		time.Sleep(1 * time.Second)
 	}
 }
 
-// pingBroker performs a single HTTP GET against the broker monitoring
+func probeAnyBrokerPingURL(client *http.Client, pingURLs []string) (string, error) {
+	var failedURL string
+	var lastErr error
+	for _, pingURL := range pingURLs {
+		if err := pingBrokerWithClient(client, pingURL); err == nil {
+			return "", nil
+		} else {
+			failedURL = pingURL
+			lastErr = err
+		}
+	}
+	return failedURL, lastErr
+}
+
+// probeAnyBrokerPingURLUntil probes seeds in order while bounding each request
+// to the smaller of brokerPingTimeout and the remaining deadline, stopping
+// between seeds once the deadline has elapsed. When deadline has already passed
+// before the first seed (for example timeout == 0), it still attempts the first
+// seed once so callers get a concrete probe error.
+func probeAnyBrokerPingURLUntil(client *http.Client, pingURLs []string, deadline time.Time) (string, error) {
+	var failedURL string
+	var lastErr error
+	for i, pingURL := range pingURLs {
+		remaining := time.Until(deadline)
+		if i > 0 && remaining <= 0 {
+			break
+		}
+		reqTimeout := brokerPingTimeout
+		if remaining > 0 && remaining < reqTimeout {
+			reqTimeout = remaining
+		}
+		reqCtx, cancel := context.WithTimeout(context.Background(), reqTimeout)
+		err := pingBrokerWithContext(reqCtx, client, pingURL)
+		cancel()
+		if err == nil {
+			return "", nil
+		}
+		failedURL = pingURL
+		lastErr = err
+	}
+	return failedURL, lastErr
+}
+
+// pingBrokerWithClient performs a single HTTP GET against the broker monitoring
 // endpoint and reports any failure to reach it or non-OK response status.
-// The client carries its own timeout: http.DefaultClient has none, and a
-// black-holed endpoint would otherwise hang the request past the overall
-// connectivityTest deadline.
-func pingBroker(pingURL string) error {
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(pingURL) //nolint
+// Draining the body before Close allows keep-alive reuse across retries.
+func pingBrokerWithClient(client *http.Client, pingURL string) error {
+	return pingBrokerWithContext(context.Background(), client, pingURL)
+}
+
+func pingBrokerWithContext(ctx context.Context, client *http.Client, pingURL string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, pingURL, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := client.Do(req) //nolint
 	if err != nil {
 		return err
 	}
 	defer func() {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
 	}()
 	if resp.StatusCode != http.StatusOK {
@@ -390,14 +508,30 @@ func createNatsBrokerHandler(log logger.Handler, pingEndpoint string, brokerURL 
 	); err != nil {
 		return nil, err
 	}
-	return nats.New(nats.Options{
+	opts := natsBrokerOptions(brokerURL)
+	opts.Logger = normalizeLogger(log)
+	return nats.New(opts)
+}
+
+// natsBrokerOptions returns the NATS client options MeshSync connects with.
+//
+// MaxReconnect is negative (infinite): with a finite budget the client closes
+// the connection for good once a broker outage outlasts it (60 x 2s was about
+// two minutes), leaving MeshSync running but publishing nothing until it is
+// restarted by hand.
+//
+// RetryOnFailedConnect is deliberately left false: connectivityTest has already
+// confirmed the broker is reachable, and a failing initial connect must still
+// make Run return an error instead of starting with a dead connection.
+func natsBrokerOptions(brokerURL string) nats.Options {
+	return nats.Options{
 		URLS:           []string{brokerURL},
 		ConnectionName: "meshsync",
 		Username:       "",
 		Password:       "",
 		ReconnectWait:  2 * time.Second,
-		MaxReconnect:   60,
-	})
+		MaxReconnect:   -1,
+	}
 }
 
 func determineUseCRDFlag(
@@ -409,15 +543,20 @@ func determineUseCRDFlag(
 	// theoretically CRD could be present even in file output mode.
 	// hence check if CRD are present in the cluster,
 	// and only skip them if it is not present.
-	crd, errGetMeshsyncCRD := config.GetMeshsyncCRD(kubeClient.DynamicKubeClient)
-	useCRDFlag := crd != nil && errGetMeshsyncCRD == nil
+	useCRDFlag := false
+	if kubeClient != nil {
+		crd, errGetMeshsyncCRD := config.GetMeshsyncCRD(kubeClient.DynamicKubeClient)
+		useCRDFlag = crd != nil && errGetMeshsyncCRD == nil
+	}
 	if useCRDFlag {
-		log.Debugf(
+		logDebugf(
+			log,
 			"meshsync: running in %s output mode and meshsync CRD is present in the cluster",
 			options.OutputMode,
 		)
 	} else {
-		log.Debugf(
+		logDebugf(
+			log,
 			"meshsync: running in %s mode and NO meshsync CRD is present in the cluster",
 			options.OutputMode,
 		)
@@ -429,6 +568,9 @@ func determineUseCRDFlag(
 func getMeshsyncCRDConfigs(useCRDFlag bool, kubeClient *mesherykube.Client) (*config.MeshsyncConfig, error) {
 	if useCRDFlag {
 		// get configs from meshsync crd if available
+		if kubeClient == nil {
+			return config.GetMeshsyncCRDConfigs(nil)
+		}
 		return config.GetMeshsyncCRDConfigs(kubeClient.DynamicKubeClient)
 	}
 	// get configs from local variable

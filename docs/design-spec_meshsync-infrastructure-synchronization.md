@@ -228,6 +228,8 @@ Using a Builder pattern.
 
 ## Tiered Discovery {#tiered-discovery}
 
+> **Implementation Status:** Core Tier-3 infrastructure detection (`internal/infra`), conditional in-process Tier-3 pipeline lifecycle (`meshsync/tier3.go`), and adapter-delegated `broker.InfraDetected` publishing on `meshery.meshsync.infra-detected` are implemented and gated on `DiscoveryConfig` (`tier-config` in the MeshSync CR). Per-kind shallow/metadata-only informers remain tracked in `#681`.
+
 Kubernetes clusters may grow very large with thousands of objects on them. The process of identifying which objects are of  interest and which are not of interest can be intense.  Discovery tiers (for speed and scalability of MeshSync) successively refine the fingerprinting of infrasturcture and their changes.
 
 **Discovery Phase 1:** kubectl get crds | grep “istio” || kubectl get deployments \--all-namespaces | grep “linkerd” ...  
@@ -305,6 +307,8 @@ There are 2 ways we can go about representing the cluster in the system:
 1. Create a custom model which will keep the underlying orchestrator and cloud native infrastructure constructs abstracted  
 2. Since we are mainly going to be working with cloud native infrastructurees on kubernetes, we can just not worry about adding any abstractions and just rely on Kubernetes model for representing the components including CRDs.
 
+**Decision (FD6, Phase 0):** both, layered. Discovery emits a platform-agnostic `model.DiscoveredResource` envelope (`platform`, `scopeId`, `kind`, `name`, `labels`, `metadata`), mirroring the planned schemas `discovered_resource` construct (`discoveredresources.meshery.io/v1beta3`), and the Kubernetes model is kept intact inside it as `DiscoveredResource.Kubernetes`. Kubernetes discovery sits behind the `discovery.Discoverer` interface as its first implementation. See [FD6](design/fd6-non-kubernetes-discovery.md) and [architecture](agent-instructions/architecture.md#discovery-abstraction-internaldiscovery).
+
 ## Questions {#questions}
 
 * How do we keep the Operator up to date with new cloud native infrastructure-specific custom resources (objects)? How do make MeshSync not fragile?  
@@ -371,6 +375,8 @@ Stage \- 2 (Namespace specific discovery):
 - Stream to NATS with resource ids
 
   Stage \- 3 (Mesh discovery):
+
+> **Implementation Status:** Implemented in `internal/infra/detector.go` (pure store-based `Detect` over synced CRD definitions and Namespace labels) and `meshsync/tier3.go` (`runInfraDetectionAndTier3` starting scoped in-process Tier-3 pipelines or publishing `broker.InfraDetected` events to `meshery.meshsync.infra-detected` for adapter subscribers).
 
 - Every step will correspond to specific cloud native infrastructure discovery  
 - Each step will spin its own pipeline only if the cloud native infrastructure exists in the cluster  
@@ -930,6 +936,8 @@ Using a Builder pattern.
 
 ## Tiered Discovery {#tiered-discovery}
 
+> **Implementation Status:** Core Tier-3 infrastructure detection (`internal/infra`), conditional in-process Tier-3 pipeline lifecycle (`meshsync/tier3.go`), and adapter-delegated `broker.InfraDetected` publishing on `meshery.meshsync.infra-detected` are implemented and gated on `DiscoveryConfig` (`tier-config` in the MeshSync CR). Per-kind shallow/metadata-only informers remain tracked in `#681`.
+
 Kubernetes clusters may grow very large with thousands of objects on them. The process of identifying which objects are of  interest and which are not of interest can be intense.  Discovery tiers (for speed and scalability of MeshSync) successively refine the fingerprinting of infrasturcture and their changes.
 
 **Discovery Phase 1:** kubectl get crds | grep “istio” || kubectl get deployments \--all-namespaces | grep “linkerd” ...  
@@ -1007,6 +1015,8 @@ There are 2 ways we can go about representing the cluster in the system:
 1. Create a custom model which will keep the underlying orchestrator and cloud native infrastructure constructs abstracted  
 2. Since we are mainly going to be working with cloud native infrastructurees on kubernetes, we can just not worry about adding any abstractions and just rely on Kubernetes model for representing the components including CRDs.
 
+**Decision (FD6, Phase 0):** both, layered. Discovery emits a platform-agnostic `model.DiscoveredResource` envelope (`platform`, `scopeId`, `kind`, `name`, `labels`, `metadata`), mirroring the planned schemas `discovered_resource` construct (`discoveredresources.meshery.io/v1beta3`), and the Kubernetes model is kept intact inside it as `DiscoveredResource.Kubernetes`. Kubernetes discovery sits behind the `discovery.Discoverer` interface as its first implementation. See [FD6](design/fd6-non-kubernetes-discovery.md) and [architecture](agent-instructions/architecture.md#discovery-abstraction-internaldiscovery).
+
 ## Questions {#questions}
 
 * How do we keep the Operator up to date with new cloud native infrastructure-specific custom resources (objects)? How do make MeshSync not fragile?  
@@ -1073,6 +1083,8 @@ Stage \- 2 (Namespace specific discovery):
 - Stream to NATS with resource ids
 
   Stage \- 3 (Mesh discovery):
+
+> **Implementation Status:** Implemented in `internal/infra/detector.go` (pure store-based `Detect` over synced CRD definitions and Namespace labels) and `meshsync/tier3.go` (`runInfraDetectionAndTier3` starting scoped in-process Tier-3 pipelines or publishing `broker.InfraDetected` events to `meshery.meshsync.infra-detected` for adapter subscribers).
 
 - Every step will correspond to specific cloud native infrastructure discovery  
 - Each step will spin its own pipeline only if the cloud native infrastructure exists in the cluster  

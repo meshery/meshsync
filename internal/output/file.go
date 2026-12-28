@@ -1,11 +1,15 @@
 package output
 
 import (
+	"errors"
+
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/file"
 	"github.com/meshery/meshsync/pkg/model"
 )
+
+var errNilFileWriter = errors.New("file writer is nil")
 
 type FileWriter struct {
 	fw file.Writer
@@ -22,6 +26,9 @@ func (s *FileWriter) Write(
 	evtype broker.EventType,
 	config config.PipelineConfig,
 ) error {
+	if s == nil || isNil(s.fw) {
+		return errNilFileWriter
+	}
 	_, err := s.fw.Write(obj)
 	if err != nil {
 		return err
