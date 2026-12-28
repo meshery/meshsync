@@ -161,6 +161,7 @@ type QueuingWriter struct {
 	pending             map[queuedKey]*keyState
 	inFlight            int
 	seq                 uint64
+	completedCount      uint64
 	dropCount           uint64
 	workersStarted      bool
 	downstreamUnhealthy bool
@@ -314,6 +315,7 @@ func (w *QueuingWriter) enforceUpsertCapacityLocked(key queuedKey, evtype broker
 }
 
 func (w *QueuingWriter) waitForHealthyAddSlotLocked(key queuedKey) error {
+	startCompleted := w.completedCount
 	timerC, stopTimer := w.startDeleteWaitTimer(w.cfg.HealthyAddBlockTimeout)
 	defer stopTimer()
 
@@ -331,6 +333,10 @@ func (w *QueuingWriter) waitForHealthyAddSlotLocked(key queuedKey) error {
 			w.mu.Lock()
 			if w.closed {
 				return ErrQueueClosed()
+			}
+			if _, exists := w.pending[key]; !exists && len(w.pending) >= w.cfg.QueueSize && w.completedCount == startCompleted {
+				w.downstreamUnhealthy = true
+				w.notifyStateChangedLocked()
 			}
 			return nil
 		}
@@ -637,6 +643,7 @@ func (w *QueuingWriter) finishSucceededEvent(key queuedKey) bool {
 	defer w.mu.Unlock()
 
 	w.inFlight--
+	w.completedCount++
 	w.downstreamUnhealthy = false
 	w.notifyStateChangedLocked()
 
