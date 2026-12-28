@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -103,7 +104,7 @@ func runMeshsyncBinaryWithK8sClusterTestCase(
 			timeout = tc.waitMeshsyncTimeout
 		}
 
-		waitForMeshsync(t, cmd, timeout)
+		waitForMeshsync(t, cmd, timeout, tc.expectedExitCode)
 
 		// Step 4: do final assertion, if any
 		if tc.finalHandler != nil {
@@ -150,6 +151,7 @@ func waitForMeshsync(
 	t *testing.T,
 	cmd *exec.Cmd,
 	timeout time.Duration,
+	expectedExitCode int,
 ) {
 	errCh := make(chan error)
 
@@ -159,8 +161,12 @@ func waitForMeshsync(
 
 	select {
 	case err := <-errCh:
-		if err != nil {
+		var exitErr *exec.ExitError
+		if err != nil && !errors.As(err, &exitErr) {
 			t.Fatalf("error running binary: %v", err)
+		}
+		if exitCode := cmd.ProcessState.ExitCode(); exitCode != expectedExitCode {
+			t.Fatalf("binary exited with code %d, want %d", exitCode, expectedExitCode)
 		}
 	case <-time.After(timeout):
 		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {

@@ -41,6 +41,7 @@ type meshsyncBinaryWithK8SClusterTestsCasesStruct struct {
 	name                string
 	meshsyncCMDArgs     []string      // args to pass to meshsync binary
 	waitMeshsyncTimeout time.Duration // if <= 0: waits till meshsync ends execution, otherwise moves  further after specified duration
+	expectedExitCode    int           // exit code of the meshsync binary, checked when it ends before waitMeshsyncTimeout
 	// the reason for resultData map is that brokerMessageHandler is processing chan indefinitely
 	// and there is no graceful exit from function;
 	brokerMessageHandler func(

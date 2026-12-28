@@ -12,7 +12,9 @@ import (
 	"github.com/meshery/meshsync/internal/channels"
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
+	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/internal/output"
+	"github.com/meshery/meshsync/internal/pipeline"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
@@ -33,13 +35,18 @@ type Handler struct {
 	// read-only after construction. Dynamic exec/log-stream sessions live in
 	// sessions (guarded by sessionsMu), not here, so the two never race.
 	channelPool           map[string]channels.GenericChannel
-	sessions              map[string]channels.StructChannel
+	sessions              map[string]channels.StopChannel
 	sessionsMu            sync.Mutex
 	sessionsWg            sync.WaitGroup
+	snapshotOnce          sync.Once
+	snapshotSem           chan struct{}
+	inventoryMu           sync.Mutex
+	cancelInventory       context.CancelFunc // ends the last requested round of inventories
 	streamChannelPoolOnce sync.Once
 	poolTickerInterval    time.Duration
 	stores                map[string]cache.Store
 	storesMu              sync.RWMutex
+	tier3Stores           map[string]map[string]cache.Store
 	// emit receives every discovered resource. New sets it to the given
 	// output.Writer (via discovery.WriterEmitFunc); the Kubernetes Discoverer
 	// replaces it with its own EmitFunc before Run starts.
@@ -65,10 +72,33 @@ type Handler struct {
 	DebounceDuration  time.Duration
 	InformerUpdater   func() error
 	DiscoveryStarter  func(pipelineCh chan struct{})
+	QueueConfig       output.QueueConfig
+	DisableQueue      bool
 	lifecycleMu       sync.Mutex
 	currentPipelineCh chan struct{}
+	currentQueue      *output.QueuingWriter
+	currentEmit       discovery.EmitFunc
 	discoveryWg       sync.WaitGroup
 	stopped           bool
+
+	// Snapshot makes Run a one-shot run that returns once discovery has loaded
+	// and written everything; nil means continuous discovery.
+	Snapshot *pipeline.Snapshot
+
+	// Tier-3 conditional pipeline tracking (guarded by tier3Mu)
+	tier3Mu                   sync.Mutex
+	tier3Managers             map[string]*tier3Pipeline
+	tier3Delegated            map[string]infra.DetectedInfra
+	tier3DelegatedDesired     map[string]infra.DetectedInfra
+	tier3DelegatedRetryCancel chan struct{}
+	tier3DelegatedPublishMu   sync.Mutex
+	tier3DelegatedRetryWg     sync.WaitGroup
+	tier3Wg                   sync.WaitGroup
+	// Optional test/extension hooks; nil uses defaults in tier3.go.
+	tier3Signatures         []infra.InfraSignature
+	tier3Starter            func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})
+	delegatedRetryBaseDelay time.Duration
+	delegatedRetryMaxDelay  time.Duration
 
 	// extraStop is the optional stop signal set by SetStopChannel; stopCh is
 	// the resolved signal every loop selects on, built once by stopSignal.
@@ -124,7 +154,9 @@ func New(
 		kubeClient:       kubeClient,
 		clusterID:        clusterID,
 		channelPool:      pool,
-		sessions:         make(map[string]channels.StructChannel),
+		sessions:         make(map[string]channels.StopChannel),
+		tier3Managers:    make(map[string]*tier3Pipeline),
+		tier3Delegated:   make(map[string]infra.DetectedInfra),
 		outputFiltration: outputFiltration,
 	}, nil
 }
@@ -132,15 +164,19 @@ func New(
 // ClusterID returns the identity of the cluster this Handler discovers, as
 // derived by MeshKit's Kubernetes client when the Handler was built.
 func (h *Handler) ClusterID() string {
+	if h == nil {
+		return ""
+	}
 	return h.clusterID
 }
 
 // SetEmitFunc replaces the function every discovered resource is handed to.
-// It must be called before Run; a nil emit is ignored.
+// It must be called before Run; a nil handler or nil emit is ignored.
 func (h *Handler) SetEmitFunc(emit discovery.EmitFunc) {
-	if emit != nil {
-		h.emit = emit
+	if h == nil || emit == nil {
+		return
 	}
+	h.emit = emit
 }
 
 func GetDynamicInformer(config config.Handler, dynamicKubeClient dynamic.Interface, listOptionsFunc func(*v1.ListOptions)) dynamicinformer.DynamicSharedInformerFactory {
