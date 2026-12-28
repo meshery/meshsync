@@ -129,6 +129,7 @@ func (h *Handler) Run() {
 
 		h.logDebugf("Run: Shutting down Tier-3 pipelines...")
 		h.ShutdownTier3Pipelines()
+		h.stopDelegatedRetry()
 		h.logDebugf("Run: Tier-3 pipelines shut down.")
 
 		h.ShutdownInformer()

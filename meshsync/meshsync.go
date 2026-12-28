@@ -86,13 +86,19 @@ type Handler struct {
 	Snapshot *pipeline.Snapshot
 
 	// Tier-3 conditional pipeline tracking (guarded by tier3Mu)
-	tier3Mu        sync.Mutex
-	tier3Managers  map[string]*tier3Pipeline
-	tier3Delegated map[string]infra.DetectedInfra
-	tier3Wg        sync.WaitGroup
+	tier3Mu                   sync.Mutex
+	tier3Managers             map[string]*tier3Pipeline
+	tier3Delegated            map[string]infra.DetectedInfra
+	tier3DelegatedDesired     map[string]infra.DetectedInfra
+	tier3DelegatedRetryCancel chan struct{}
+	tier3DelegatedPublishMu   sync.Mutex
+	tier3DelegatedRetryWg     sync.WaitGroup
+	tier3Wg                   sync.WaitGroup
 	// Optional test/extension hooks; nil uses defaults in tier3.go.
-	tier3Signatures []infra.InfraSignature
-	tier3Starter    func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})
+	tier3Signatures         []infra.InfraSignature
+	tier3Starter            func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})
+	delegatedRetryBaseDelay time.Duration
+	delegatedRetryMaxDelay  time.Duration
 
 	// extraStop is the optional stop signal set by SetStopChannel; stopCh is
 	// the resolved signal every loop selects on, built once by stopSignal.
