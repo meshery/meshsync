@@ -1040,3 +1040,139 @@ func TestQueuingWriter_ThrottlesTooLargeLogPerResource(t *testing.T) {
 	send("a", "big")
 	assert.Equal(t, 3, warnings("a"), "a successful send starts the count again")
 }
+
+func TestQueuingWriter_InitialListBurstHealthyDownstream(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	const kinds, perKind = 8, 1000
+	var delivered atomic.Int64
+	downstream := &fakeQueueDownstream{
+		writeFn: func(_ model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
+			delivered.Add(1)
+			return nil
+		},
+	}
+	metrics := newRecordingQueueMetrics()
+	qw := NewQueuingWriter(downstream, nil, QueueConfig{Metrics: metrics})
+
+	errCh := make(chan error, kinds*perKind)
+	var wg sync.WaitGroup
+	for k := 0; k < kinds; k++ {
+		wg.Add(1)
+		go func(kindIdx int) {
+			defer wg.Done()
+			for i := 0; i < perKind; i++ {
+				if err := qw.Write(
+					queueTestResource("v1", fmt.Sprintf("Kind%d", kindIdx), "default", fmt.Sprintf("obj-%d", i), "1"),
+					broker.Add,
+					config.PipelineConfig{},
+				); err != nil {
+					errCh <- err
+				}
+			}
+		}(k)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		require.NoError(t, err)
+	}
+	qw.Shutdown(true)
+
+	assert.Equal(t, int64(kinds*perKind), delivered.Load())
+	assert.Equal(t, 0, metrics.dropCount(DropReasonQueueFull))
+}
+
+func TestQueuingWriter_MarksDownstreamUnhealthyOnStall(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	defer releaseOnce.Do(func() { close(release) })
+
+	metrics := newRecordingQueueMetrics()
+	downstream := &fakeQueueDownstream{
+		writeFn: func(_ model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+			return nil
+		},
+	}
+	qw := NewQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount:            1,
+		QueueSize:              1,
+		HealthyAddBlockTimeout: 200 * time.Millisecond,
+		Metrics:                metrics,
+	})
+	defer qw.Shutdown(false)
+
+	cfg := config.PipelineConfig{}
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p1", "1"), broker.Add, cfg))
+	<-started
+
+	// Fill the single pending slot while p1 is stalled in-flight.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p2", "1"), broker.Add, cfg))
+
+	// First excess ADD waits up to HealthyAddBlockTimeout, observes 0 completions, and marks downstream unhealthy.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "1"), broker.Add, cfg))
+	qw.mu.Lock()
+	unhealthy := qw.downstreamUnhealthy
+	qw.mu.Unlock()
+	assert.True(t, unhealthy)
+
+	// Subsequent excess ADD drops immediately without waiting for HealthyAddBlockTimeout.
+	start := time.Now()
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p4", "1"), broker.Add, cfg))
+	assert.Less(t, time.Since(start), 100*time.Millisecond)
+	assert.Equal(t, 2, metrics.dropCount(DropReasonQueueFull))
+
+	// Unblock downstream and verify a completed write clears downstreamUnhealthy.
+	releaseOnce.Do(func() { close(release) })
+	require.Eventually(t, func() bool {
+		qw.mu.Lock()
+		defer qw.mu.Unlock()
+		return !qw.downstreamUnhealthy && len(qw.pending) == 0 && qw.inFlight == 0
+	}, time.Second, time.Millisecond)
+}
+
+func TestQueuingWriter_DropsAddImmediatelyWhenDownstreamUnhealthy(t *testing.T) {
+	metrics := newRecordingQueueMetrics()
+	downstream := &fakeQueueDownstream{
+		writeFn: func(_ model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
+			return errors.New("broker unavailable")
+		},
+	}
+	qw := NewQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount:            1,
+		QueueSize:              2,
+		HealthyAddBlockTimeout: 2 * time.Second,
+		Metrics:                metrics,
+		RateLimiter:            workqueue.NewTypedItemExponentialFailureRateLimiter[queuedKey](10*time.Second, 10*time.Second),
+	})
+	defer qw.Shutdown(false)
+
+	cfg := config.PipelineConfig{}
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p1", "1"), broker.Add, cfg))
+	require.Eventually(t, func() bool {
+		qw.mu.Lock()
+		defer qw.mu.Unlock()
+		return qw.downstreamUnhealthy
+	}, time.Second, time.Millisecond)
+
+	// Fill remaining capacity and wait until p2 is restored to pending with no write in flight.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p2", "1"), broker.Add, cfg))
+	require.Eventually(t, func() bool {
+		qw.mu.Lock()
+		defer qw.mu.Unlock()
+		return len(qw.pending) == 2 && qw.inFlight == 0
+	}, time.Second, time.Millisecond)
+
+	start := time.Now()
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "1"), broker.Add, cfg))
+	assert.Less(t, time.Since(start), 200*time.Millisecond)
+	assert.Equal(t, 1, metrics.dropCount(DropReasonQueueFull))
+}
