@@ -145,6 +145,58 @@ func TestDefaultEventsMatchBrokerWireTypes(t *testing.T) {
 	}
 }
 
+func TestSameWatchListNormalizesWhitelistEvents(t *testing.T) {
+	defaultEvents := []string{string(broker.Add), string(broker.Update), string(broker.Delete)}
+
+	tests := []struct {
+		name string
+		a, b []ResourceConfig
+		want bool
+	}{
+		{
+			name: "omitted events match explicit defaults",
+			a:    []ResourceConfig{{Resource: testPodsPipeline}},
+			b:    []ResourceConfig{{Resource: testPodsPipeline, Events: defaultEvents}},
+			want: true,
+		},
+		{
+			name: "empty events match explicit defaults",
+			a:    []ResourceConfig{{Resource: testPodsPipeline, Events: []string{}}},
+			b:    []ResourceConfig{{Resource: testPodsPipeline, Events: defaultEvents}},
+			want: true,
+		},
+		{
+			name: "event order is ignored after normalization",
+			a:    []ResourceConfig{{Resource: testPodsPipeline, Events: []string{string(broker.Delete), string(broker.Add), string(broker.Update)}}},
+			b:    []ResourceConfig{{Resource: testPodsPipeline, Events: defaultEvents}},
+			want: true,
+		},
+		{
+			name: "restricted events differ from defaults",
+			a:    []ResourceConfig{{Resource: testPodsPipeline}},
+			b:    []ResourceConfig{{Resource: testPodsPipeline, Events: []string{string(broker.Add)}}},
+			want: false,
+		},
+		{
+			name: "duplicate entries use first entry and trim resource",
+			a: []ResourceConfig{
+				{Resource: " " + testPodsPipeline + " "},
+				{Resource: testPodsPipeline, Events: []string{string(broker.Add)}},
+			},
+			b:    []ResourceConfig{{Resource: testPodsPipeline, Events: defaultEvents}},
+			want: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SameWatchList(&MeshsyncConfig{WhiteList: tc.a}, &MeshsyncConfig{WhiteList: tc.b}); got != tc.want {
+				t.Errorf("SameWatchList() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestBlackListResourcesUseBrokerEvents is the regression test for the
 // blacklist silent-drop bug: filterBlacklistedPipelines stamps DefaultEvents
 // onto every blacklist-derived pipeline, and those events must be the broker

@@ -187,7 +187,9 @@ func whiteListMap(list []ResourceConfig) map[string]map[string]struct{} {
 		if _, exists := indexed[name]; exists {
 			continue
 		}
-		indexed[name] = stringSet(entry.Events, false)
+		// Normalize omitted/empty Events to DefaultEvents to match
+		// filterWhitelistedPipelines and appendCustomWhitelistedPipelines.
+		indexed[name] = stringSet(resolvePipelineEvents(entry.Events), false)
 	}
 	return indexed
 }
