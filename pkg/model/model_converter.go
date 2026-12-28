@@ -31,6 +31,30 @@ const redactedSecretPlaceholder = "[REDACTED]"
 // secretKind is the Kubernetes Kind for which Secret redaction applies.
 const secretKind = "Secret"
 
+// eventKind is the Kubernetes Kind for both core v1 and events.k8s.io/v1 Events.
+const eventKind = "Event"
+
+var eventSpecKeys = []string{
+	"reason",
+	"note",
+	"message",
+	"type",
+	"regarding",
+	"involvedObject",
+	"series",
+	"action",
+	"eventTime",
+	"reportingController",
+	"reportingComponent",
+	"reportingInstance",
+	"source",
+	"firstTimestamp",
+	"lastTimestamp",
+	"deprecatedSource",
+	"deprecatedFirstTimestamp",
+	"deprecatedLastTimestamp",
+}
+
 // lastAppliedConfigAnnotation is the annotation kubectl apply writes with the
 // full manifest it applied. For a Secret that manifest includes data,
 // stringData and binaryData, so it has to be redacted along with them.
@@ -258,6 +282,7 @@ func ParseList(
 	if status, ok := object.Object["status"]; ok && status != nil {
 		result.Status = &KubernetesResourceStatus{Attribute: marshalField(status)}
 	}
+	populateEventAttributes(&result, object.Object)
 	if immutable, ok := object.Object["immutable"]; ok {
 		result.Immutable = marshalField(immutable)
 	}
@@ -274,6 +299,9 @@ func ParseList(
 	if objType, ok := object.Object["type"]; ok {
 		result.Type = marshalField(objType)
 	}
+	if additional := extractAdditionalFields(object.Object, isKubernetesEvent(result.APIVersion, result.Kind)); len(additional) > 0 {
+		result.AdditionalFields = marshalField(additional)
+	}
 
 	result.ClusterID = clusterID
 	if processorInstance != nil {
@@ -283,6 +311,107 @@ func ParseList(
 	SetID(&result)
 
 	return result
+}
+
+func isKubernetesEvent(apiVersion, kind string) bool {
+	if kind != eventKind {
+		return false
+	}
+	return apiVersion == "v1" || strings.HasPrefix(apiVersion, "events.k8s.io/")
+}
+
+func populateEventAttributes(result *KubernetesResource, obj map[string]interface{}) {
+	if result == nil || !isKubernetesEvent(result.APIVersion, result.Kind) || obj == nil {
+		return
+	}
+	if result.Spec == nil {
+		if specMap := extractEventSpecMap(obj); len(specMap) > 0 {
+			result.Spec = &KubernetesResourceSpec{Attribute: marshalField(specMap)}
+		}
+	}
+	if result.Status == nil {
+		if statusMap := extractEventStatusMap(obj); len(statusMap) > 0 {
+			result.Status = &KubernetesResourceStatus{Attribute: marshalField(statusMap)}
+		}
+	}
+}
+
+func extractEventSpecMap(obj map[string]interface{}) map[string]interface{} {
+	specMap := make(map[string]interface{})
+	for _, key := range eventSpecKeys {
+		if val, ok := obj[key]; ok && val != nil {
+			specMap[key] = val
+		}
+	}
+	return specMap
+}
+
+func extractEventStatusMap(obj map[string]interface{}) map[string]interface{} {
+	statusMap := make(map[string]interface{})
+	if count, ok := obj["count"]; ok && count != nil {
+		statusMap["count"] = count
+		return statusMap
+	}
+	if depCount, ok := obj["deprecatedCount"]; ok && depCount != nil {
+		statusMap["count"] = depCount
+		return statusMap
+	}
+	if series, ok := obj["series"].(map[string]interface{}); ok {
+		if sc, ok := series["count"]; ok && sc != nil {
+			statusMap["count"] = sc
+		}
+	}
+	return statusMap
+}
+
+// knownTopLevelKeys lists top-level Kubernetes object keys already mapped to
+// dedicated fields on KubernetesResource.
+var knownTopLevelKeys = map[string]struct{}{
+	"apiVersion": {},
+	"kind":       {},
+	"metadata":   {},
+	"spec":       {},
+	"status":     {},
+	"immutable":  {},
+	"data":       {},
+	"binaryData": {},
+	"stringData": {},
+	"type":       {},
+}
+
+func extractAdditionalFields(obj map[string]interface{}, isEvent bool) map[string]interface{} {
+	if obj == nil {
+		return nil
+	}
+	var additional map[string]interface{}
+	for key, val := range obj {
+		if val == nil {
+			continue
+		}
+		if _, known := knownTopLevelKeys[key]; known {
+			continue
+		}
+		if isEvent && isEventTopLevelKey(key) {
+			continue
+		}
+		if additional == nil {
+			additional = make(map[string]interface{})
+		}
+		additional[key] = val
+	}
+	return additional
+}
+
+func isEventTopLevelKey(key string) bool {
+	if key == "count" || key == "deprecatedCount" {
+		return true
+	}
+	for _, k := range eventSpecKeys {
+		if k == key {
+			return true
+		}
+	}
+	return false
 }
 
 func IsObject(obj KubernetesResource) bool {
