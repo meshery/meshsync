@@ -23,6 +23,13 @@ type ShutdownableWriter interface {
 	Shutdown(drain bool)
 }
 
+// ResettableWriter is an optional interface implemented by output writers
+// that cache state across writes (such as ContentDeduplicatorWriter) and need
+// to clear that state on discovery resync so unchanged resources republish.
+type ResettableWriter interface {
+	Reset()
+}
+
 func isNil(v any) bool {
 	if v == nil {
 		return true

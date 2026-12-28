@@ -51,6 +51,7 @@ type Handler struct {
 	// output.Writer (via discovery.WriterEmitFunc); the Kubernetes Discoverer
 	// replaces it with its own EmitFunc before Run starts.
 	emit             discovery.EmitFunc
+	outputReset      func()
 	outputFiltration internalconfig.OutputFiltrationContainer
 
 	// BlackList is the watch-list blacklist; the CRD watch skips the CRDs it names.
@@ -145,11 +146,17 @@ func New(
 	}
 	informer := GetDynamicInformer(config, dynamicKubeClient, listOptionsFunc)
 
+	var outputReset func()
+	if r, ok := ow.(output.ResettableWriter); ok && r != nil {
+		outputReset = r.Reset
+	}
+
 	return &Handler{
 		Config:           config,
 		Log:              log,
 		Broker:           br,
 		emit:             discovery.WriterEmitFunc(ow),
+		outputReset:      outputReset,
 		informer:         informer,
 		kubeClient:       kubeClient,
 		clusterID:        clusterID,

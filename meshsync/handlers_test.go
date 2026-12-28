@@ -18,6 +18,7 @@ import (
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/output"
 	"github.com/meshery/meshsync/pkg/model"
 	"go.uber.org/goleak"
 	corev1 "k8s.io/api/core/v1"
@@ -1063,6 +1064,91 @@ func TestRestartDiscovery_AbortsWhenUpdateInformerFails(t *testing.T) {
 	}
 	if got := starts.Load(); got != 2 {
 		t.Fatalf("DiscoveryStarter called %d times after recovery, want 2", got)
+	}
+}
+
+type recordingOutputWriter struct {
+	mu      sync.Mutex
+	written int
+}
+
+func (w *recordingOutputWriter) Write(
+	_ model.KubernetesResource,
+	_ broker.EventType,
+	_ config.PipelineConfig,
+) error {
+	w.mu.Lock()
+	w.written++
+	w.mu.Unlock()
+	return nil
+}
+
+func (w *recordingOutputWriter) count() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.written
+}
+
+func mustWriteResource(t *testing.T, w output.Writer, res model.KubernetesResource, ev broker.EventType, cfg config.PipelineConfig) {
+	t.Helper()
+	if err := w.Write(res, ev, cfg); err != nil {
+		t.Fatalf("Write(%s) error = %v", ev, err)
+	}
+}
+
+func TestRestartDiscovery_ResetsContentDeduplicatorWriter(t *testing.T) {
+	sink := &recordingOutputWriter{}
+	dedup := output.NewContentDeduplicatorWriter(sink)
+	processor := output.NewProcessor()
+	processor.SetOutput(dedup)
+
+	h, err := New(nil, nil, testLogger(t), nil, processor, nil, config.OutputFiltrationContainer{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	res := model.KubernetesResource{
+		Kind:       testPodKind,
+		APIVersion: "v1",
+		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
+			UID:             "uid-resync-1",
+			Name:            "pod-a",
+			Namespace:       testLogNamespace,
+			ResourceVersion: "1",
+		},
+	}
+	cfg := config.PipelineConfig{PublishTo: config.DefaultPublishingSubject}
+
+	mustWriteResource(t, processor, res, broker.Add, cfg)
+	mustWriteResource(t, processor, res, broker.Update, cfg)
+	if got := sink.count(); got != 1 {
+		t.Fatalf("sink count before resync = %d, want 1", got)
+	}
+
+	h.InformerUpdater = func() error { return nil }
+	restarted := make(chan struct{}, 1)
+	h.DiscoveryStarter = func(_ chan struct{}) {
+		defer func() { restarted <- struct{}{} }()
+		if err := processor.Write(res, broker.Add, cfg); err != nil {
+			t.Errorf("post-resync Write(Add) error = %v", err)
+		}
+		if err := processor.Write(res, broker.Update, cfg); err != nil {
+			t.Errorf("post-resync Write(Update) error = %v", err)
+		}
+	}
+
+	if stopped := h.restartDiscovery(nil); stopped {
+		t.Fatal("restartDiscovery() returned stopped=true")
+	}
+	select {
+	case <-restarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DiscoveryStarter did not run after restartDiscovery")
+	}
+	h.discoveryWg.Wait()
+
+	if got := sink.count(); got != 2 {
+		t.Fatalf("sink count after resync = %d, want 2 (republished once, duplicate suppressed)", got)
 	}
 }
 

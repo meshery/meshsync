@@ -403,3 +403,37 @@ func TestContentDeduplicatorWriter_NilSafety(t *testing.T) {
 	zeroWriter := &ContentDeduplicatorWriter{}
 	assert.Error(t, zeroWriter.Write(resourceWithUID("uid-1", "100"), broker.Add, config.PipelineConfig{}))
 }
+
+func TestResetForwardsThroughProcessorAndCompositeWriter(t *testing.T) {
+	mockA := &mockWriter{}
+	mockB := &mockWriter{}
+	dedupA := NewContentDeduplicatorWriter(mockA)
+	dedupB := NewContentDeduplicatorWriter(mockB)
+	composite := NewCompositeWriter(dedupA, dedupB)
+	processor := NewProcessor()
+	processor.SetOutput(composite)
+
+	cfg := config.PipelineConfig{PublishTo: "meshery.meshsync.core"}
+	res := resourceWithUID("uid-forward-1", "rv-1")
+
+	assert.NoError(t, processor.Write(res, broker.Add, cfg))
+	assert.NoError(t, processor.Write(res, broker.Update, cfg))
+	assert.Len(t, mockA.written, 1, "steady-state duplicate should be suppressed on child A")
+	assert.Len(t, mockB.written, 1, "steady-state duplicate should be suppressed on child B")
+
+	processor.Reset()
+
+	assert.NoError(t, processor.Write(res, broker.Add, cfg))
+	assert.Len(t, mockA.written, 2, "Reset must forward through Processor and CompositeWriter to child A")
+	assert.Len(t, mockB.written, 2, "Reset must forward through Processor and CompositeWriter to child B")
+
+	assert.NoError(t, processor.Write(res, broker.Update, cfg))
+	assert.Len(t, mockA.written, 2, "duplicate after reset must be suppressed again on child A")
+	assert.Len(t, mockB.written, 2, "duplicate after reset must be suppressed again on child B")
+
+	var nilProcessor *Processor
+	nilProcessor.Reset()
+	var nilComposite *CompositeWriter
+	nilComposite.Reset()
+	NewProcessor().Reset()
+}
