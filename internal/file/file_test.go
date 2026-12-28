@@ -3,6 +3,7 @@ package file
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"testing"
@@ -22,15 +23,9 @@ func TestRequireEmpty(t *testing.T) {
 	assert.Equal(t, ErrOutputFileNotEmptyCode, errors.GetCode(RequireEmpty(filename)))
 }
 
-func TestYAMLWriter_InterruptEndsABlockedWrite(t *testing.T) {
-	fifo := filepath.Join(t.TempDir(), "pipe")
-	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
-	reader, err := os.OpenFile(fifo, os.O_RDWR, 0)
-	require.NoError(t, err)
-	defer func() { _ = reader.Close() }()
-	w, err := NewYAMLWriter(fifo)
-	require.NoError(t, err)
-
+// requireInterruptEndsWrite blocks a write on a full pipe and interrupts it.
+func requireInterruptEndsWrite(t *testing.T, w *YAMLWriter) {
+	t.Helper()
 	written := make(chan error, 1)
 	go func() {
 		_, errWrite := w.Write(strings.Repeat("x", 1<<20))
@@ -49,6 +44,27 @@ func TestYAMLWriter_InterruptEndsABlockedWrite(t *testing.T) {
 		t.Fatal("Interrupt did not end the write")
 	}
 	require.NoError(t, w.Close())
+}
+
+func TestYAMLWriter_InterruptEndsABlockedWrite(t *testing.T) {
+	reader, writer, err := os.Pipe()
+	require.NoError(t, err)
+	defer func() { _ = reader.Close() }()
+	requireInterruptEndsWrite(t, &YAMLWriter{descriptor: writer, writeCloser: writer})
+}
+
+func TestYAMLWriter_InterruptEndsABlockedNamedPipeWrite(t *testing.T) {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "ios" {
+		t.Skip("Go does not support write deadlines on named pipes here (golang/go#24164)")
+	}
+	fifo := filepath.Join(t.TempDir(), "pipe")
+	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
+	reader, err := os.OpenFile(fifo, os.O_RDWR, 0)
+	require.NoError(t, err)
+	defer func() { _ = reader.Close() }()
+	w, err := NewYAMLWriter(fifo)
+	require.NoError(t, err)
+	requireInterruptEndsWrite(t, w)
 }
 
 func TestYAMLWriter_InterruptWithoutFile(t *testing.T) {
