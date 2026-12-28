@@ -8,7 +8,8 @@ import (
 )
 
 func TestAppendError(t *testing.T) {
-	require.Equal(t, []string{"prefix"}, AppendError([]string{"prefix"}, nil))
+	prefix := "prefix"
+	require.Equal(t, []string{prefix}, AppendError([]string{prefix}, nil))
 	require.Equal(t, []string{}, AppendError([]string{}, nil))
-	require.Equal(t, []string{"prefix", "boom"}, AppendError([]string{"prefix"}, errors.New("boom")))
+	require.Equal(t, []string{prefix, "boom"}, AppendError([]string{prefix}, errors.New("boom")))
 }
