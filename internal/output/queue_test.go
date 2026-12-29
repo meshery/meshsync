@@ -958,32 +958,86 @@ func TestQueuingWriter_DropsTooLargeUpsert(t *testing.T) {
 	assert.Equal(t, broker.Delete, writes[0].evtype)
 }
 
-// Deletes are never dropped, so a too large one is still retried.
-func TestQueuingWriter_RetriesTooLargeDelete(t *testing.T) {
+// A too large delete is sent again with only the fields that identify the resource.
+func TestQueuingWriter_ShrinksTooLargeDelete(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
-	var tries atomic.Int64
+	small := queueTestResource("v1", "ConfigMap", "default", "dashboard", "7")
+	small.ID = "id"
+	small.ClusterID = "cluster-id"
+	small.KubernetesResourceMeta.ID = small.ID
+	small.KubernetesResourceMeta.UID = "uid"
+	small.KubernetesResourceMeta.ClusterID = small.ClusterID
+
+	const filler = "filler"
+	big := small
+	meta := *small.KubernetesResourceMeta
+	big.KubernetesResourceMeta = &meta
+	big.Data = filler
+	big.AdditionalFields = filler
+	big.Spec = &model.KubernetesResourceSpec{Attribute: filler}
+	big.Status = &model.KubernetesResourceStatus{Attribute: filler}
+	meta.ManagedFields = filler
+	meta.Labels = []*model.KubernetesKeyValue{{Key: "app", Value: filler}}
+	meta.Annotations = []*model.KubernetesKeyValue{{Key: "note", Value: filler}}
+
+	// The first small send fails too, to check that the retry stays small.
+	var bigTries, smallTries atomic.Int64
 	downstream := &fakeQueueDownstream{
-		writeFn: func(model.KubernetesResource, broker.EventType, config.PipelineConfig) error {
-			if tries.Add(1) < 3 {
+		writeFn: func(obj model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
+			if obj.Data != "" {
+				bigTries.Add(1)
 				return meshkitnats.ErrPublish(natsgo.ErrMaxPayload)
+			}
+			if smallTries.Add(1) == 1 {
+				return meshkitnats.ErrPublish(natsgo.ErrConnectionClosed)
 			}
 			return nil
 		},
 	}
 	metrics := newRecordingQueueMetrics()
 	qw := newQueuingWriter(downstream, nil, QueueConfig{
-		WorkerCount: 1, Metrics: metrics, RateLimiter: fastRateLimiter(),
+		WorkerCount: 1, Metrics: metrics, RateLimiter: fastRateLimiter(), DrainTimeout: time.Second,
 	}, false)
 
-	require.NoError(t, qw.Write(
-		queueTestResource("v1", testQueueKindPod, "default", "big", "1"), broker.Delete, testQueuePipelineConfig()))
+	require.NoError(t, qw.Write(big, broker.Delete, testQueuePipelineConfig()))
 	qw.startWorkers()
 	qw.Shutdown(true)
 
-	assert.Equal(t, int64(3), tries.Load())
+	assert.Equal(t, int64(1), bigTries.Load(), "the big delete is tried once")
+	assert.Equal(t, int64(2), smallTries.Load())
 	assert.Zero(t, metrics.dropCount(DropReasonTooLarge))
-	assert.Len(t, downstream.snapshot(), 1)
+	writes := downstream.snapshot()
+	require.Len(t, writes, 1)
+	assert.Equal(t, broker.Delete, writes[0].evtype)
+	assert.Equal(t, small, writes[0].obj)
+	assert.Equal(t, filler, meta.ManagedFields, "the caller's object is not changed")
+}
+
+// Deletes that fit, or fail for another reason, are sent in full.
+func TestQueuingWriter_KeepsNormalDeleteAsIs(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var tries atomic.Int64
+	downstream := &fakeQueueDownstream{
+		writeFn: func(model.KubernetesResource, broker.EventType, config.PipelineConfig) error {
+			if tries.Add(1) == 1 {
+				return meshkitnats.ErrPublish(natsgo.ErrConnectionClosed)
+			}
+			return nil
+		},
+	}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{WorkerCount: 1, RateLimiter: fastRateLimiter()}, false)
+
+	obj := queueTestResource("v1", "ConfigMap", "default", "normal", "1")
+	obj.Data = "data"
+	require.NoError(t, qw.Write(obj, broker.Delete, testQueuePipelineConfig()))
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 1)
+	assert.Equal(t, obj, writes[0].obj)
 }
 
 func TestIsTooLarge(t *testing.T) {

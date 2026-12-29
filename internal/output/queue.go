@@ -404,7 +404,7 @@ func (w *QueuingWriter) processNextItem() bool {
 			return true
 		}
 
-		err := w.real.Write(ev.obj, ev.evtype, ev.config)
+		err := w.send(ev)
 		switch {
 		case err == nil:
 			w.clearBigDrops(key)
@@ -427,9 +427,42 @@ func (w *QueuingWriter) processNextItem() bool {
 	}
 }
 
+// send writes ev. A delete that is too large is sent again with only what identifies
+// the resource, and ev keeps that small copy for any later retry.
+func (w *QueuingWriter) send(ev *queuedEvent) error {
+	err := w.real.Write(ev.obj, ev.evtype, ev.config)
+	if ev.evtype == broker.Delete && isTooLarge(err) {
+		ev.obj = identityOnly(ev.obj)
+		err = w.real.Write(ev.obj, ev.evtype, ev.config)
+	}
+	return err
+}
+
 // isTooLarge also matches on text because MeshKit does not wrap the NATS error.
 func isTooLarge(err error) bool {
 	return err != nil && (errors.Is(err, nats.ErrMaxPayload) || strings.Contains(err.Error(), nats.ErrMaxPayload.Error()))
+}
+
+// identityOnly returns a copy with just the fields Meshery needs to delete the resource.
+func identityOnly(obj model.KubernetesResource) model.KubernetesResource {
+	small := model.KubernetesResource{
+		ID:         obj.ID,
+		APIVersion: obj.APIVersion,
+		Kind:       obj.Kind,
+		Model:      obj.Model,
+		ClusterID:  obj.ClusterID,
+	}
+	if meta := obj.KubernetesResourceMeta; meta != nil {
+		small.KubernetesResourceMeta = &model.KubernetesResourceObjectMeta{
+			ID:              meta.ID,
+			Name:            meta.Name,
+			Namespace:       meta.Namespace,
+			UID:             meta.UID,
+			ResourceVersion: meta.ResourceVersion,
+			ClusterID:       meta.ClusterID,
+		}
+	}
+	return small
 }
 
 // recordBigDrop logs the first drop for each resource and then every 100th.
