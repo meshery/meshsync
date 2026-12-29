@@ -20,6 +20,7 @@ import (
 	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 const (
@@ -137,6 +138,54 @@ func TestPopulateConfigsFromMap_MalformedTierConfigIsNonFatal(t *testing.T) {
 			assert.Equal(t, ErrInvalidTierConfigCode, meshkiterrors.GetCode(reported[0]))
 		})
 	}
+}
+
+// TestParseMeshsyncCRStrict_RejectsMalformedTierConfig verifies that hot-reload
+// parsing rejects malformed tier-config with ErrInvalidTierConfigCode while
+// absent/blank tier-config remains valid and clears Discovery.
+func TestParseMeshsyncCRStrict_RejectsMalformedTierConfig(t *testing.T) {
+	makeCR := func(tierConfig string) *unstructured.Unstructured {
+		return &unstructured.Unstructured{
+			Object: map[string]any{
+				"spec": map[string]any{
+					"watch-list": map[string]any{
+						"data": map[string]any{
+							testWhitelistKey: testTierWhitelist,
+							TierConfigKey:    tierConfig,
+						},
+					},
+				},
+			},
+		}
+	}
+
+	cases := []struct {
+		name       string
+		tierConfig string
+	}{
+		{name: "invalid json", tierConfig: `{"mode":`},
+		{name: "unknown mode", tierConfig: `{"mode":"tierd"}`},
+		{name: "duplicate infra name", tierConfig: `{"enabledInfra":["istio"," istio "]}`},
+		{name: "trailing data", tierConfig: `{"mode":"tiered"} extra`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := ParseMeshsyncCRStrict(makeCR(tc.tierConfig))
+			require.Error(t, err)
+			assert.Nil(t, cfg)
+			assert.Equal(t, ErrInvalidTierConfigCode, meshkiterrors.GetCode(err))
+
+			// Non-fatal startup path remains unchanged.
+			startupCfg, startupErr := ParseMeshsyncCR(makeCR(tc.tierConfig))
+			require.NoError(t, startupErr)
+			assert.Nil(t, startupCfg.Discovery)
+		})
+	}
+
+	// Blank tier-config stays valid and resolves to nil Discovery.
+	blankCfg, err := ParseMeshsyncCRStrict(makeCR("   "))
+	require.NoError(t, err)
+	assert.Nil(t, blankCfg.Discovery)
 }
 
 // TestDiscoveryConfigIsInfraEnabled covers nil receivers, precedence of

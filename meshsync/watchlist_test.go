@@ -652,3 +652,38 @@ func TestApplyWatchListPreservesStoredDiscoveryOnResourcesError(t *testing.T) {
 		t.Fatalf("loadDiscoveryConfig() after rollback = %+v, want %+v", got, storedDiscovery)
 	}
 }
+
+func TestReloadWatchList_MalformedTierConfigPreservesActiveDiscovery(t *testing.T) {
+	makeTierCR := func(tierConfig string) *unstructured.Unstructured {
+		cr := meshsyncCRObject(fmt.Sprintf(`[{"Resource":" %s "}]`, testPodsPipeline), "", "")
+		specMap := cr.Object["spec"].(map[string]interface{})
+		wlMap := specMap["watch-list"].(map[string]interface{})
+		dataMap := wlMap["data"].(map[string]interface{})
+		dataMap[config.TierConfigKey] = tierConfig
+		return cr
+	}
+
+	startup := parseCR(t, makeTierCR(`{"mode":"tiered","enabledInfra":["istio"]}`))
+	h := newWatchListTestHandler(t, startup)
+	if err := h.Config.SetObject(config.DiscoveryKey, *startup.Discovery); err != nil {
+		t.Fatalf("seed DiscoveryKey: %v", err)
+	}
+
+	for _, bad := range []string{`{"mode":`, `{"mode":"tierd"}`, `{"enabledInfra":["istio","istio"]}`, `{"mode":"tiered"} trailing`} {
+		if changed := h.reloadWatchList(makeTierCR(bad)); changed {
+			t.Fatalf("reloadWatchList(%q) = true, want false", bad)
+		}
+		got := h.loadDiscoveryConfig()
+		if got == nil || got.Mode != config.DiscoveryModeTiered || !slices.Equal(got.EnabledInfra, []string{"istio"}) {
+			t.Fatalf("after %q: loadDiscoveryConfig() = %+v, want active tiered config", bad, got)
+		}
+	}
+
+	// Legitimately blanking tier-config still clears DiscoveryKey and triggers resync.
+	if changed := h.reloadWatchList(makeTierCR("   ")); !changed {
+		t.Fatal("reloadWatchList(blank tier-config) = false, want true")
+	}
+	if got := h.loadDiscoveryConfig(); got != nil {
+		t.Fatalf("loadDiscoveryConfig() after blanking tier-config = %+v, want nil", got)
+	}
+}
