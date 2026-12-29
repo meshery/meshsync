@@ -1111,7 +1111,7 @@ func TestRestartDiscovery_ResetsContentDeduplicatorWriter(t *testing.T) {
 		Kind:       testPodKind,
 		APIVersion: "v1",
 		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
-			UID:             "uid-resync-1",
+			Uid:             "uid-resync-1",
 			Name:            "pod-a",
 			Namespace:       testLogNamespace,
 			ResourceVersion: "1",
@@ -1182,7 +1182,7 @@ func TestRestartDiscovery_ResetsContentDeduplicatorBehindQueuingWriter(t *testin
 		Kind:       testPodKind,
 		APIVersion: "v1",
 		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
-			UID:             "uid-prod-chain-1",
+			Uid:             "uid-prod-chain-1",
 			Name:            "pod-chain",
 			Namespace:       testLogNamespace,
 			ResourceVersion: "1",
@@ -1277,7 +1277,7 @@ func TestRestartDiscovery_ResetsAfterDrainingQueue(t *testing.T) {
 		Kind:       testPodKind,
 		APIVersion: "v1",
 		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
-			UID:             "uid-drain-order-1",
+			Uid:             "uid-drain-order-1",
 			Name:            "pod-drain",
 			Namespace:       testLogNamespace,
 			ResourceVersion: "1",

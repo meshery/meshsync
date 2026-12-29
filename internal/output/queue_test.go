@@ -557,11 +557,11 @@ func TestQueuingWriter_PreservesMultipleDeletesInSequenceOrder(t *testing.T) {
 	cfg := testQueuePipelineConfig()
 
 	oldDel := queueTestResource("v1", testQueueKindPod, "default", "churn", "1")
-	oldDel.KubernetesResourceMeta.UID = "uid-old"
+	oldDel.KubernetesResourceMeta.Uid = "uid-old"
 	newAdd := queueTestResource("v1", testQueueKindPod, "default", "churn", "2")
-	newAdd.KubernetesResourceMeta.UID = "uid-new"
+	newAdd.KubernetesResourceMeta.Uid = "uid-new"
 	newDel := queueTestResource("v1", testQueueKindPod, "default", "churn", "3")
-	newDel.KubernetesResourceMeta.UID = "uid-new"
+	newDel.KubernetesResourceMeta.Uid = "uid-new"
 
 	require.NoError(t, qw.Write(oldDel, broker.Delete, cfg))
 	require.NoError(t, qw.Write(newAdd, broker.Add, cfg))
@@ -573,11 +573,11 @@ func TestQueuingWriter_PreservesMultipleDeletesInSequenceOrder(t *testing.T) {
 	writes := downstream.snapshot()
 	require.Len(t, writes, 3)
 	assert.Equal(t, broker.Delete, writes[0].evtype)
-	assert.Equal(t, "uid-old", writes[0].obj.KubernetesResourceMeta.UID)
+	assert.Equal(t, "uid-old", writes[0].obj.KubernetesResourceMeta.Uid)
 	assert.Equal(t, broker.Add, writes[1].evtype)
-	assert.Equal(t, "uid-new", writes[1].obj.KubernetesResourceMeta.UID)
+	assert.Equal(t, "uid-new", writes[1].obj.KubernetesResourceMeta.Uid)
 	assert.Equal(t, broker.Delete, writes[2].evtype)
-	assert.Equal(t, "uid-new", writes[2].obj.KubernetesResourceMeta.UID)
+	assert.Equal(t, "uid-new", writes[2].obj.KubernetesResourceMeta.Uid)
 
 	// A failed earlier Delete must be restored ahead of a newer Delete queued while it was in flight.
 	firstStarted := make(chan struct{})
@@ -585,7 +585,7 @@ func TestQueuingWriter_PreservesMultipleDeletesInSequenceOrder(t *testing.T) {
 	var firstFailed atomic.Bool
 	downstream2 := &fakeQueueDownstream{
 		writeFn: func(obj model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
-			if obj.KubernetesResourceMeta.UID == "uid-old" && firstFailed.CompareAndSwap(false, true) {
+			if obj.KubernetesResourceMeta.Uid == "uid-old" && firstFailed.CompareAndSwap(false, true) {
 				close(firstStarted)
 				<-releaseFirst
 				return errors.New("transient error")
@@ -607,8 +607,8 @@ func TestQueuingWriter_PreservesMultipleDeletesInSequenceOrder(t *testing.T) {
 
 	writes2 := downstream2.snapshot()
 	require.Len(t, writes2, 2)
-	assert.Equal(t, "uid-old", writes2[0].obj.KubernetesResourceMeta.UID)
-	assert.Equal(t, "uid-new", writes2[1].obj.KubernetesResourceMeta.UID)
+	assert.Equal(t, "uid-old", writes2[0].obj.KubernetesResourceMeta.Uid)
+	assert.Equal(t, "uid-new", writes2[1].obj.KubernetesResourceMeta.Uid)
 }
 
 func TestQueuingWriter_DrainRetriesFailedEventDuringShutdown(t *testing.T) {
@@ -803,7 +803,7 @@ func TestQueuingWriter_RetryBackoffRespectedWhenSecondDeleteArrivesInFlight(t *t
 
 	downstream := &fakeQueueDownstream{
 		writeFn: func(obj model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
-			if obj.KubernetesResourceMeta.UID == "uid-backoff-1" {
+			if obj.KubernetesResourceMeta.Uid == "uid-backoff-1" {
 				mu.Lock()
 				d1Attempts++
 				attempt := d1Attempts
@@ -833,9 +833,9 @@ func TestQueuingWriter_RetryBackoffRespectedWhenSecondDeleteArrivesInFlight(t *t
 	cfg := testQueuePipelineConfig()
 
 	d1 := queueTestResource("v1", testQueueKindPod, "default", "backoff-pod", "1")
-	d1.KubernetesResourceMeta.UID = "uid-backoff-1"
+	d1.KubernetesResourceMeta.Uid = "uid-backoff-1"
 	d2 := queueTestResource("v1", testQueueKindPod, "default", "backoff-pod", "2")
-	d2.KubernetesResourceMeta.UID = "uid-backoff-2"
+	d2.KubernetesResourceMeta.Uid = "uid-backoff-2"
 
 	// Enqueue D2 while D1 is in flight (marking the key dirty), then fail D1: retry must still honor backoff.
 	require.NoError(t, qw.Write(d1, broker.Delete, cfg))
@@ -853,8 +853,8 @@ func TestQueuingWriter_RetryBackoffRespectedWhenSecondDeleteArrivesInFlight(t *t
 
 	writes := downstream.snapshot()
 	require.Len(t, writes, 2)
-	assert.Equal(t, "uid-backoff-1", writes[0].obj.KubernetesResourceMeta.UID)
-	assert.Equal(t, "uid-backoff-2", writes[1].obj.KubernetesResourceMeta.UID)
+	assert.Equal(t, "uid-backoff-1", writes[0].obj.KubernetesResourceMeta.Uid)
+	assert.Equal(t, "uid-backoff-2", writes[1].obj.KubernetesResourceMeta.Uid)
 }
 
 func TestQueuingWriter_SecondDeleteWaiterWakesWhenFirstCreatesKey(t *testing.T) {
@@ -889,9 +889,9 @@ func TestQueuingWriter_SecondDeleteWaiterWakesWhenFirstCreatesKey(t *testing.T) 
 	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "blocker", "1"), broker.Add, cfg))
 
 	d1 := queueTestResource("v1", testQueueKindPod, "default", "shared-del", "1")
-	d1.KubernetesResourceMeta.UID = "uid-shared-1"
+	d1.KubernetesResourceMeta.Uid = "uid-shared-1"
 	d2 := queueTestResource("v1", testQueueKindPod, "default", "shared-del", "2")
-	d2.KubernetesResourceMeta.UID = "uid-shared-2"
+	d2.KubernetesResourceMeta.Uid = "uid-shared-2"
 
 	// Register waiter 1, then waiter 2, then trigger ONLY waiter 1's timeout.
 	errCh1 := make(chan error, 1)
@@ -1126,7 +1126,7 @@ func TestQueuingWriter_ShrinksTooLargeDelete(t *testing.T) {
 	small.ID = "id"
 	small.ClusterID = "cluster-id"
 	small.KubernetesResourceMeta.ID = small.ID
-	small.KubernetesResourceMeta.UID = "uid"
+	small.KubernetesResourceMeta.Uid = "uid"
 	small.KubernetesResourceMeta.ClusterID = small.ClusterID
 
 	const filler = "filler"
@@ -1138,8 +1138,10 @@ func TestQueuingWriter_ShrinksTooLargeDelete(t *testing.T) {
 	big.Spec = &model.KubernetesResourceSpec{Attribute: filler}
 	big.Status = &model.KubernetesResourceStatus{Attribute: filler}
 	meta.ManagedFields = filler
-	meta.Labels = []*model.KubernetesKeyValue{{Key: "app", Value: filler}}
-	meta.Annotations = []*model.KubernetesKeyValue{{Key: "note", Value: filler}}
+	labels := []*model.KubernetesKeyValue{{Key: "app", Value: filler}}
+	annotations := []*model.KubernetesKeyValue{{Key: "note", Value: filler}}
+	meta.Labels = &labels
+	meta.Annotations = &annotations
 
 	// The first small send fails too, to check that the retry stays small.
 	var bigTries, smallTries atomic.Int64

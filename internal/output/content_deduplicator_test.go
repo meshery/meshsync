@@ -18,7 +18,7 @@ func resourceWithUID(uid, resourceVersion string) model.KubernetesResource {
 	return model.KubernetesResource{
 		Kind: "Pod",
 		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
-			UID:             uid,
+			Uid:             uid,
 			ResourceVersion: resourceVersion,
 		},
 	}
@@ -127,7 +127,7 @@ func TestContentDeduplicatorWriter_NeverDedupsEmptyUID(t *testing.T) {
 	// always be forwarded, even for byte-identical repeats.
 	noMeta := model.KubernetesResource{KubernetesResourceMeta: nil}
 	emptyUID := model.KubernetesResource{
-		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{UID: ""},
+		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{Uid: ""},
 	}
 
 	assert.NoError(t, writer.Write(noMeta, broker.Add, cfg))
