@@ -28,7 +28,7 @@ func softDeletedResource(t *testing.T) (*gorm.DB, KubernetesResource) {
 		KubernetesResource: krmodel.KubernetesResource{
 			ID:         "resource-1",
 			APIVersion: "v1",
-			Kind:       "Pod",
+			Kind:       testPodKind,
 			ClusterID:  "cluster-1",
 		},
 	}
@@ -99,10 +99,10 @@ func TestKubernetesResourceWireContract_CamelCase(t *testing.T) {
 		KubernetesResource: krmodel.KubernetesResource{
 			ID:                "id-1",
 			APIVersion:        "v1",
-			Kind:              "Pod",
+			Kind:              testPodKind,
 			ClusterID:         "cluster-1",
 			PatternResource:   &patternID,
-			ComponentMetadata: map[string]interface{}{"type": "Pod"},
+			ComponentMetadata: map[string]interface{}{"type": testPodKind},
 			KubernetesResourceMeta: &KubernetesResourceObjectMeta{
 				Uid:    "uid-1",
 				Name:   "pod-a",
@@ -150,7 +150,7 @@ func TestKubernetesResourceWireContract_CamelCase(t *testing.T) {
 func TestKubernetesResourceBeforeCreateSetsID(t *testing.T) {
 	res := &KubernetesResource{
 		KubernetesResource: krmodel.KubernetesResource{
-			Kind: "Pod",
+			Kind: testPodKind,
 			KubernetesResourceMeta: &KubernetesResourceObjectMeta{
 				Name:      "pod-a",
 				Namespace: "default",

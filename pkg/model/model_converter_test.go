@@ -493,7 +493,7 @@ func TestParseList_NullOrMissingMetadataDoesNotPanic(t *testing.T) {
 func TestParseList_NonNullSpecAndStatusStillPopulated(t *testing.T) {
 	obj := newUnstructured(map[string]interface{}{
 		k8sKeyAPIVersion: "v1",
-		k8sKeyKind:       "Pod",
+		k8sKeyKind:       testPodKind,
 		k8sKeyMetadata: map[string]interface{}{
 			k8sKeyName:      "p",
 			k8sKeyNamespace: testDefaultNamespace,
