@@ -359,6 +359,10 @@ func (w *QueuingWriter) storeAndAddLocked(
 	if evtype == broker.Delete {
 		st.pendingDeletes = append(st.pendingDeletes, ev)
 	} else {
+		// Meshery ignores an Update for a resource it doesn't have, so an unsent Add stays an Add.
+		if st.latestUpsert != nil && st.latestUpsert.evtype == broker.Add {
+			ev.evtype = broker.Add
+		}
 		st.latestUpsert = ev
 	}
 
@@ -532,6 +536,10 @@ func (w *QueuingWriter) popNextEvent(key queuedKey) (*queuedEvent, bool, bool) {
 
 	if ev != nil {
 		w.inFlight++
+		// The last one was too big to send, so Meshery may not have this resource yet.
+		if !isDelete && w.bigDrops[key] > 0 {
+			ev.evtype = broker.Add
+		}
 	}
 
 	return ev, isDelete, false
@@ -589,10 +597,14 @@ func (w *QueuingWriter) finishFailedEvent(key queuedKey, ev *queuedEvent, isDele
 		w.pending[key] = st
 	}
 
-	if isDelete {
+	switch {
+	case isDelete:
 		insertDeleteBySeq(st, ev)
-	} else if st.latestUpsert == nil {
+	case st.latestUpsert == nil:
 		st.latestUpsert = ev
+	case ev.evtype == broker.Add:
+		// The Add never got out, so the newer event has to be the Add.
+		st.latestUpsert.evtype = broker.Add
 	}
 
 	delay := w.cfg.RateLimiter.When(key)
