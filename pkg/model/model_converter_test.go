@@ -32,6 +32,7 @@ const (
 	k8sKeyApp         = "app"
 	testKeyReason     = "reason"
 	testKeyCount      = "count"
+	testPodKind       = "Pod"
 
 	testDefaultNamespace     = "default"
 	testConfigMapKind        = "ConfigMap"
