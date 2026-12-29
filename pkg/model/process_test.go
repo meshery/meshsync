@@ -22,6 +22,7 @@ const (
 	k8sKeyPort              = "port"
 	k8sKeyProtocol          = "protocol"
 	k8sKeyProtocolTCP       = "TCP"
+	k8sKeyAppProtocol       = "appProtocol"
 	k8sPortNameHTTP         = "http"
 	k8sServiceTypeClusterIP = "ClusterIP"
 )
@@ -180,7 +181,7 @@ func TestValidateURLNoneSentinelVsHostnameSubstring(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := svc.validateURL(tc.address, tc.port)
+			got, err := svc.validateURL(tc.address, v1.ServicePort{Port: tc.port})
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("validateURL(%q, %d) = %q, nil; want error", tc.address, tc.port, got)
@@ -262,7 +263,7 @@ func TestParseListServiceEdgeCases(t *testing.T) {
 			wantURLs: []string{"http://db.example.com:5432"},
 		},
 		{
-			name: "multi-port service selects last positive port matching GetEndpoint",
+			name: "multi-port service publishes every port in order",
 			spec: map[string]interface{}{
 				k8sKeyType:      k8sServiceTypeClusterIP,
 				k8sKeyClusterIP: testClusterIP,
@@ -271,7 +272,7 @@ func TestParseListServiceEdgeCases(t *testing.T) {
 					map[string]interface{}{k8sKeyName: "alt", k8sKeyPort: int64(8080), k8sKeyProtocol: k8sKeyProtocolTCP},
 				},
 			},
-			wantURLs: []string{"http://" + testClusterIP + ":8080"},
+			wantURLs: []string{"http://" + testClusterIP + ":80", "http://" + testClusterIP + ":8080"},
 		},
 		{
 			name: "multi-port service skips trailing non-positive port",
@@ -284,6 +285,124 @@ func TestParseListServiceEdgeCases(t *testing.T) {
 				},
 			},
 			wantURLs: []string{"http://" + testClusterIP + ":80"},
+		},
+		{
+			name: "kube-prometheus-stack service publishes both ports in order",
+			spec: map[string]interface{}{
+				k8sKeyType:      k8sServiceTypeClusterIP,
+				k8sKeyClusterIP: testClusterIP,
+				k8sKeyPorts: []interface{}{
+					map[string]interface{}{k8sKeyName: "http-web", k8sKeyPort: int64(9090), k8sKeyProtocol: k8sKeyProtocolTCP},
+					map[string]interface{}{k8sKeyName: "reloader-web", k8sKeyPort: int64(8080), k8sKeyProtocol: k8sKeyProtocolTCP, k8sKeyAppProtocol: k8sPortNameHTTP},
+				},
+			},
+			wantURLs: []string{"http://" + testClusterIP + ":9090", "http://" + testClusterIP + ":8080"},
+		},
+		{
+			name: "single-port service is unchanged",
+			spec: map[string]interface{}{
+				k8sKeyType:      k8sServiceTypeClusterIP,
+				k8sKeyClusterIP: testClusterIP,
+				k8sKeyPorts: []interface{}{
+					map[string]interface{}{k8sKeyName: k8sPortNameHTTP, k8sKeyPort: int64(9090), k8sKeyProtocol: k8sKeyProtocolTCP},
+				},
+			},
+			wantURLs: []string{"http://" + testClusterIP + ":9090"},
+		},
+		{
+			name: "single unnamed port 443 without protocol is https",
+			spec: map[string]interface{}{
+				k8sKeyType:      k8sServiceTypeClusterIP,
+				k8sKeyClusterIP: testClusterIP,
+				k8sKeyPorts: []interface{}{
+					map[string]interface{}{k8sKeyPort: int64(443)},
+				},
+			},
+			wantURLs: []string{"https://" + testClusterIP + ":443"},
+		},
+		{
+			name: "https from port name or appProtocol on non-443 ports",
+			spec: map[string]interface{}{
+				k8sKeyType:      k8sServiceTypeClusterIP,
+				k8sKeyClusterIP: testClusterIP,
+				k8sKeyPorts: []interface{}{
+					map[string]interface{}{k8sKeyName: schemeHTTPS, k8sKeyPort: int64(8443), k8sKeyProtocol: k8sKeyProtocolTCP},
+					map[string]interface{}{k8sKeyName: "https-metrics", k8sKeyPort: int64(10250), k8sKeyProtocol: k8sKeyProtocolTCP},
+					map[string]interface{}{k8sKeyName: "web", k8sKeyPort: int64(9443), k8sKeyProtocol: k8sKeyProtocolTCP, k8sKeyAppProtocol: "HTTPS"},
+				},
+			},
+			wantURLs: []string{"https://" + testClusterIP + ":8443", "https://" + testClusterIP + ":10250", "https://" + testClusterIP + ":9443"},
+		},
+		{
+			name: "appProtocol http wins over https name and port 443",
+			spec: map[string]interface{}{
+				k8sKeyType:      k8sServiceTypeClusterIP,
+				k8sKeyClusterIP: testClusterIP,
+				k8sKeyPorts: []interface{}{
+					map[string]interface{}{k8sKeyName: schemeHTTPS, k8sKeyPort: int64(443), k8sKeyProtocol: k8sKeyProtocolTCP, k8sKeyAppProtocol: "HTTP"},
+				},
+			},
+			wantURLs: []string{"http://" + testClusterIP + ":443"},
+		},
+		{
+			name: "unknown appProtocol falls back to port name",
+			spec: map[string]interface{}{
+				k8sKeyType:      k8sServiceTypeClusterIP,
+				k8sKeyClusterIP: testClusterIP,
+				k8sKeyPorts: []interface{}{
+					map[string]interface{}{k8sKeyName: schemeHTTPS, k8sKeyPort: int64(8443), k8sKeyProtocol: k8sKeyProtocolTCP, k8sKeyAppProtocol: "kubernetes.io/h2c"},
+				},
+			},
+			wantURLs: []string{"https://" + testClusterIP + ":8443"},
+		},
+		{
+			name: "mixed protocols publish only the TCP port",
+			spec: map[string]interface{}{
+				k8sKeyType:      k8sServiceTypeClusterIP,
+				k8sKeyClusterIP: testClusterIP,
+				k8sKeyPorts: []interface{}{
+					map[string]interface{}{k8sKeyName: "dns", k8sKeyPort: int64(53), k8sKeyProtocol: "UDP"},
+					map[string]interface{}{k8sKeyName: "metrics", k8sKeyPort: int64(9153), k8sKeyProtocol: k8sKeyProtocolTCP},
+					map[string]interface{}{k8sKeyName: "sctp", k8sKeyPort: int64(9999), k8sKeyProtocol: "SCTP"},
+				},
+			},
+			wantURLs: []string{"http://" + testClusterIP + ":9153"},
+		},
+		{
+			name: "UDP-only service emits empty urls",
+			spec: map[string]interface{}{
+				k8sKeyType:      k8sServiceTypeClusterIP,
+				k8sKeyClusterIP: testClusterIP,
+				k8sKeyPorts: []interface{}{
+					map[string]interface{}{k8sKeyName: "dns", k8sKeyPort: int64(53), k8sKeyProtocol: "UDP"},
+				},
+			},
+			wantURLs: []string{},
+		},
+		{
+			name: "out-of-range ports do not drop valid ones",
+			spec: map[string]interface{}{
+				k8sKeyType:      k8sServiceTypeClusterIP,
+				k8sKeyClusterIP: testClusterIP,
+				k8sKeyPorts: []interface{}{
+					map[string]interface{}{k8sKeyName: "negative", k8sKeyPort: int64(-1), k8sKeyProtocol: k8sKeyProtocolTCP},
+					map[string]interface{}{k8sKeyName: k8sPortNameHTTP, k8sKeyPort: int64(80), k8sKeyProtocol: k8sKeyProtocolTCP},
+					map[string]interface{}{k8sKeyName: "too-high", k8sKeyPort: int64(65536), k8sKeyProtocol: k8sKeyProtocolTCP},
+				},
+			},
+			wantURLs: []string{"http://" + testClusterIP + ":80"},
+		},
+		{
+			name: "IPv6 multi-port service keeps brackets",
+			spec: map[string]interface{}{
+				k8sKeyType:      k8sServiceTypeClusterIP,
+				k8sKeyClusterIP: "fd00::10",
+				k8sKeyPorts: []interface{}{
+					map[string]interface{}{k8sKeyName: k8sPortNameHTTP, k8sKeyPort: int64(80), k8sKeyProtocol: k8sKeyProtocolTCP},
+					map[string]interface{}{k8sKeyName: schemeHTTPS, k8sKeyPort: int64(8443), k8sKeyProtocol: k8sKeyProtocolTCP},
+				},
+			},
+			wantURLs: []string{"http://[fd00::10]:80", "https://[fd00::10]:8443"},
 		},
 	}
 
@@ -394,6 +513,93 @@ func TestK8SServiceProcessSlowLoadBalancerProbeIsBounded(t *testing.T) {
 	}
 }
 
+func TestExtractServiceURLsMultiPortLoadBalancer(t *testing.T) {
+	const testLBIP = "203.0.113.10"
+	internalURLs := []string{"http://" + testClusterIP + ":9090", "https://" + testClusterIP + ":8443"}
+
+	tests := []struct {
+		name      string
+		reachable []string
+		want      []string
+	}{
+		{
+			name:      "only the reachable port gets an external URL",
+			reachable: []string{testLBIP + ":8443"},
+			want:      append([]string{"https://" + testLBIP + ":8443"}, internalURLs...),
+		},
+		{
+			name:      "external URLs keep port order when the first probe is slower",
+			reachable: []string{testLBIP + ":9090", testLBIP + ":8443"},
+			want:      append([]string{"http://" + testLBIP + ":9090", "https://" + testLBIP + ":8443"}, internalURLs...),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := &K8SService{
+				probeTimeout: 5 * time.Second,
+				dialContext: func(_ context.Context, _, address string) (net.Conn, error) {
+					if !slices.Contains(tc.reachable, address) {
+						return nil, net.ErrClosed
+					}
+					if address == testLBIP+":9090" {
+						time.Sleep(20 * time.Millisecond)
+					}
+					client, server := net.Pipe()
+					_ = server.Close()
+					return client, nil
+				},
+			}
+
+			urls := svc.extractServiceURLs(context.Background(), &v1.Service{
+				Spec: v1.ServiceSpec{
+					Type:      v1.ServiceTypeLoadBalancer,
+					ClusterIP: testClusterIP,
+					Ports:     []v1.ServicePort{{Name: "http-web", Port: 9090}, {Name: schemeHTTPS, Port: 8443}},
+				},
+				Status: v1.ServiceStatus{
+					LoadBalancer: v1.LoadBalancerStatus{Ingress: []v1.LoadBalancerIngress{{IP: testLBIP}}},
+				},
+			})
+			if !slices.Equal(urls, tc.want) {
+				t.Fatalf("extractServiceURLs = %v, want %v", urls, tc.want)
+			}
+		})
+	}
+}
+
+// Probing one port at a time would take 20 x 60ms = 1.2s, well over the limit.
+func TestExtractServiceURLsMultiPortLoadBalancerProbeIsBounded(t *testing.T) {
+	svc := &K8SService{
+		probeTimeout: 60 * time.Millisecond,
+		dialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		},
+	}
+
+	var ports []v1.ServicePort
+	var want []string
+	for port := int32(8001); port <= 8020; port++ {
+		ports = append(ports, v1.ServicePort{Port: port})
+		want = append(want, fmt.Sprintf("http://%s:%d", testClusterIP, port))
+	}
+
+	start := time.Now()
+	urls := svc.extractServiceURLs(context.Background(), &v1.Service{
+		Spec: v1.ServiceSpec{Type: v1.ServiceTypeLoadBalancer, ClusterIP: testClusterIP, Ports: ports},
+		Status: v1.ServiceStatus{
+			LoadBalancer: v1.LoadBalancerStatus{Ingress: []v1.LoadBalancerIngress{{IP: "203.0.113.10"}}},
+		},
+	})
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("extractServiceURLs took %s, expected concurrent probes bounded by one timeout", elapsed)
+	}
+	if !slices.Equal(urls, want) {
+		t.Fatalf("extractServiceURLs = %v, want %v", urls, want)
+	}
+}
+
 func TestLoadBalancerHostRejectsPendingSentinels(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -439,10 +645,10 @@ func TestK8SServiceNilReceiverDoesNotPanic(t *testing.T) {
 		t.Fatal("nil K8SService.isEndpointReachable = true, want false")
 	}
 	const wantURL = "http://10.96.0.20:8080"
-	if urls := s.appendValidatedURL(nil, "10.96.0.20", 8080); !slices.Equal(urls, []string{wantURL}) {
+	if urls := s.appendValidatedURL(nil, "10.96.0.20", v1.ServicePort{Port: 8080}); !slices.Equal(urls, []string{wantURL}) {
 		t.Fatalf("nil K8SService.appendValidatedURL = %v, want [%s]", urls, wantURL)
 	}
-	if u, err := s.validateURL("10.96.0.20", 8080); err != nil || u != wantURL {
+	if u, err := s.validateURL("10.96.0.20", v1.ServicePort{Port: 8080}); err != nil || u != wantURL {
 		t.Fatalf("nil K8SService.validateURL = (%q, %v), want (%q, nil)", u, err, wantURL)
 	}
 }
