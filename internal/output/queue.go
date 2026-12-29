@@ -536,6 +536,10 @@ func (w *QueuingWriter) popNextEvent(key queuedKey) (*queuedEvent, bool, bool) {
 
 	if ev != nil {
 		w.inFlight++
+		// The last one was too big to send, so Meshery may not have this resource yet.
+		if !isDelete && w.bigDrops[key] > 0 {
+			ev.evtype = broker.Add
+		}
 	}
 
 	return ev, isDelete, false
