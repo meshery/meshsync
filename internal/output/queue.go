@@ -428,14 +428,23 @@ func (w *QueuingWriter) processNextItem() bool {
 }
 
 // send writes ev. A delete that is too large is sent again with only what identifies
-// the resource, and ev keeps that small copy for any later retry.
+// the resource, and ev keeps that small copy for any later retry. Nothing is sent again
+// once the queue has stopped.
 func (w *QueuingWriter) send(ev *queuedEvent) error {
 	err := w.real.Write(ev.obj, ev.evtype, ev.config)
-	if ev.evtype == broker.Delete && isTooLarge(err) {
-		ev.obj = identityOnly(ev.obj)
-		err = w.real.Write(ev.obj, ev.evtype, ev.config)
+	if ev.evtype != broker.Delete || !isTooLarge(err) {
+		return err
 	}
-	return err
+
+	w.mu.Lock()
+	stopped := w.isStoppedLocked()
+	w.mu.Unlock()
+	if stopped {
+		return err
+	}
+
+	ev.obj = identityOnly(ev.obj)
+	return w.real.Write(ev.obj, ev.evtype, ev.config)
 }
 
 // isTooLarge also matches on text because MeshKit does not wrap the NATS error.

@@ -1014,6 +1014,37 @@ func TestQueuingWriter_ShrinksTooLargeDelete(t *testing.T) {
 	assert.Equal(t, filler, meta.ManagedFields, "the caller's object is not changed")
 }
 
+// A too large delete is not sent again when shutdown ran out of time during the first send.
+func TestQueuingWriter_DoesNotShrinkDeleteAfterStop(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var tries atomic.Int64
+	started := make(chan struct{})
+	release := make(chan struct{})
+	downstream := &fakeQueueDownstream{
+		writeFn: func(model.KubernetesResource, broker.EventType, config.PipelineConfig) error {
+			if tries.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			return meshkitnats.ErrPublish(natsgo.ErrMaxPayload)
+		},
+	}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount: 1, RateLimiter: fastRateLimiter(), DrainTimeout: 20 * time.Millisecond,
+	}, false)
+
+	require.NoError(t, qw.Write(
+		queueTestResource("v1", "ConfigMap", "default", "big", "1"), broker.Delete, testQueuePipelineConfig()))
+	qw.startWorkers()
+	<-started
+	qw.Shutdown(true)
+	close(release)
+	qw.waitForWorkers(time.Now().Add(5 * time.Second))
+
+	assert.Equal(t, int64(1), tries.Load())
+}
+
 // Deletes that fit, or fail for another reason, are sent in full.
 func TestQueuingWriter_KeepsNormalDeleteAsIs(t *testing.T) {
 	defer goleak.VerifyNone(t)
