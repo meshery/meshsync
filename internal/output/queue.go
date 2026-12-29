@@ -161,6 +161,9 @@ type QueuingWriter struct {
 	// Too large drops per resource, cleared once it is sent. Guarded by mu.
 	bigDrops map[queuedKey]uint64
 
+	// Capacity-dropped Adds whose next upsert must be sent as an Add. Guarded by mu.
+	capacityDrops map[queuedKey]struct{}
+
 	workersWg    sync.WaitGroup
 	shutdownOnce sync.Once
 
@@ -190,14 +193,15 @@ func newQueuingWriter(real Writer, log logger.Handler, cfg QueueConfig, startWor
 	)
 
 	w := &QueuingWriter{
-		real:         real,
-		log:          log,
-		cfg:          normalized,
-		metrics:      normalized.Metrics,
-		queue:        q,
-		pending:      make(map[queuedKey]*keyState),
-		bigDrops:     make(map[queuedKey]uint64),
-		stateChanged: make(chan struct{}),
+		real:          real,
+		log:           log,
+		cfg:           normalized,
+		metrics:       normalized.Metrics,
+		queue:         q,
+		pending:       make(map[queuedKey]*keyState),
+		bigDrops:      make(map[queuedKey]uint64),
+		capacityDrops: make(map[queuedKey]struct{}),
+		stateChanged:  make(chan struct{}),
 	}
 
 	if startWorkers {
@@ -273,6 +277,9 @@ func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.Event
 	}
 
 	if evtype != broker.Delete {
+		if evtype == broker.Add {
+			w.capacityDrops[key] = struct{}{}
+		}
 		w.dropCount++
 		if w.dropCount == 1 || w.dropCount%defaultDropLogInterval == 0 {
 			w.logWarnf(
@@ -411,7 +418,7 @@ func (w *QueuingWriter) processNextItem() bool {
 		err := w.send(ev)
 		switch {
 		case err == nil:
-			w.clearBigDrops(key)
+			w.clearDropMarkers(key)
 		case !isDelete && isTooLarge(err):
 			// It will never fit, so drop it and move on to the next event.
 			w.recordBigDrop(key, ev.evtype)
@@ -496,10 +503,11 @@ func (w *QueuingWriter) recordBigDrop(key queuedKey, evtype broker.EventType) {
 	}
 }
 
-func (w *QueuingWriter) clearBigDrops(key queuedKey) {
+func (w *QueuingWriter) clearDropMarkers(key queuedKey) {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	delete(w.bigDrops, key)
+	delete(w.capacityDrops, key)
 }
 
 // popNextEvent removes and returns the chronologically earliest pending event
@@ -536,9 +544,12 @@ func (w *QueuingWriter) popNextEvent(key queuedKey) (*queuedEvent, bool, bool) {
 
 	if ev != nil {
 		w.inFlight++
-		// The last one was too big to send, so Meshery may not have this resource yet.
-		if !isDelete && w.bigDrops[key] > 0 {
-			ev.evtype = broker.Add
+		// A too-large or capacity-dropped Add means Meshery may not have this resource yet.
+		if !isDelete {
+			_, capacityDropped := w.capacityDrops[key]
+			if capacityDropped || w.bigDrops[key] > 0 {
+				ev.evtype = broker.Add
+			}
 		}
 	}
 
