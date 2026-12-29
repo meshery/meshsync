@@ -26,6 +26,7 @@ type ShutdownableWriter interface {
 // ResettableWriter is an optional interface implemented by output writers
 // that cache state across writes (such as ContentDeduplicatorWriter) and need
 // to clear that state on discovery resync so unchanged resources republish.
+// Implementations should tolerate a nil receiver.
 type ResettableWriter interface {
 	Reset()
 }

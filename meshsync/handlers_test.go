@@ -1152,6 +1152,75 @@ func TestRestartDiscovery_ResetsContentDeduplicatorWriter(t *testing.T) {
 	}
 }
 
+func TestNew_SkipsTypedNilResettableWriter(t *testing.T) {
+	var typedNil *output.Processor
+	h, err := New(nil, nil, testLogger(t), nil, typedNil, nil, config.OutputFiltrationContainer{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if h.outputReset != nil {
+		t.Fatal("expected outputReset to be nil for typed-nil *output.Processor")
+	}
+}
+
+func TestRestartDiscovery_ResetsContentDeduplicatorBehindQueuingWriter(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	// Mirror the production chain:
+	// QueuingWriter -> emitFuncWriter -> output.Processor -> ContentDeduplicatorWriter -> sink
+	sink := &recordingOutputWriter{}
+	dedup := output.NewContentDeduplicatorWriter(sink)
+	processor := output.NewProcessor()
+	processor.SetOutput(dedup)
+
+	h, err := New(nil, nil, testLogger(t), nil, processor, nil, config.OutputFiltrationContainer{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	res := model.KubernetesResource{
+		Kind:       testPodKind,
+		APIVersion: "v1",
+		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
+			UID:             "uid-prod-chain-1",
+			Name:            "pod-chain",
+			Namespace:       testLogNamespace,
+			ResourceVersion: "1",
+		},
+	}
+	cfg := config.PipelineConfig{PublishTo: config.DefaultPublishingSubject}
+
+	emit := h.prepareRunEmit()
+	if err := emit(model.NewKubernetesDiscoveredResource(res, ""), broker.Add, cfg); err != nil {
+		t.Fatalf("initial emit error = %v", err)
+	}
+	h.drainCurrentQueue()
+	if got := sink.count(); got != 1 {
+		t.Fatalf("sink count before resync = %d, want 1", got)
+	}
+
+	h.InformerUpdater = func() error { return nil }
+	restarted := make(chan struct{}, 1)
+	h.DiscoveryStarter = func(_ chan struct{}) {
+		defer func() { restarted <- struct{}{} }()
+		nextEmit := h.prepareRunEmit()
+		if err := nextEmit(model.NewKubernetesDiscoveredResource(res, ""), broker.Add, cfg); err != nil {
+			t.Errorf("post-resync emit error = %v", err)
+		}
+		h.drainCurrentQueue()
+	}
+
+	if stopped := h.restartDiscovery(nil); stopped {
+		t.Fatal("restartDiscovery() returned stopped=true")
+	}
+	awaitSignal(t, restarted, "DiscoveryStarter did not run after restartDiscovery")
+	h.discoveryWg.Wait()
+
+	if got := sink.count(); got != 2 {
+		t.Fatalf("sink count after resync through QueuingWriter chain = %d, want 2", got)
+	}
+}
+
 type blockingOutputWriter struct {
 	started  chan struct{}
 	release  chan struct{}

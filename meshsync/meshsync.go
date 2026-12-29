@@ -2,6 +2,7 @@ package meshsync
 
 import (
 	"context"
+	"reflect"
 	"sync"
 	"time"
 
@@ -147,7 +148,7 @@ func New(
 	informer := GetDynamicInformer(config, dynamicKubeClient, listOptionsFunc)
 
 	var outputReset func()
-	if r, ok := ow.(output.ResettableWriter); ok && r != nil {
+	if r, ok := ow.(output.ResettableWriter); ok && !isNilResettableWriter(r) {
 		outputReset = r.Reset
 	}
 
@@ -184,6 +185,19 @@ func (h *Handler) SetEmitFunc(emit discovery.EmitFunc) {
 		return
 	}
 	h.emit = emit
+}
+
+func isNilResettableWriter(r output.ResettableWriter) bool {
+	if r == nil {
+		return true
+	}
+	rv := reflect.ValueOf(r)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
 }
 
 func GetDynamicInformer(config config.Handler, dynamicKubeClient dynamic.Interface, listOptionsFunc func(*v1.ListOptions)) dynamicinformer.DynamicSharedInformerFactory {
