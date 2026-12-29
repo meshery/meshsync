@@ -301,27 +301,54 @@ var (
 )
 
 func (h *Handler) ListenToRequests() {
-	reqChan, subject, listenerConfigs, ok := h.subscribeRequestLoop()
-	if !ok {
-		h.logDebugf("Stopping ListenToRequests")
-		return
-	}
-	defer h.unsubscribeRequestListener(subject)
+	stopCh := h.stopSignal()
+	delay := requestSubscribeBaseBackoff
 
-loop:
+	for {
+		reqChan, subject, listenerConfigs, ok := h.subscribeRequestLoop()
+		if !ok {
+			break
+		}
+
+		start := time.Now()
+		closed := h.serveRequestChannel(stopCh, reqChan, listenerConfigs)
+		lasted := time.Since(start)
+		h.unsubscribeRequestListener(subject)
+
+		if !closed || stopChannelClosed(stopCh) {
+			break
+		}
+
+		if lasted >= requestSubscribeBaseBackoff {
+			delay = requestSubscribeBaseBackoff
+		}
+		h.logInfo("Request channel closed; re-subscribing ListenToRequests")
+		if !waitRequestBackoff(stopCh, jitteredDelay(delay)) {
+			break
+		}
+		delay = min(delay*2, requestSubscribeMaxBackoff)
+	}
+	h.logDebugf("Stopping ListenToRequests")
+}
+
+// serveRequestChannel reads requests until stopCh closes (returning false) or
+// reqChan closes (returning true).
+func (h *Handler) serveRequestChannel(
+	stopCh <-chan struct{},
+	reqChan <-chan *broker.Message,
+	listenerConfigs map[string]config.ListenerConfig,
+) bool {
 	for {
 		select {
-		case <-h.stopSignal():
-			break loop
+		case <-stopCh:
+			return false
 		case request, ok := <-reqChan:
 			if !ok {
-				h.logInfo("Request channel closed; stopping ListenToRequests")
-				break loop
+				return true
 			}
 			h.handleRequest(request, listenerConfigs)
 		}
 	}
-	h.logDebugf("Stopping ListenToRequests")
 }
 
 // subscribeRequestLoop retries loading listener config and subscribing to the
