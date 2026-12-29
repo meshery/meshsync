@@ -438,6 +438,41 @@ func TestQueuingWriter_UpdateAfterCapacityDroppedAddIsSentAsAdd(t *testing.T) {
 	assert.Equal(t, "3", p3[1].obj.KubernetesResourceMeta.ResourceVersion)
 }
 
+func TestQueuingWriter_InFlightDeletePreservesNewerDroppedAdd(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	metrics := newRecordingQueueMetrics()
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount: 1,
+		QueueSize:   1,
+		Metrics:     metrics,
+	}, false)
+	defer qw.Shutdown(false)
+	cfg := testQueuePipelineConfig()
+	pod := queueTestResource("v1", testQueueKindPod, "default", "web-0", "1")
+	other := queueTestResource("v1", testQueueKindPod, "default", "other", "1")
+
+	// Recreate the pod while the previous incarnation's Delete is being sent.
+	downstream.writeFn = func(_ model.KubernetesResource, event broker.EventType, _ config.PipelineConfig) error {
+		if event == broker.Delete {
+			require.NoError(t, qw.Write(other, broker.Add, cfg))
+			require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "2"), broker.Add, cfg))
+		}
+		return nil
+	}
+	require.NoError(t, qw.Write(pod, broker.Delete, cfg))
+	require.True(t, qw.processNextItem())
+	require.Equal(t, 1, metrics.dropCount(DropReasonQueueFull))
+	require.True(t, qw.processNextItem()) // Free the slot occupied by other.
+
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "3"), broker.Update, cfg))
+	require.True(t, qw.processNextItem())
+	writes := downstream.snapshot()
+	require.Len(t, writes, 3)
+	assert.Equal(t, broker.Add, writes[2].evtype)
+	assert.Equal(t, "3", writes[2].obj.KubernetesResourceMeta.ResourceVersion)
+}
+
 func TestQueuingWriter_DeleteAfterCapacityDroppedAddStaysDelete(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
