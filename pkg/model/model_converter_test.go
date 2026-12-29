@@ -840,22 +840,28 @@ func TestParseList_PreservesMetadataLifecycleFields(t *testing.T) {
 }
 
 func TestParseList_OwnerReferences(t *testing.T) {
-	const noOwner = `"ownerReferences":""`
+	const (
+		noOwner  = `"ownerReferences":""`
+		notKnown = `"ownerReferences":null`
+	)
+	owners := func(s string) *string { return &s }
 	tests := []struct {
 		name     string
 		metadata map[string]interface{}
-		want     string
+		want     *string // nil tells Meshery that ownership is not known
 		wantJSON string
 	}{
-		{"absent", map[string]interface{}{}, "", noOwner},
-		{"null", map[string]interface{}{"ownerReferences": nil}, "", noOwner},
-		{"empty list", map[string]interface{}{"ownerReferences": []interface{}{}}, "", noOwner},
+		{"absent", map[string]interface{}{}, owners(""), noOwner},
+		{"null", map[string]interface{}{"ownerReferences": nil}, owners(""), noOwner},
+		{"empty list", map[string]interface{}{"ownerReferences": []interface{}{}}, owners(""), noOwner},
+		{"malformed string", map[string]interface{}{"ownerReferences": "rs"}, nil, notKnown},
+		{"malformed map", map[string]interface{}{"ownerReferences": map[string]interface{}{"uid": "rs-uid"}}, nil, notKnown},
 		{
 			"owned",
 			map[string]interface{}{"ownerReferences": []interface{}{
 				map[string]interface{}{k8sKeyKind: "ReplicaSet", "uid": "rs-uid", "controller": true},
 			}},
-			`[{"controller":true,"kind":"ReplicaSet","uid":"rs-uid"}]`,
+			owners(`[{"controller":true,"kind":"ReplicaSet","uid":"rs-uid"}]`),
 			`"ownerReferences":"[{\"controller\":true,\"kind\":\"ReplicaSet\",\"uid\":\"rs-uid\"}]"`,
 		},
 	}
@@ -868,13 +874,12 @@ func TestParseList_OwnerReferences(t *testing.T) {
 				k8sKeyMetadata:   tt.metadata,
 			}}, broker.Add, "cluster-1")
 
-			// nil would tell Meshery that ownership is not known yet.
-			owners := got.KubernetesResourceMeta.OwnerReferences
-			if owners == nil {
-				t.Fatal("OwnerReferences = nil, want a value")
-			}
-			if *owners != tt.want {
-				t.Errorf("OwnerReferences = %q, want %q", *owners, tt.want)
+			gotOwners := got.KubernetesResourceMeta.OwnerReferences
+			switch {
+			case (gotOwners == nil) != (tt.want == nil):
+				t.Errorf("OwnerReferences is nil = %t, want %t", gotOwners == nil, tt.want == nil)
+			case gotOwners != nil && *gotOwners != *tt.want:
+				t.Errorf("OwnerReferences = %q, want %q", *gotOwners, *tt.want)
 			}
 			wire, err := json.Marshal(got)
 			if err != nil {
