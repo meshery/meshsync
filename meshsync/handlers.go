@@ -312,13 +312,14 @@ func (h *Handler) ListenToRequests() {
 
 		start := time.Now()
 		closed := h.serveRequestChannel(stopCh, reqChan, listenerConfigs)
+		lasted := time.Since(start)
 		h.unsubscribeRequestListener(subject)
 
 		if !closed || stopChannelClosed(stopCh) {
 			break
 		}
 
-		if time.Since(start) >= requestSubscribeBaseBackoff {
+		if lasted >= requestSubscribeBaseBackoff {
 			delay = requestSubscribeBaseBackoff
 		}
 		h.logInfo("Request channel closed; re-subscribing ListenToRequests")

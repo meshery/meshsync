@@ -221,7 +221,7 @@ func TestListenToRequestsBackoffStopsOnStopSignal(t *testing.T) {
 		close(done)
 	}()
 
-	firstCh := <-b.subscribed
+	firstCh := awaitReqChan(t, b.subscribed, poolStop, done, "ListenToRequests did not subscribe initially")
 	close(firstCh)
 
 	select {
