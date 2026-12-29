@@ -458,19 +458,18 @@ func isTooLarge(err error) bool {
 
 // identityOnly returns a copy with just the fields Meshery needs to delete the resource.
 func identityOnly(obj model.KubernetesResource) model.KubernetesResource {
-	small := model.KubernetesResource{
-		ID:         obj.ID,
-		APIVersion: obj.APIVersion,
-		Kind:       obj.Kind,
-		Model:      obj.Model,
-		ClusterID:  obj.ClusterID,
-	}
+	var small model.KubernetesResource
+	small.ID = obj.ID
+	small.APIVersion = obj.APIVersion
+	small.Kind = obj.Kind
+	small.Model = obj.Model
+	small.ClusterID = obj.ClusterID
 	if meta := obj.KubernetesResourceMeta; meta != nil {
 		small.KubernetesResourceMeta = &model.KubernetesResourceObjectMeta{
 			ID:              meta.ID,
 			Name:            meta.Name,
 			Namespace:       meta.Namespace,
-			UID:             meta.UID,
+			Uid:             meta.Uid,
 			ResourceVersion: meta.ResourceVersion,
 			ClusterID:       meta.ClusterID,
 		}

@@ -236,7 +236,7 @@ func TestOversizedDeleteIntegration(t *testing.T) {
 		var got model.KubernetesResource
 		assert.NilError(t, json.Unmarshal(data, &got))
 		assert.Equal(t, got.ID, obj.ID)
-		assert.Equal(t, got.KubernetesResourceMeta.UID, "uid-1")
+		assert.Equal(t, got.KubernetesResourceMeta.Uid, "uid-1")
 		assert.Equal(t, got.Data, "")
 	case <-time.After(5 * time.Second):
 		t.Fatal("the delete never arrived")

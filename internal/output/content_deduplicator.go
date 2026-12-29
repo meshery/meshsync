@@ -203,7 +203,7 @@ func (w *ContentDeduplicatorWriter) Write(
 
 	uid := ""
 	if obj.KubernetesResourceMeta != nil {
-		uid = obj.KubernetesResourceMeta.UID
+		uid = obj.KubernetesResourceMeta.Uid
 	}
 
 	// No UID: cannot be tracked reliably, so always forward (never dedup).
