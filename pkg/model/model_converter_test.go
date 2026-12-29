@@ -839,15 +839,62 @@ func TestParseList_PreservesMetadataLifecycleFields(t *testing.T) {
 	}
 }
 
+func TestParseList_OwnerReferences(t *testing.T) {
+	const noOwner = `"ownerReferences":""`
+	tests := []struct {
+		name     string
+		metadata map[string]interface{}
+		want     string
+		wantJSON string
+	}{
+		{"absent", map[string]interface{}{}, "", noOwner},
+		{"null", map[string]interface{}{"ownerReferences": nil}, "", noOwner},
+		{"empty list", map[string]interface{}{"ownerReferences": []interface{}{}}, "", noOwner},
+		{
+			"owned",
+			map[string]interface{}{"ownerReferences": []interface{}{
+				map[string]interface{}{k8sKeyKind: "ReplicaSet", "uid": "rs-uid", "controller": true},
+			}},
+			`[{"controller":true,"kind":"ReplicaSet","uid":"rs-uid"}]`,
+			`"ownerReferences":"[{\"controller\":true,\"kind\":\"ReplicaSet\",\"uid\":\"rs-uid\"}]"`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.metadata[k8sKeyName] = "w"
+			got := ParseList(unstructured.Unstructured{Object: map[string]interface{}{
+				k8sKeyAPIVersion: testWidgetAPIVersion,
+				k8sKeyKind:       testWidgetKind,
+				k8sKeyMetadata:   tt.metadata,
+			}}, broker.Add, "cluster-1")
+
+			// nil would tell Meshery that ownership is not known yet.
+			owners := got.KubernetesResourceMeta.OwnerReferences
+			if owners == nil {
+				t.Fatal("OwnerReferences = nil, want a value")
+			}
+			if *owners != tt.want {
+				t.Errorf("OwnerReferences = %q, want %q", *owners, tt.want)
+			}
+			wire, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(wire), tt.wantJSON) {
+				t.Errorf("message does not contain %s: %s", tt.wantJSON, wire)
+			}
+		})
+	}
+}
+
 func TestParseList_PreservesNullAndTypedOpaqueFields(t *testing.T) {
 	nullObj := unstructured.Unstructured{
 		Object: map[string]interface{}{
 			k8sKeyAPIVersion: testWidgetAPIVersion,
 			k8sKeyKind:       testWidgetKind,
 			k8sKeyMetadata: map[string]interface{}{
-				k8sKeyName:        "w-null",
-				"finalizers":      nil,
-				"ownerReferences": nil,
+				k8sKeyName:   "w-null",
+				"finalizers": nil,
 			},
 			k8sKeyData:       nil,
 			k8sKeyBinaryData: nil,
@@ -859,9 +906,6 @@ func TestParseList_PreservesNullAndTypedOpaqueFields(t *testing.T) {
 	gotNull := ParseList(nullObj, broker.Update, "cluster-1")
 	if gotNull.KubernetesResourceMeta.Finalizers != wantJSONNull {
 		t.Errorf("Finalizers = %q, want %q", gotNull.KubernetesResourceMeta.Finalizers, wantJSONNull)
-	}
-	if gotNull.KubernetesResourceMeta.OwnerReferences != wantJSONNull {
-		t.Errorf("OwnerReferences = %q, want %q", gotNull.KubernetesResourceMeta.OwnerReferences, wantJSONNull)
 	}
 	for field, val := range map[string]string{
 		k8sKeyData:       gotNull.Data,

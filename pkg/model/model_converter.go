@@ -273,9 +273,12 @@ func ParseList(
 			meta.Finalizers = marshalField(finalizers)
 		}
 		// metadata.managedFields is intentionally NOT captured (see contract note).
-		if ownerReferences, ok := metaMap["ownerReferences"]; ok {
-			meta.OwnerReferences = marshalField(ownerReferences)
+		// Always set: an empty string means no owner, nil means ownership is not known.
+		owners := ""
+		if refs, ok := metaMap["ownerReferences"].([]interface{}); ok && len(refs) > 0 {
+			owners = marshalField(refs)
 		}
+		meta.OwnerReferences = &owners
 		result.KubernetesResourceMeta = meta
 		result.PatternResource = patternResource
 	}
