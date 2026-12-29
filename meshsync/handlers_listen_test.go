@@ -50,8 +50,147 @@ func TestHandleRequestNilMessage(t *testing.T) {
 	h.handleRequest(&broker.Message{}, nil)
 }
 
-func TestListenToRequestsStopsOnClosedChannel(t *testing.T) {
+type resubscribingRequestBroker struct {
+	broker.Handler
+	mu           sync.Mutex
+	subscribed   chan chan *broker.Message
+	unsubscribes atomic.Int32
+	published    chan *broker.Message
+}
+
+func (b *resubscribingRequestBroker) SubscribeWithChannel(
+	_ string,
+	_ string,
+	msgch chan *broker.Message,
+) error {
+	b.subscribed <- msgch
+	return nil
+}
+
+func (b *resubscribingRequestBroker) Unsubscribe(_ string) error {
+	b.unsubscribes.Add(1)
+	return nil
+}
+
+func (b *resubscribingRequestBroker) Publish(_ string, msg *broker.Message) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.published != nil {
+		b.published <- msg
+	}
+	return nil
+}
+
+func setRequestBackoff(t *testing.T, base, maxDelay time.Duration) {
+	t.Helper()
+	origBase := requestSubscribeBaseBackoff
+	origMax := requestSubscribeMaxBackoff
+	origHook := onRequestBackoffWait
+	requestSubscribeBaseBackoff = base
+	requestSubscribeMaxBackoff = maxDelay
+	t.Cleanup(func() {
+		requestSubscribeBaseBackoff = origBase
+		requestSubscribeMaxBackoff = origMax
+		onRequestBackoffWait = origHook
+	})
+}
+
+func awaitReqChan(t *testing.T, ch <-chan chan *broker.Message, stop channels.StopChannel, done <-chan struct{}, msg string) chan *broker.Message {
+	t.Helper()
+	select {
+	case reqCh := <-ch:
+		return reqCh
+	case <-time.After(2 * time.Second):
+		close(stop)
+		<-done
+		t.Fatal(msg)
+		return nil
+	}
+}
+
+func newResubscribingTestHandler(t *testing.T, b broker.Handler, stop channels.StopChannel) *Handler {
+	t.Helper()
+	cfg, err := configprovider.NewInMem(configprovider.Options{})
+	if err != nil {
+		t.Fatalf("NewInMem() error = %v", err)
+	}
+	if err := cfg.SetObject(config.ListenersKey, config.Listeners); err != nil {
+		t.Fatalf("SetObject(ListenersKey) error = %v", err)
+	}
+	return &Handler{
+		Config: cfg,
+		Log:    newTestLogger(t),
+		Broker: b,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: stop,
+		},
+	}
+}
+
+func TestListenToRequestsResubscribesOnClosedChannel(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	setRequestBackoff(t, 10*time.Millisecond, 30*time.Millisecond)
+
+	b := &resubscribingRequestBroker{
+		Handler:    channel.NewChannelBrokerHandler(),
+		subscribed: make(chan chan *broker.Message, 4),
+		published:  make(chan *broker.Message, 4),
+	}
+	poolStop := channels.NewStopChannel()
+	h := newResubscribingTestHandler(t, b, poolStop)
+
+	done := make(chan struct{})
+	go func() {
+		h.ListenToRequests()
+		close(done)
+	}()
+
+	firstCh := awaitReqChan(t, b.subscribed, poolStop, done, "ListenToRequests did not subscribe initially")
+
+	// Closing reqChan while stopCh is open must unsubscribe, back off, and
+	// re-subscribe rather than exiting permanently.
+	close(firstCh)
+	secondCh := awaitReqChan(t, b.subscribed, poolStop, done, "ListenToRequests did not re-subscribe after request channel closed")
+	if got := b.unsubscribes.Load(); got != 1 {
+		close(poolStop)
+		<-done
+		t.Fatalf("expected 1 unsubscribe before re-subscribe, got %d", got)
+	}
+
+	// Subsequent requests on the new channel must still be handled.
+	secondCh <- &broker.Message{
+		Request: &broker.RequestObject{Entity: meshsyncMetaEntity},
+	}
+	select {
+	case <-b.published:
+	case <-time.After(2 * time.Second):
+		close(poolStop)
+		<-done
+		t.Fatal("ListenToRequests did not handle request after re-subscribing")
+	}
+
+	close(poolStop)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("ListenToRequests did not exit after stop signal")
+	}
+	if got := b.unsubscribes.Load(); got != 2 {
+		t.Fatalf("expected 2 unsubscribes total after stop, got %d", got)
+	}
+}
+
+func TestListenToRequestsBackoffStopsOnStopSignal(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	setRequestBackoff(t, 5*time.Second, 10*time.Second)
+
+	enteredBackoff := make(chan struct{}, 1)
+	onRequestBackoffWait = func() {
+		select {
+		case enteredBackoff <- struct{}{}:
+		default:
+		}
+	}
 
 	cfg, err := configprovider.NewInMem(configprovider.Options{})
 	if err != nil {
@@ -61,10 +200,9 @@ func TestListenToRequestsStopsOnClosedChannel(t *testing.T) {
 		t.Fatalf("SetObject(ListenersKey) error = %v", err)
 	}
 
-	subscribed := make(chan chan *broker.Message, 1)
-	b := &requestChannelCaptureBroker{
+	b := &resubscribingRequestBroker{
 		Handler:    channel.NewChannelBrokerHandler(),
-		subscribed: subscribed,
+		subscribed: make(chan chan *broker.Message, 2),
 	}
 
 	poolStop := channels.NewStopChannel()
@@ -83,26 +221,80 @@ func TestListenToRequestsStopsOnClosedChannel(t *testing.T) {
 		close(done)
 	}()
 
-	var reqCh chan *broker.Message
+	firstCh := <-b.subscribed
+	close(firstCh)
+
 	select {
-	case reqCh = <-subscribed:
+	case <-enteredBackoff:
 	case <-time.After(2 * time.Second):
 		close(poolStop)
 		<-done
-		t.Fatal("ListenToRequests did not subscribe to request channel")
+		t.Fatal("ListenToRequests did not enter backoff after closed channel")
 	}
 
-	// Closing the request channel without closing the stop signal must cause
-	// ListenToRequests to exit cleanly rather than dereferencing nil or
-	// busy-looping on zero values.
-	close(reqCh)
-
+	close(poolStop)
 	select {
 	case <-done:
 	case <-time.After(2 * time.Second):
-		close(poolStop)
-		<-done
-		t.Fatal("ListenToRequests did not exit after request channel closed")
+		t.Fatal("ListenToRequests did not exit promptly when stopCh closed during backoff")
+	}
+}
+
+func TestListenToRequestsRepeatedImmediateClosesBackOff(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+	setRequestBackoff(t, 20*time.Millisecond, 80*time.Millisecond)
+
+	var backoffCalls atomic.Int32
+	onRequestBackoffWait = func() {
+		backoffCalls.Add(1)
+	}
+
+	cfg, err := configprovider.NewInMem(configprovider.Options{})
+	if err != nil {
+		t.Fatalf("NewInMem() error = %v", err)
+	}
+	if err := cfg.SetObject(config.ListenersKey, config.Listeners); err != nil {
+		t.Fatalf("SetObject(ListenersKey) error = %v", err)
+	}
+
+	b := &resubscribingRequestBroker{
+		Handler:    channel.NewChannelBrokerHandler(),
+		subscribed: make(chan chan *broker.Message, 8),
+	}
+
+	poolStop := channels.NewStopChannel()
+	h := &Handler{
+		Config: cfg,
+		Log:    newTestLogger(t),
+		Broker: b,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: poolStop,
+		},
+	}
+
+	done := make(chan struct{})
+	go func() {
+		h.ListenToRequests()
+		close(done)
+	}()
+
+	// Close three consecutive channels immediately; each must enter backoff.
+	for i := range 3 {
+		select {
+		case ch := <-b.subscribed:
+			close(ch)
+		case <-time.After(2 * time.Second):
+			close(poolStop)
+			<-done
+			t.Fatalf("timed out waiting for subscription %d", i+1)
+		}
+	}
+
+	close(poolStop)
+	<-done
+
+	if got := backoffCalls.Load(); got < 2 {
+		t.Fatalf("expected backoff between repeated immediate closes, got %d calls", got)
 	}
 }
 
