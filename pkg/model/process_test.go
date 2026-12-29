@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -273,6 +274,19 @@ func TestParseListServiceEdgeCases(t *testing.T) {
 				},
 			},
 			wantURLs: []string{"http://" + testClusterIP + ":80", "http://" + testClusterIP + ":8080"},
+		},
+		{
+			name: "multi-port service keeps the first occurrence of each TCP URL",
+			spec: map[string]interface{}{
+				k8sKeyType:      k8sServiceTypeClusterIP,
+				k8sKeyClusterIP: testClusterIP,
+				k8sKeyPorts: []interface{}{
+					map[string]interface{}{k8sKeyName: "primary", k8sKeyPort: int64(9090), k8sKeyProtocol: k8sKeyProtocolTCP},
+					map[string]interface{}{k8sKeyName: "metrics", k8sKeyPort: int64(8080), k8sKeyProtocol: k8sKeyProtocolTCP},
+					map[string]interface{}{k8sKeyName: "alias", k8sKeyPort: int64(9090), k8sKeyProtocol: k8sKeyProtocolTCP},
+				},
+			},
+			wantURLs: []string{"http://" + testClusterIP + ":9090", "http://" + testClusterIP + ":8080"},
 		},
 		{
 			name: "multi-port service skips trailing non-positive port",
@@ -565,6 +579,41 @@ func TestExtractServiceURLsMultiPortLoadBalancer(t *testing.T) {
 				t.Fatalf("extractServiceURLs = %v, want %v", urls, tc.want)
 			}
 		})
+	}
+}
+
+func TestRepeatedServicePortSharesLoadBalancerProbe(t *testing.T) {
+	var probes atomic.Int32
+	svc := &K8SService{
+		dialContext: func(context.Context, string, string) (net.Conn, error) {
+			probes.Add(1)
+			client, server := net.Pipe()
+			_ = server.Close()
+			return client, nil
+		},
+	}
+	urls := svc.extractServiceURLs(context.Background(), &v1.Service{
+		Spec: v1.ServiceSpec{
+			Type: v1.ServiceTypeLoadBalancer, ClusterIP: testClusterIP,
+			Ports: []v1.ServicePort{
+				{Name: "primary", Port: 8080},
+				{Name: "alias", Port: 8080, Protocol: v1.ProtocolTCP},
+				{Name: "https-web", Port: 8080},
+			},
+		},
+		Status: v1.ServiceStatus{LoadBalancer: v1.LoadBalancerStatus{
+			Ingress: []v1.LoadBalancerIngress{{Hostname: "shared.example.org"}},
+		}},
+	})
+	want := []string{
+		"http://shared.example.org:8080", "https://shared.example.org:8080",
+		"http://" + testClusterIP + ":8080", "https://" + testClusterIP + ":8080",
+	}
+	if !slices.Equal(urls, want) {
+		t.Errorf("got %v, want %v", urls, want)
+	}
+	if got := probes.Load(); got != 1 {
+		t.Errorf("got %d probes for one TCP endpoint, want 1", got)
 	}
 }
 

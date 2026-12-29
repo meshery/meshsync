@@ -67,7 +67,12 @@ func (s *K8SService) extractServiceURLs(ctx context.Context, svc *v1.Service) []
 	for _, port := range ports {
 		urls = s.appendValidatedURL(urls, intHost, port)
 	}
-	return urls
+	seen := make(map[string]bool, len(urls))
+	return slices.DeleteFunc(urls, func(u string) bool {
+		duplicate := seen[u]
+		seen[u] = true
+		return duplicate
+	})
 }
 
 // tcpServicePorts keeps the TCP ports in Service order. Kubernetes defaults an
@@ -86,19 +91,33 @@ func tcpServicePorts(ports []v1.ServicePort) []v1.ServicePort {
 // in port order. Ports are probed concurrently so that several unreachable
 // ports cost one probe timeout, not one each.
 func (s *K8SService) reachableURLs(ctx context.Context, host string, ports []v1.ServicePort) []string {
-	probed := make([]string, len(ports))
+	// Different schemes on the same port share one TCP reachability check.
+	probeIndex := make(map[int32]int, len(ports))
+	urls := make([]string, len(ports))
+	reachable := make([]bool, len(ports))
 	var wg sync.WaitGroup
 	for i, port := range ports {
+		validated, err := s.validateURL(host, port)
+		if err != nil {
+			continue
+		}
+		urls[i] = validated
+		if _, seen := probeIndex[port.Port]; seen {
+			continue
+		}
+		probeIndex[port.Port] = i
 		wg.Go(func() {
-			validated, err := s.validateURL(host, port)
-			if err == nil && s.isEndpointReachable(ctx, host, port.Port) {
-				probed[i] = validated
-			}
+			reachable[i] = s.isEndpointReachable(ctx, host, port.Port)
 		})
 	}
 	wg.Wait()
 
-	return slices.DeleteFunc(probed, func(u string) bool { return u == "" })
+	for i, port := range ports {
+		if probe, ok := probeIndex[port.Port]; !ok || !reachable[probe] {
+			urls[i] = ""
+		}
+	}
+	return slices.DeleteFunc(urls, func(u string) bool { return u == "" })
 }
 
 func loadBalancerHost(svc *v1.Service) (string, bool) {
