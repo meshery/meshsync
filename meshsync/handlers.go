@@ -230,8 +230,13 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 		return false
 	}
 	// Drain the previous discovery run's output queue now that its informers
-	// have been shut down, before starting a fresh discovery run and queue.
+	// have been shut down, then clear any resettable output cache (such as
+	// ContentDeduplicatorWriter) before starting a fresh discovery run so a
+	// resync republishes unchanged resources.
 	h.drainCurrentQueue()
+	if h.outputReset != nil {
+		h.outputReset()
+	}
 
 	h.lifecycleMu.Lock()
 	if h.stopped {

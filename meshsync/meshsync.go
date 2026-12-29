@@ -2,6 +2,7 @@ package meshsync
 
 import (
 	"context"
+	"reflect"
 	"sync"
 	"time"
 
@@ -51,6 +52,7 @@ type Handler struct {
 	// output.Writer (via discovery.WriterEmitFunc); the Kubernetes Discoverer
 	// replaces it with its own EmitFunc before Run starts.
 	emit             discovery.EmitFunc
+	outputReset      func()
 	outputFiltration internalconfig.OutputFiltrationContainer
 
 	// BlackList is the watch-list blacklist; the CRD watch skips the CRDs it names.
@@ -145,11 +147,17 @@ func New(
 	}
 	informer := GetDynamicInformer(config, dynamicKubeClient, listOptionsFunc)
 
+	var outputReset func()
+	if r, ok := ow.(output.ResettableWriter); ok && !isNilResettableWriter(r) {
+		outputReset = r.Reset
+	}
+
 	return &Handler{
 		Config:           config,
 		Log:              log,
 		Broker:           br,
 		emit:             discovery.WriterEmitFunc(ow),
+		outputReset:      outputReset,
 		informer:         informer,
 		kubeClient:       kubeClient,
 		clusterID:        clusterID,
@@ -177,6 +185,19 @@ func (h *Handler) SetEmitFunc(emit discovery.EmitFunc) {
 		return
 	}
 	h.emit = emit
+}
+
+func isNilResettableWriter(r output.ResettableWriter) bool {
+	if r == nil {
+		return true
+	}
+	rv := reflect.ValueOf(r)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
 }
 
 func GetDynamicInformer(config config.Handler, dynamicKubeClient dynamic.Interface, listOptionsFunc func(*v1.ListOptions)) dynamicinformer.DynamicSharedInformerFactory {
