@@ -192,8 +192,79 @@ func TestQueuingWriter_CoalescesRapidUpdates(t *testing.T) {
 
 	writes := downstream.snapshot()
 	require.Len(t, writes, 1)
-	assert.Equal(t, broker.Update, writes[0].evtype)
+	assert.Equal(t, broker.Add, writes[0].evtype)
 	assert.Equal(t, "3", writes[0].obj.KubernetesResourceMeta.ResourceVersion)
+}
+
+func TestQueuingWriter_SendsUpdateOnceAddIsSent(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{WorkerCount: 1, QueueSize: 10}, true)
+	cfg := testQueuePipelineConfig()
+
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "1"), broker.Add, cfg))
+	require.Eventually(t, func() bool { return len(downstream.snapshot()) == 1 }, 5*time.Second, 5*time.Millisecond)
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "2"), broker.Update, cfg))
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 2)
+	assert.Equal(t, broker.Add, writes[0].evtype)
+	assert.Equal(t, broker.Update, writes[1].evtype)
+}
+
+func TestQueuingWriter_RecreatedThenUpdatedIsSentAsAdd(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{WorkerCount: 1, QueueSize: 10}, false)
+	cfg := testQueuePipelineConfig()
+
+	// A StatefulSet pod comes back with the same name.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "1"), broker.Delete, cfg))
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "2"), broker.Add, cfg))
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "3"), broker.Update, cfg))
+
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 2)
+	assert.Equal(t, broker.Delete, writes[0].evtype)
+	assert.Equal(t, broker.Add, writes[1].evtype)
+	assert.Equal(t, "3", writes[1].obj.KubernetesResourceMeta.ResourceVersion)
+}
+
+func TestQueuingWriter_FailedAddThenUpdateIsSentAsAdd(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var calls atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	downstream := &fakeQueueDownstream{
+		writeFn: func(model.KubernetesResource, broker.EventType, config.PipelineConfig) error {
+			if calls.Add(1) == 1 {
+				close(started)
+				<-release
+				return errors.New("broker is down")
+			}
+			return nil
+		},
+	}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{WorkerCount: 1, QueueSize: 10}, true)
+	cfg := testQueuePipelineConfig()
+
+	// The update arrives while the add is being sent, and then the add fails.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "1"), broker.Add, cfg))
+	<-started
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "2"), broker.Update, cfg))
+	close(release)
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 1)
+	assert.Equal(t, broker.Add, writes[0].evtype)
+	assert.Equal(t, "2", writes[0].obj.KubernetesResourceMeta.ResourceVersion)
 }
 
 func TestQueuingWriter_DeleteAfterAddPublishesBothInOrder(t *testing.T) {
