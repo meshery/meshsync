@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -59,9 +60,7 @@ func (s *K8SService) extractServiceURLs(ctx context.Context, svc *v1.Service) []
 	ports := tcpServicePorts(svc.Spec.Ports)
 
 	urls := []string{}
-	if extHost, ok := loadBalancerHost(svc); ok {
-		urls = append(urls, s.reachableURLs(ctx, extHost, ports)...)
-	}
+	urls = append(urls, s.reachableLoadBalancerURLs(ctx, svc, ports)...)
 
 	intHost := internalServiceHost(svc)
 	for _, port := range ports {
@@ -120,23 +119,124 @@ func (s *K8SService) reachableURLs(ctx context.Context, host string, ports []v1.
 	return slices.DeleteFunc(urls, func(u string) bool { return u == "" })
 }
 
-func loadBalancerHost(svc *v1.Service) (string, bool) {
-	if svc == nil || len(svc.Status.LoadBalancer.Ingress) == 0 {
+func parseIPAddr(s string) (netip.Addr, bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(s))
+	if err != nil {
+		return netip.Addr{}, false
+	}
+	return addr.Unmap(), true
+}
+
+func matchesClusterIP(host string, hostAddr netip.Addr, hostIsIP bool, clusterIP string) bool {
+	trimmed := strings.TrimSpace(clusterIP)
+	if trimmed == "" || strings.EqualFold(trimmed, v1.ClusterIPNone) {
+		return false
+	}
+	if hostIsIP {
+		if ipAddr, ok := parseIPAddr(trimmed); ok {
+			return hostAddr == ipAddr
+		}
+	}
+	return strings.EqualFold(host, trimmed)
+}
+
+func isClusterIPEcho(host string, svc *v1.Service) bool {
+	hostAddr, hostIsIP := parseIPAddr(host)
+	if matchesClusterIP(host, hostAddr, hostIsIP, svc.Spec.ClusterIP) {
+		return true
+	}
+	for _, cip := range svc.Spec.ClusterIPs {
+		if matchesClusterIP(host, hostAddr, hostIsIP, cip) {
+			return true
+		}
+	}
+	return false
+}
+
+func validExternalHost(candidate string, svc *v1.Service) (string, bool) {
+	host := strings.TrimSpace(candidate)
+	if host == "" || strings.EqualFold(host, pendingIngressSentinel) || strings.EqualFold(host, v1.ClusterIPNone) {
 		return "", false
 	}
-	ing := svc.Status.LoadBalancer.Ingress[0]
-	ip := strings.TrimSpace(ing.IP)
-	if ip != "" {
-		if strings.EqualFold(ip, pendingIngressSentinel) || ip == strings.TrimSpace(svc.Spec.ClusterIP) {
-			return "", false
-		}
-		return ip, true
-	}
-	host := strings.TrimSpace(ing.Hostname)
-	if host == "" || strings.EqualFold(host, pendingIngressSentinel) {
+	if isClusterIPEcho(host, svc) {
 		return "", false
 	}
 	return host, true
+}
+
+func canonicalHostKey(host string) string {
+	if addr, ok := parseIPAddr(host); ok {
+		return addr.String()
+	}
+	return strings.ToLower(host)
+}
+
+func loadBalancerHosts(svc *v1.Service) []string {
+	if svc == nil {
+		return nil
+	}
+	var hosts []string
+	seen := make(map[string]struct{}, len(svc.Status.LoadBalancer.Ingress))
+	add := func(candidate string) {
+		host, ok := validExternalHost(candidate, svc)
+		if !ok {
+			return
+		}
+		key := canonicalHostKey(host)
+		if _, dup := seen[key]; dup {
+			return
+		}
+		seen[key] = struct{}{}
+		hosts = append(hosts, host)
+	}
+	for _, ing := range svc.Status.LoadBalancer.Ingress {
+		add(ing.IP)
+		add(ing.Hostname)
+	}
+	return hosts
+}
+
+func loadBalancerHost(svc *v1.Service) (string, bool) {
+	hosts := loadBalancerHosts(svc)
+	if len(hosts) == 0 {
+		return "", false
+	}
+	return hosts[0], true
+}
+
+func (s *K8SService) effectiveProbeTimeout() time.Duration {
+	if s != nil && s.probeTimeout > 0 {
+		return s.probeTimeout
+	}
+	return defaultServiceProbeTimeout
+}
+
+// reachableLoadBalancerURLs tries candidate ingress hosts in order under a
+// single shared probe timeout so invalid URLs or fast-failing unreachable
+// candidates (for example IPv6 on an IPv4-only node) fall through without
+// multiplying the probe budget.
+func (s *K8SService) reachableLoadBalancerURLs(ctx context.Context, svc *v1.Service, ports []v1.ServicePort) []string {
+	if len(ports) == 0 {
+		return nil
+	}
+	hosts := loadBalancerHosts(svc)
+	if len(hosts) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, s.effectiveProbeTimeout())
+	defer cancel()
+	for _, host := range hosts {
+		if probeCtx.Err() != nil {
+			break
+		}
+		if extURLs := s.reachableURLs(probeCtx, host, ports); len(extURLs) > 0 {
+			return extURLs
+		}
+	}
+	return nil
 }
 
 func internalServiceHost(svc *v1.Service) string {
@@ -144,8 +244,8 @@ func internalServiceHost(svc *v1.Service) string {
 		return ""
 	}
 	clusterIP := strings.TrimSpace(svc.Spec.ClusterIP)
-	if clusterIP == "" && svc.Spec.Type == v1.ServiceTypeExternalName {
-		return svc.Spec.ExternalName
+	if (clusterIP == "" || strings.EqualFold(clusterIP, v1.ClusterIPNone)) && svc.Spec.Type == v1.ServiceTypeExternalName {
+		return strings.TrimSpace(svc.Spec.ExternalName)
 	}
 	return clusterIP
 }
@@ -158,10 +258,7 @@ func (s *K8SService) isEndpointReachable(ctx context.Context, host string, port 
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	timeout := s.probeTimeout
-	if timeout <= 0 {
-		timeout = defaultServiceProbeTimeout
-	}
+	timeout := s.effectiveProbeTimeout()
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
