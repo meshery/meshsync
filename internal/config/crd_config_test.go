@@ -332,6 +332,30 @@ func TestWhiteListIncludesCustomCRDs(t *testing.T) {
 	}
 }
 
+// TestWhiteListReportsUnknownEvents verifies that mistyped event names are
+// reported and that the entry is still kept as written.
+func TestWhiteListReportsUnknownEvents(t *testing.T) {
+	var reported []string
+	prevReporter := unknownEventReporter
+	unknownEventReporter = func(resource, event string) {
+		reported = append(reported, resource+" "+event)
+	}
+	t.Cleanup(func() { unknownEventReporter = prevReporter })
+
+	cfg, err := PopulateConfigsFromMap(map[string]string{
+		testWhitelistKey: `[{"Resource":"pods.v1.","Events":["ADD","MODIFIED","deleted"]},{"Resource":"widgets.v1.example.com","Events":["ADDED","MODIFIED","DELETED"]},{"Resource":"services.v1."}]`,
+	})
+	if err != nil {
+		t.Fatalf("PopulateConfigsFromMap returned unexpected error: %v", err)
+	}
+
+	want := []string{"pods.v1. ADD", "pods.v1. deleted"}
+	if !reflect.DeepEqual(reported, want) {
+		t.Fatalf("reported events = %v, want %v", reported, want)
+	}
+	assertPipelineMatches(t, cfg.Pipelines[LocalResourceKey], testPodsPipeline, []string{"ADD", "MODIFIED", "deleted"})
+}
+
 // TestLocalMeshsyncConfigIncludesOperatorCRDs verifies GetMeshsyncCRDConfigsLocal
 // retains the Grafana and Prometheus CRDs listed in LocalMeshsyncConfig.
 func TestLocalMeshsyncConfigIncludesOperatorCRDs(t *testing.T) {
