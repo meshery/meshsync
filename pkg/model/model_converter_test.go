@@ -841,8 +841,9 @@ func TestParseList_PreservesMetadataLifecycleFields(t *testing.T) {
 
 func TestParseList_OwnerReferences(t *testing.T) {
 	const (
-		noOwner  = `"ownerReferences":""`
-		notKnown = `"ownerReferences":null`
+		ownerReferencesKey = "ownerReferences"
+		noOwner            = `"ownerReferences":""`
+		notKnown           = `"ownerReferences":null`
 	)
 	owners := func(s string) *string { return &s }
 	tests := []struct {
@@ -852,13 +853,13 @@ func TestParseList_OwnerReferences(t *testing.T) {
 		wantJSON string
 	}{
 		{"absent", map[string]interface{}{}, owners(""), noOwner},
-		{"null", map[string]interface{}{"ownerReferences": nil}, owners(""), noOwner},
-		{"empty list", map[string]interface{}{"ownerReferences": []interface{}{}}, owners(""), noOwner},
-		{"malformed string", map[string]interface{}{"ownerReferences": "rs"}, nil, notKnown},
-		{"malformed map", map[string]interface{}{"ownerReferences": map[string]interface{}{"uid": "rs-uid"}}, nil, notKnown},
+		{"null", map[string]interface{}{ownerReferencesKey: nil}, owners(""), noOwner},
+		{"empty list", map[string]interface{}{ownerReferencesKey: []interface{}{}}, owners(""), noOwner},
+		{"malformed string", map[string]interface{}{ownerReferencesKey: "rs"}, nil, notKnown},
+		{"malformed map", map[string]interface{}{ownerReferencesKey: map[string]interface{}{"uid": "rs-uid"}}, nil, notKnown},
 		{
 			"owned",
-			map[string]interface{}{"ownerReferences": []interface{}{
+			map[string]interface{}{ownerReferencesKey: []interface{}{
 				map[string]interface{}{k8sKeyKind: "ReplicaSet", "uid": "rs-uid", "controller": true},
 			}},
 			owners(`[{"controller":true,"kind":"ReplicaSet","uid":"rs-uid"}]`),
