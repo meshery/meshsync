@@ -141,8 +141,14 @@ func assertSnapshotStoreResults(t *testing.T, clusterID string, byKind map[strin
 	if gotCM.APIVersion != "v1" || gotCM.Spec != nil || gotCM.Data != "" {
 		t.Errorf("shallow ConfigMap snapshot must have v1 and no Spec/Data, got %+v", gotCM)
 	}
-	if len(gotCM.KubernetesResourceMeta.Annotations) != 1 || gotCM.KubernetesResourceMeta.Annotations[0].Key != "owner" {
-		t.Errorf("shallow ConfigMap snapshot annotations = %+v, want only owner", gotCM.KubernetesResourceMeta.Annotations)
+	assertOnlyAnnotation(t, gotCM, "owner")
+}
+
+func assertOnlyAnnotation(t *testing.T, res model.KubernetesResource, key string) {
+	t.Helper()
+	annotations := res.KubernetesResourceMeta.Annotations
+	if annotations == nil || len(*annotations) != 1 || (*annotations)[0].Key != key {
+		t.Errorf("%s annotations = %+v, want only %s", res.Kind, annotations, key)
 	}
 }
 
@@ -157,13 +163,13 @@ func makeReloadTestFactories() (dynamicinformer.DynamicSharedInformerFactory, me
 				"uid":             "uid-big-cm",
 				"resourceVersion": "1",
 			},
-			"data": map[string]interface{}{"config.yaml": "large-payload"},
+			k8sKeyData: map[string]interface{}{"config.yaml": "large-payload"},
 		},
 	}
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
 		runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{
-			{Version: "v1", Resource: "configmaps"}: "ConfigMapList",
+			{Version: "v1", Resource: queueTestResourceName}: "ConfigMapList",
 		},
 		fullCM,
 	)

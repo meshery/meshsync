@@ -79,6 +79,18 @@ func withoutTierConfig(crd *unstructured.Unstructured) *unstructured.Unstructure
 // whitelist and blacklist keys empty in watch-list.data) falls back cleanly to
 // GetMeshsyncCRDConfigsLocal instead of surfacing an error.
 func ParseMeshsyncCR(crd *unstructured.Unstructured) (*MeshsyncConfig, error) {
+	return parseMeshsyncCR(crd, false)
+}
+
+// ParseMeshsyncCRStrict behaves like ParseMeshsyncCR except that a malformed
+// tier-config returns an error instead of falling back to nil Discovery. Use it
+// on hot-reload so a typo in tier-config fails safe without wiping the active
+// tiered discovery config.
+func ParseMeshsyncCRStrict(crd *unstructured.Unstructured) (*MeshsyncConfig, error) {
+	return parseMeshsyncCR(crd, true)
+}
+
+func parseMeshsyncCR(crd *unstructured.Unstructured, strictTierConfig bool) (*MeshsyncConfig, error) {
 	if crd == nil {
 		return nil, ErrInitConfig(ErrNilMeshsyncCR())
 	}
@@ -92,15 +104,15 @@ func ParseMeshsyncCR(crd *unstructured.Unstructured) (*MeshsyncConfig, error) {
 		if err != nil {
 			return nil, err
 		}
-		if err := applyTierConfig(cfg, configMap.Data); err != nil {
+		if err := applyTierConfig(cfg, configMap.Data, strictTierConfig); err != nil {
 			return nil, err
 		}
 		return cfg, nil
 	}
 
-	// PopulateConfigs already returns ErrInitConfig-wrapped errors, so return it
-	// directly without double-wrapping.
-	return PopulateConfigs(configMap)
+	// populateConfigsFromMap already returns ErrInitConfig-wrapped errors, so
+	// return it directly without double-wrapping.
+	return populateConfigsFromMap(configMap.Data, strictTierConfig)
 }
 
 func extractWatchListConfigMap(crd *unstructured.Unstructured) (corev1.ConfigMap, bool, error) {
@@ -243,7 +255,9 @@ func whiteListMap(list []ResourceConfig) map[string]map[string]struct{} {
 		if _, exists := indexed[name]; exists {
 			continue
 		}
-		indexed[name] = stringSet(entry.Events, false)
+		// Normalize omitted/empty Events to DefaultEvents to match
+		// filterWhitelistedPipelines and appendCustomWhitelistedPipelines.
+		indexed[name] = stringSet(resolvePipelineEvents(entry.Events), false)
 	}
 	return indexed
 }
@@ -317,6 +331,23 @@ func defaultReportIgnoredDepthEntry(name, reason string) {
 		return
 	}
 	stdlog.Printf("WARN: meshsync-config logger unavailable (%v); ignoring shallow discovery depth for %q: %s", logErr, name, reason)
+}
+
+// UnknownEventWarnings returns a message for each whitelist event name that no
+// broker event will match. Callers log them when a watch-list takes effect.
+func UnknownEventWarnings(cfg *MeshsyncConfig) []string {
+	if cfg == nil {
+		return nil
+	}
+	var warnings []string
+	for _, entry := range cfg.WhiteList {
+		for _, event := range entry.Events {
+			if !slices.Contains(DefaultEvents, strings.TrimSpace(event)) {
+				warnings = append(warnings, fmt.Sprintf("whitelist resource %q lists unknown event %q, which never matches (expected one of %s)", entry.Resource, event, strings.Join(DefaultEvents, ", ")))
+			}
+		}
+	}
+	return warnings
 }
 
 // populateTierConfig parses the optional tier-config JSON key from the CR's
@@ -598,6 +629,10 @@ func PopulateConfigs(configMap corev1.ConfigMap) (*MeshsyncConfig, error) {
 }
 
 func PopulateConfigsFromMap(data map[string]string) (*MeshsyncConfig, error) {
+	return populateConfigsFromMap(data, false)
+}
+
+func populateConfigsFromMap(data map[string]string, strictTierConfig bool) (*MeshsyncConfig, error) {
 	meshsyncConfig := &MeshsyncConfig{}
 
 	// Populate whitelist and blacklist from input data
@@ -620,26 +655,31 @@ func PopulateConfigsFromMap(data map[string]string) (*MeshsyncConfig, error) {
 		populatePipelinesFromBlackList(meshsyncConfig)
 	}
 
-	if err := applyTierConfig(meshsyncConfig, data); err != nil {
+	if err := applyTierConfig(meshsyncConfig, data, strictTierConfig); err != nil {
 		return nil, err
 	}
 
 	return meshsyncConfig, nil
 }
 
-// applyTierConfig parses the optional tier-config key onto cfg. Malformed
-// tier-config (mode/infra/JSON) is reported loudly and stays non-fatal so it
-// never takes down legacy discovery. An invalid depth specification, or any
-// error in a tier-config that declares depth, is returned via ErrInitConfig
-// like any other invalid watch-list instead: dropping that tier-config would
-// silently revert its shallow kinds to full, so reloads keep the active config.
-// Startup has no active config to keep; see GetMeshsyncCRDConfigs.
-func applyTierConfig(cfg *MeshsyncConfig, data map[string]string) error {
+// applyTierConfig parses the optional tier-config key onto cfg. When strict is
+// true (hot-reload), any error is returned so callers keep the active config.
+//
+// When strict is false (startup), malformed tier-config (mode/infra/JSON) is
+// reported loudly and stays non-fatal so it never takes down legacy discovery.
+// An invalid depth specification, or any error in a tier-config that declares
+// depth, is returned via ErrInitConfig like any other invalid watch-list
+// instead: dropping that tier-config would silently revert its shallow kinds to
+// full. Startup has no active config to keep; see GetMeshsyncCRDConfigs.
+func applyTierConfig(cfg *MeshsyncConfig, data map[string]string, strict bool) error {
 	if cfg == nil {
 		return nil
 	}
 	tierCfg, tierErr := populateTierConfig(data)
 	if tierErr != nil {
+		if strict {
+			return tierErr
+		}
 		if errors.GetCode(tierErr) == ErrInvalidDiscoveryDepthCode {
 			return ErrInitConfig(tierErr)
 		}
@@ -833,7 +873,11 @@ func resolvePipelineEvents(events []string) []string {
 	if len(events) == 0 {
 		return slices.Clone(DefaultEvents)
 	}
-	return slices.Clone(events)
+	trimmed := make([]string, len(events))
+	for i, event := range events {
+		trimmed[i] = strings.TrimSpace(event)
+	}
+	return trimmed
 }
 
 func assignFilteredPipelines(cfg *MeshsyncConfig, globalPipelines, localPipelines PipelineConfigs) {

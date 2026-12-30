@@ -203,14 +203,14 @@ func assertMixedShallowResources(t *testing.T, clusterID string, emitted map[str
 	t.Helper()
 	gotCM := emitted["ConfigMap/app-config"]
 	assertShallowResource(t, gotCM, base64.StdEncoding.EncodeToString([]byte(clusterID+".ConfigMap.v1.default.app-config")))
-	if len(gotCM.KubernetesResourceMeta.Annotations) != 1 || gotCM.KubernetesResourceMeta.Annotations[0].Key != "team" {
-		t.Errorf("shallow ConfigMap annotations = %+v, want only team", gotCM.KubernetesResourceMeta.Annotations)
+	if annotations := gotCM.KubernetesResourceMeta.Annotations; annotations == nil || len(*annotations) != 1 || (*annotations)[0].Key != "team" {
+		t.Errorf("shallow ConfigMap annotations = %+v, want only team", annotations)
 	}
 
 	gotSecret := emitted["Secret/db-secret"]
 	assertShallowResource(t, gotSecret, base64.StdEncoding.EncodeToString([]byte(clusterID+".Secret.v1.default.db-secret")))
-	if len(gotSecret.KubernetesResourceMeta.Annotations) != 0 {
-		t.Errorf("shallow Secret must drop last-applied-configuration, got %+v", gotSecret.KubernetesResourceMeta.Annotations)
+	if annotations := gotSecret.KubernetesResourceMeta.Annotations; annotations != nil && len(*annotations) != 0 {
+		t.Errorf("shallow Secret must drop last-applied-configuration, got %+v", *annotations)
 	}
 }
 
@@ -473,12 +473,12 @@ func runSnapshotPipelineTest(
 // rather than complete.
 func TestPipeline_UnregistrableShallowKindDoesNotStopOtherKinds(t *testing.T) {
 	const widgets = testWidgetsResource + ".v1." + testPipelineGroup
-	lookup := func(_ context.Context, gv schema.GroupVersion) (map[string]bool, error) {
+	lookup := func(_ context.Context, gv schema.GroupVersion) (map[string]string, error) {
 		switch gv {
 		case schema.GroupVersion{Version: "v1"}:
-			return map[string]bool{testConfigMapsResource: true}, nil
+			return map[string]string{testConfigMapsResource: "ConfigMap"}, nil
 		case schema.GroupVersion{Group: testPipelineGroup, Version: "v1"}:
-			return map[string]bool{testWidgetsResource: true}, nil
+			return map[string]string{testWidgetsResource: "Widget"}, nil
 		}
 		return nil, nil
 	}
@@ -499,9 +499,9 @@ func TestPipeline_UnregistrableShallowKindDoesNotStopOtherKinds(t *testing.T) {
 }
 
 func TestPipeline_OneShotSnapshotWithShallowInformer(t *testing.T) {
-	lookup := func(_ context.Context, gv schema.GroupVersion) (map[string]bool, error) {
+	lookup := func(_ context.Context, gv schema.GroupVersion) (map[string]string, error) {
 		if gv.Group == "" && gv.Version == "v1" {
-			return map[string]bool{testConfigMapsResource: true}, nil
+			return map[string]string{testConfigMapsResource: "ConfigMap"}, nil
 		}
 		return nil, nil
 	}

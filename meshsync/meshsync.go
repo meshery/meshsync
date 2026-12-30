@@ -2,6 +2,7 @@ package meshsync
 
 import (
 	"context"
+	"reflect"
 	"sync"
 	"time"
 
@@ -44,6 +45,8 @@ type Handler struct {
 	sessionsWg            sync.WaitGroup
 	snapshotOnce          sync.Once
 	snapshotSem           chan struct{}
+	inventoryMu           sync.Mutex
+	cancelInventory       context.CancelFunc // ends the last requested round of inventories
 	streamChannelPoolOnce sync.Once
 	poolTickerInterval    time.Duration
 	stores                map[string]cache.Store
@@ -53,6 +56,7 @@ type Handler struct {
 	// output.Writer (via discovery.WriterEmitFunc); the Kubernetes Discoverer
 	// replaces it with its own EmitFunc before Run starts.
 	emit             discovery.EmitFunc
+	outputReset      func()
 	outputFiltration internalconfig.OutputFiltrationContainer
 
 	// BlackList is the watch-list blacklist; the CRD watch skips the CRDs it names.
@@ -88,13 +92,19 @@ type Handler struct {
 	Snapshot *pipeline.Snapshot
 
 	// Tier-3 conditional pipeline tracking (guarded by tier3Mu)
-	tier3Mu        sync.Mutex
-	tier3Managers  map[string]*tier3Pipeline
-	tier3Delegated map[string]infra.DetectedInfra
-	tier3Wg        sync.WaitGroup
+	tier3Mu                   sync.Mutex
+	tier3Managers             map[string]*tier3Pipeline
+	tier3Delegated            map[string]infra.DetectedInfra
+	tier3DelegatedDesired     map[string]infra.DetectedInfra
+	tier3DelegatedRetryCancel chan struct{}
+	tier3DelegatedPublishMu   sync.Mutex
+	tier3DelegatedRetryWg     sync.WaitGroup
+	tier3Wg                   sync.WaitGroup
 	// Optional test/extension hooks; nil uses defaults in tier3.go.
-	tier3Signatures []infra.InfraSignature
-	tier3Starter    func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})
+	tier3Signatures         []infra.InfraSignature
+	tier3Starter            func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})
+	delegatedRetryBaseDelay time.Duration
+	delegatedRetryMaxDelay  time.Duration
 
 	// extraStop is the optional stop signal set by SetStopChannel; stopCh is
 	// the resolved signal every loop selects on, built once by stopSignal.
@@ -140,27 +150,24 @@ func New(
 	kindResolver := pipeline.DefaultKindResolver()
 	if kubeClient != nil {
 		dynamicKubeClient = kubeClient.DynamicKubeClient
-		metadataClient, metaErr := newMetadataClient(&kubeClient.RestConfig)
-		if metaErr != nil {
-			// Not fatal: full-depth kinds still work. Shallow kinds are skipped
-			// until a resync recreates the informer factories.
-			if log != nil {
-				log.Warn(ErrNewInformer(metaErr))
-			}
-		} else {
-			metadataInformer = GetMetadataInformer(config, metadataClient, listOptionsFunc)
-		}
+		metadataInformer = startupMetadataInformer(config, kubeClient, log, listOptionsFunc)
 		if kubeClient.KubeClient != nil {
 			kindResolver = pipeline.NewDiscoveryKindResolver(kubeClient.KubeClient.Discovery().RESTClient())
 		}
 	}
 	informer := GetDynamicInformer(config, dynamicKubeClient, listOptionsFunc)
 
+	var outputReset func()
+	if r, ok := ow.(output.ResettableWriter); ok && !isNilResettableWriter(r) {
+		outputReset = r.Reset
+	}
+
 	return &Handler{
 		Config:           config,
 		Log:              log,
 		Broker:           br,
 		emit:             discovery.WriterEmitFunc(ow),
+		outputReset:      outputReset,
 		informer:         informer,
 		metadataInformer: metadataInformer,
 		kindResolver:     kindResolver,
@@ -192,8 +199,40 @@ func (h *Handler) SetEmitFunc(emit discovery.EmitFunc) {
 	h.emit = emit
 }
 
+func isNilResettableWriter(r output.ResettableWriter) bool {
+	if r == nil {
+		return true
+	}
+	rv := reflect.ValueOf(r)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
+}
+
 func GetDynamicInformer(config config.Handler, dynamicKubeClient dynamic.Interface, listOptionsFunc func(*v1.ListOptions)) dynamicinformer.DynamicSharedInformerFactory {
 	return dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynamicKubeClient, 0, v1.NamespaceAll, listOptionsFunc)
+}
+
+// startupMetadataInformer builds the metadata-only informer factory for New. A
+// client failure is not fatal and returns nil: full-depth kinds still work, and
+// shallow kinds are skipped until a resync recreates the informer factories.
+func startupMetadataInformer(
+	config config.Handler,
+	kubeClient *mesherykube.Client,
+	log logger.Handler,
+	listOptionsFunc func(*v1.ListOptions),
+) metadatainformer.SharedInformerFactory {
+	metadataClient, err := newMetadataClient(&kubeClient.RestConfig)
+	if err != nil {
+		if log != nil {
+			log.Warn(ErrNewInformer(err))
+		}
+		return nil
+	}
+	return GetMetadataInformer(config, metadataClient, listOptionsFunc)
 }
 
 // newMetadataClient creates the client behind the metadata-only informers of

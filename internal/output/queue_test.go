@@ -1,17 +1,23 @@
 package output
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/meshery/meshkit/broker"
+	meshkitnats "github.com/meshery/meshkit/broker/nats"
 	meshkiterrors "github.com/meshery/meshkit/errors"
+	"github.com/meshery/meshkit/logger"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
+	natsgo "github.com/nats-io/nats.go"
+	"github.com/sirupsen/logrus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -186,8 +192,106 @@ func TestQueuingWriter_CoalescesRapidUpdates(t *testing.T) {
 
 	writes := downstream.snapshot()
 	require.Len(t, writes, 1)
-	assert.Equal(t, broker.Update, writes[0].evtype)
+	assert.Equal(t, broker.Add, writes[0].evtype)
 	assert.Equal(t, "3", writes[0].obj.KubernetesResourceMeta.ResourceVersion)
+}
+
+func TestQueuingWriter_SendsUpdateOnceAddIsSent(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{WorkerCount: 1, QueueSize: 10}, true)
+	cfg := testQueuePipelineConfig()
+
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "1"), broker.Add, cfg))
+	require.Eventually(t, func() bool { return len(downstream.snapshot()) == 1 }, 5*time.Second, 5*time.Millisecond)
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "2"), broker.Update, cfg))
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 2)
+	assert.Equal(t, broker.Add, writes[0].evtype)
+	assert.Equal(t, broker.Update, writes[1].evtype)
+}
+
+func TestQueuingWriter_RecreatedThenUpdatedIsSentAsAdd(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{WorkerCount: 1, QueueSize: 10}, false)
+	cfg := testQueuePipelineConfig()
+
+	// A StatefulSet pod comes back with the same name.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "1"), broker.Delete, cfg))
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "2"), broker.Add, cfg))
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "3"), broker.Update, cfg))
+
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 2)
+	assert.Equal(t, broker.Delete, writes[0].evtype)
+	assert.Equal(t, broker.Add, writes[1].evtype)
+	assert.Equal(t, "3", writes[1].obj.KubernetesResourceMeta.ResourceVersion)
+}
+
+func TestQueuingWriter_FailedAddThenUpdateIsSentAsAdd(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var calls atomic.Int32
+	started, release := make(chan struct{}), make(chan struct{})
+	downstream := &fakeQueueDownstream{
+		writeFn: func(model.KubernetesResource, broker.EventType, config.PipelineConfig) error {
+			if calls.Add(1) == 1 {
+				close(started)
+				<-release
+				return errors.New("broker is down")
+			}
+			return nil
+		},
+	}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{WorkerCount: 1, QueueSize: 10}, true)
+	cfg := testQueuePipelineConfig()
+
+	// The update arrives while the add is being sent, and then the add fails.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "1"), broker.Add, cfg))
+	<-started
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "2"), broker.Update, cfg))
+	close(release)
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 1)
+	assert.Equal(t, broker.Add, writes[0].evtype)
+	assert.Equal(t, "2", writes[0].obj.KubernetesResourceMeta.ResourceVersion)
+}
+
+func TestQueuingWriter_MergedAddIsStillAddAfterFailure(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var tried []broker.EventType
+	downstream := &fakeQueueDownstream{
+		writeFn: func(_ model.KubernetesResource, evtype broker.EventType, _ config.PipelineConfig) error {
+			tried = append(tried, evtype)
+			if len(tried) == 1 {
+				return errors.New("broker is down")
+			}
+			return nil
+		},
+	}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{WorkerCount: 1, QueueSize: 10, RateLimiter: fastRateLimiter()}, false)
+	cfg := testQueuePipelineConfig()
+
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "1"), broker.Add, cfg))
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "2"), broker.Update, cfg))
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	assert.Equal(t, []broker.EventType{broker.Add, broker.Add}, tried)
+	writes := downstream.snapshot()
+	require.Len(t, writes, 1)
+	assert.Equal(t, "2", writes[0].obj.KubernetesResourceMeta.ResourceVersion)
 }
 
 func TestQueuingWriter_DeleteAfterAddPublishesBothInOrder(t *testing.T) {
@@ -277,6 +381,138 @@ func TestQueuingWriter_OverflowDropsAddButPreservesDelete(t *testing.T) {
 	assert.Equal(t, "2", seen["p1"].obj.KubernetesResourceMeta.ResourceVersion)
 	assert.Equal(t, broker.Add, seen["p2"].evtype)
 	assert.Equal(t, broker.Delete, seen["p4-deleted"].evtype)
+}
+
+func TestQueuingWriter_UpdateAfterCapacityDroppedAddIsSentAsAdd(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	metrics := newRecordingQueueMetrics()
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount: 1,
+		QueueSize:   2,
+		Metrics:     metrics,
+	}, false)
+	cfg := testQueuePipelineConfig()
+
+	first := queueTestResource("v1", testQueueKindPod, "default", "p1", "1")
+	require.NoError(t, qw.Write(first, broker.Add, cfg))
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p2", "1"), broker.Add, cfg))
+
+	// A new key's Add at capacity is dropped, so Meshery never receives it.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "1"), broker.Add, cfg))
+	require.Equal(t, 1, metrics.dropCount(DropReasonQueueFull))
+
+	// Free a slot as a worker would, then update the dropped key.
+	key := queuedKeyFor(first)
+	ev, isDelete, stopped := qw.popNextEvent(key)
+	require.False(t, stopped)
+	require.False(t, isDelete)
+	require.NotNil(t, ev)
+	require.False(t, qw.finishSucceededEvent(key))
+
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "2"), broker.Update, cfg))
+	qw.startWorkers()
+	require.Eventually(t, func() bool {
+		qw.mu.Lock()
+		defer qw.mu.Unlock()
+		return len(downstream.snapshot()) == 2 && len(qw.capacityDrops) == 0
+	}, 2*time.Second, time.Millisecond)
+
+	// Once the promoted Add is sent, later updates stay updates.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "3"), broker.Update, cfg))
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 3)
+	var p3 []recordedWrite
+	for _, wr := range writes {
+		if wr.obj.KubernetesResourceMeta.Name == "p3" {
+			p3 = append(p3, wr)
+		}
+	}
+	require.Len(t, p3, 2)
+	assert.Equal(t, broker.Add, p3[0].evtype)
+	assert.Equal(t, "2", p3[0].obj.KubernetesResourceMeta.ResourceVersion)
+	assert.Equal(t, broker.Update, p3[1].evtype)
+	assert.Equal(t, "3", p3[1].obj.KubernetesResourceMeta.ResourceVersion)
+}
+
+func TestQueuingWriter_InFlightDeletePreservesNewerDroppedAdd(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	metrics := newRecordingQueueMetrics()
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount: 1,
+		QueueSize:   1,
+		Metrics:     metrics,
+	}, false)
+	defer qw.Shutdown(false)
+	cfg := testQueuePipelineConfig()
+	pod := queueTestResource("v1", testQueueKindPod, "default", "web-0", "1")
+	other := queueTestResource("v1", testQueueKindPod, "default", "other", "1")
+
+	// Recreate the pod while the previous incarnation's Delete is being sent.
+	downstream.writeFn = func(_ model.KubernetesResource, event broker.EventType, _ config.PipelineConfig) error {
+		if event == broker.Delete {
+			require.NoError(t, qw.Write(other, broker.Add, cfg))
+			require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "2"), broker.Add, cfg))
+		}
+		return nil
+	}
+	require.NoError(t, qw.Write(pod, broker.Delete, cfg))
+	require.True(t, qw.processNextItem())
+	require.Equal(t, 1, metrics.dropCount(DropReasonQueueFull))
+	require.True(t, qw.processNextItem()) // Free the slot occupied by other.
+
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "3"), broker.Update, cfg))
+	require.True(t, qw.processNextItem())
+	writes := downstream.snapshot()
+	require.Len(t, writes, 3)
+	assert.Equal(t, broker.Add, writes[2].evtype)
+	assert.Equal(t, "3", writes[2].obj.KubernetesResourceMeta.ResourceVersion)
+}
+
+func TestQueuingWriter_DeleteAfterCapacityDroppedAddStaysDelete(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	metrics := newRecordingQueueMetrics()
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount: 1,
+		QueueSize:   2,
+		Metrics:     metrics,
+	}, false)
+	cfg := testQueuePipelineConfig()
+
+	first := queueTestResource("v1", testQueueKindPod, "default", "p1", "1")
+	require.NoError(t, qw.Write(first, broker.Add, cfg))
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p2", "1"), broker.Add, cfg))
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "1"), broker.Add, cfg))
+	require.Equal(t, 1, metrics.dropCount(DropReasonQueueFull))
+
+	key := queuedKeyFor(first)
+	ev, isDelete, stopped := qw.popNextEvent(key)
+	require.False(t, stopped)
+	require.False(t, isDelete)
+	require.NotNil(t, ev)
+	require.False(t, qw.finishSucceededEvent(key))
+
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "2"), broker.Delete, cfg))
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 2)
+	var p3 *recordedWrite
+	for i := range writes {
+		if writes[i].obj.KubernetesResourceMeta.Name == "p3" {
+			p3 = &writes[i]
+		}
+	}
+	require.NotNil(t, p3)
+	assert.Equal(t, broker.Delete, p3.evtype)
+	assert.Equal(t, "2", p3.obj.KubernetesResourceMeta.ResourceVersion)
 }
 
 func TestQueuingWriter_RetryPreservesPayloadOnFailure(t *testing.T) {
@@ -453,11 +689,11 @@ func TestQueuingWriter_PreservesMultipleDeletesInSequenceOrder(t *testing.T) {
 	cfg := testQueuePipelineConfig()
 
 	oldDel := queueTestResource("v1", testQueueKindPod, "default", "churn", "1")
-	oldDel.KubernetesResourceMeta.UID = "uid-old"
+	oldDel.KubernetesResourceMeta.Uid = "uid-old"
 	newAdd := queueTestResource("v1", testQueueKindPod, "default", "churn", "2")
-	newAdd.KubernetesResourceMeta.UID = "uid-new"
+	newAdd.KubernetesResourceMeta.Uid = "uid-new"
 	newDel := queueTestResource("v1", testQueueKindPod, "default", "churn", "3")
-	newDel.KubernetesResourceMeta.UID = "uid-new"
+	newDel.KubernetesResourceMeta.Uid = "uid-new"
 
 	require.NoError(t, qw.Write(oldDel, broker.Delete, cfg))
 	require.NoError(t, qw.Write(newAdd, broker.Add, cfg))
@@ -469,11 +705,11 @@ func TestQueuingWriter_PreservesMultipleDeletesInSequenceOrder(t *testing.T) {
 	writes := downstream.snapshot()
 	require.Len(t, writes, 3)
 	assert.Equal(t, broker.Delete, writes[0].evtype)
-	assert.Equal(t, "uid-old", writes[0].obj.KubernetesResourceMeta.UID)
+	assert.Equal(t, "uid-old", writes[0].obj.KubernetesResourceMeta.Uid)
 	assert.Equal(t, broker.Add, writes[1].evtype)
-	assert.Equal(t, "uid-new", writes[1].obj.KubernetesResourceMeta.UID)
+	assert.Equal(t, "uid-new", writes[1].obj.KubernetesResourceMeta.Uid)
 	assert.Equal(t, broker.Delete, writes[2].evtype)
-	assert.Equal(t, "uid-new", writes[2].obj.KubernetesResourceMeta.UID)
+	assert.Equal(t, "uid-new", writes[2].obj.KubernetesResourceMeta.Uid)
 
 	// A failed earlier Delete must be restored ahead of a newer Delete queued while it was in flight.
 	firstStarted := make(chan struct{})
@@ -481,7 +717,7 @@ func TestQueuingWriter_PreservesMultipleDeletesInSequenceOrder(t *testing.T) {
 	var firstFailed atomic.Bool
 	downstream2 := &fakeQueueDownstream{
 		writeFn: func(obj model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
-			if obj.KubernetesResourceMeta.UID == "uid-old" && firstFailed.CompareAndSwap(false, true) {
+			if obj.KubernetesResourceMeta.Uid == "uid-old" && firstFailed.CompareAndSwap(false, true) {
 				close(firstStarted)
 				<-releaseFirst
 				return errors.New("transient error")
@@ -503,8 +739,8 @@ func TestQueuingWriter_PreservesMultipleDeletesInSequenceOrder(t *testing.T) {
 
 	writes2 := downstream2.snapshot()
 	require.Len(t, writes2, 2)
-	assert.Equal(t, "uid-old", writes2[0].obj.KubernetesResourceMeta.UID)
-	assert.Equal(t, "uid-new", writes2[1].obj.KubernetesResourceMeta.UID)
+	assert.Equal(t, "uid-old", writes2[0].obj.KubernetesResourceMeta.Uid)
+	assert.Equal(t, "uid-new", writes2[1].obj.KubernetesResourceMeta.Uid)
 }
 
 func TestQueuingWriter_DrainRetriesFailedEventDuringShutdown(t *testing.T) {
@@ -699,7 +935,7 @@ func TestQueuingWriter_RetryBackoffRespectedWhenSecondDeleteArrivesInFlight(t *t
 
 	downstream := &fakeQueueDownstream{
 		writeFn: func(obj model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
-			if obj.KubernetesResourceMeta.UID == "uid-backoff-1" {
+			if obj.KubernetesResourceMeta.Uid == "uid-backoff-1" {
 				mu.Lock()
 				d1Attempts++
 				attempt := d1Attempts
@@ -729,9 +965,9 @@ func TestQueuingWriter_RetryBackoffRespectedWhenSecondDeleteArrivesInFlight(t *t
 	cfg := testQueuePipelineConfig()
 
 	d1 := queueTestResource("v1", testQueueKindPod, "default", "backoff-pod", "1")
-	d1.KubernetesResourceMeta.UID = "uid-backoff-1"
+	d1.KubernetesResourceMeta.Uid = "uid-backoff-1"
 	d2 := queueTestResource("v1", testQueueKindPod, "default", "backoff-pod", "2")
-	d2.KubernetesResourceMeta.UID = "uid-backoff-2"
+	d2.KubernetesResourceMeta.Uid = "uid-backoff-2"
 
 	// Enqueue D2 while D1 is in flight (marking the key dirty), then fail D1: retry must still honor backoff.
 	require.NoError(t, qw.Write(d1, broker.Delete, cfg))
@@ -749,8 +985,8 @@ func TestQueuingWriter_RetryBackoffRespectedWhenSecondDeleteArrivesInFlight(t *t
 
 	writes := downstream.snapshot()
 	require.Len(t, writes, 2)
-	assert.Equal(t, "uid-backoff-1", writes[0].obj.KubernetesResourceMeta.UID)
-	assert.Equal(t, "uid-backoff-2", writes[1].obj.KubernetesResourceMeta.UID)
+	assert.Equal(t, "uid-backoff-1", writes[0].obj.KubernetesResourceMeta.Uid)
+	assert.Equal(t, "uid-backoff-2", writes[1].obj.KubernetesResourceMeta.Uid)
 }
 
 func TestQueuingWriter_SecondDeleteWaiterWakesWhenFirstCreatesKey(t *testing.T) {
@@ -785,9 +1021,9 @@ func TestQueuingWriter_SecondDeleteWaiterWakesWhenFirstCreatesKey(t *testing.T) 
 	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "blocker", "1"), broker.Add, cfg))
 
 	d1 := queueTestResource("v1", testQueueKindPod, "default", "shared-del", "1")
-	d1.KubernetesResourceMeta.UID = "uid-shared-1"
+	d1.KubernetesResourceMeta.Uid = "uid-shared-1"
 	d2 := queueTestResource("v1", testQueueKindPod, "default", "shared-del", "2")
-	d2.KubernetesResourceMeta.UID = "uid-shared-2"
+	d2.KubernetesResourceMeta.Uid = "uid-shared-2"
 
 	// Register waiter 1, then waiter 2, then trigger ONLY waiter 1's timeout.
 	errCh1 := make(chan error, 1)
@@ -908,4 +1144,278 @@ func TestQueuingWriter_FailedAddDoesNotBlockDeleteAcceptedDuringBackoff(t *testi
 	assert.Equal(t, broker.Delete, writes[0].evtype)
 	assert.Equal(t, "backoff-doomed", writes[0].obj.KubernetesResourceMeta.Name)
 	assert.Equal(t, "2", writes[0].obj.KubernetesResourceMeta.ResourceVersion)
+}
+
+func TestQueuingWriter_DropsTooLargeUpsert(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var tries atomic.Int64
+	downstream := &fakeQueueDownstream{
+		writeFn: func(obj model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
+			if obj.KubernetesResourceMeta.ResourceVersion == "1" {
+				tries.Add(1)
+				return meshkitnats.ErrPublish(natsgo.ErrMaxPayload)
+			}
+			return nil
+		},
+	}
+	var logs bytes.Buffer
+	log, err := logger.New("test", logger.Options{Output: &logs})
+	require.NoError(t, err)
+	log.SetLevel(logrus.WarnLevel)
+	metrics := newRecordingQueueMetrics()
+	qw := newQueuingWriter(downstream, log, QueueConfig{
+		WorkerCount: 1, Metrics: metrics, RateLimiter: fastRateLimiter(), DrainTimeout: 200 * time.Millisecond,
+	}, false)
+	cfg := testQueuePipelineConfig()
+
+	// The big Add is dropped, and the Delete behind it still goes out.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "big", "1"), broker.Add, cfg))
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "big", "2"), broker.Delete, cfg))
+	// Nothing is queued behind this one, so only the drop itself can end the retries.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "", "big-alone", "1"), broker.Update, cfg))
+
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	assert.Equal(t, int64(2), tries.Load(), "each big message is tried once")
+	assert.Equal(t, 2, metrics.dropCount(DropReasonTooLarge))
+	assert.Empty(t, qw.pending)
+	assert.Equal(t, 1, strings.Count(logs.String(), "for default/big (Pod) is over"))
+	assert.Equal(t, 1, strings.Count(logs.String(), "for big-alone (Pod) is over"))
+	writes := downstream.snapshot()
+	require.Len(t, writes, 1)
+	assert.Equal(t, broker.Delete, writes[0].evtype)
+}
+
+func TestQueuingWriter_UpdateAfterTooLargeAddIsSentAsAdd(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		inFlight bool
+	}{
+		{name: "update arrives while the add is being sent", inFlight: true},
+		{name: "update arrives after the add was dropped"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer goleak.VerifyNone(t)
+
+			started, release := make(chan struct{}), make(chan struct{})
+			downstream := &fakeQueueDownstream{
+				writeFn: func(obj model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
+					if obj.KubernetesResourceMeta.ResourceVersion == "1" {
+						close(started)
+						<-release
+						return meshkitnats.ErrPublish(natsgo.ErrMaxPayload)
+					}
+					return nil
+				},
+			}
+			metrics := newRecordingQueueMetrics()
+			qw := newQueuingWriter(downstream, nil, QueueConfig{WorkerCount: 1, QueueSize: 10, Metrics: metrics}, true)
+			cfg := testQueuePipelineConfig()
+			write := func(rv string, evtype broker.EventType) {
+				require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "big", rv), evtype, cfg))
+			}
+			waitUntil := func(done func() bool) {
+				require.Eventually(t, func() bool {
+					qw.mu.Lock()
+					defer qw.mu.Unlock()
+					return qw.inFlight == 0 && done()
+				}, 2*time.Second, time.Millisecond)
+			}
+
+			write("1", broker.Add)
+			<-started
+			if tc.inFlight {
+				write("2", broker.Update)
+				close(release)
+			} else {
+				close(release)
+				waitUntil(func() bool { return len(qw.bigDrops) == 1 })
+				write("2", broker.Update)
+			}
+			waitUntil(func() bool { return len(downstream.snapshot()) == 1 })
+
+			// Meshery has it now, so the next one is a normal update.
+			write("3", broker.Update)
+			qw.Shutdown(true)
+
+			writes := downstream.snapshot()
+			require.Len(t, writes, 2)
+			assert.Equal(t, broker.Add, writes[0].evtype)
+			assert.Equal(t, "2", writes[0].obj.KubernetesResourceMeta.ResourceVersion)
+			assert.Equal(t, broker.Update, writes[1].evtype)
+			assert.Equal(t, 1, metrics.dropCount(DropReasonTooLarge))
+		})
+	}
+}
+
+// A too large delete is sent again with only the fields that identify the resource.
+func TestQueuingWriter_ShrinksTooLargeDelete(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	small := queueTestResource("v1", "ConfigMap", "default", "dashboard", "7")
+	small.ID = "id"
+	small.ClusterID = "cluster-id"
+	small.KubernetesResourceMeta.ID = small.ID
+	small.KubernetesResourceMeta.Uid = "uid"
+	small.KubernetesResourceMeta.ClusterID = small.ClusterID
+
+	const filler = "filler"
+	big := small
+	meta := *small.KubernetesResourceMeta
+	big.KubernetesResourceMeta = &meta
+	big.Data = filler
+	big.AdditionalFields = filler
+	big.Spec = &model.KubernetesResourceSpec{Attribute: filler}
+	big.Status = &model.KubernetesResourceStatus{Attribute: filler}
+	meta.ManagedFields = filler
+	labels := []*model.KubernetesKeyValue{{Key: "app", Value: filler}}
+	annotations := []*model.KubernetesKeyValue{{Key: "note", Value: filler}}
+	meta.Labels = &labels
+	meta.Annotations = &annotations
+
+	// The first small send fails too, to check that the retry stays small.
+	var bigTries, smallTries atomic.Int64
+	downstream := &fakeQueueDownstream{
+		writeFn: func(obj model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
+			if obj.Data != "" {
+				bigTries.Add(1)
+				return meshkitnats.ErrPublish(natsgo.ErrMaxPayload)
+			}
+			if smallTries.Add(1) == 1 {
+				return meshkitnats.ErrPublish(natsgo.ErrConnectionClosed)
+			}
+			return nil
+		},
+	}
+	metrics := newRecordingQueueMetrics()
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount: 1, Metrics: metrics, RateLimiter: fastRateLimiter(), DrainTimeout: time.Second,
+	}, false)
+
+	require.NoError(t, qw.Write(big, broker.Delete, testQueuePipelineConfig()))
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	assert.Equal(t, int64(1), bigTries.Load(), "the big delete is tried once")
+	assert.Equal(t, int64(2), smallTries.Load())
+	assert.Zero(t, metrics.dropCount(DropReasonTooLarge))
+	writes := downstream.snapshot()
+	require.Len(t, writes, 1)
+	assert.Equal(t, broker.Delete, writes[0].evtype)
+	assert.Equal(t, small, writes[0].obj)
+	assert.Equal(t, filler, meta.ManagedFields, "the caller's object is not changed")
+}
+
+// A too large delete is not sent again when shutdown ran out of time during the first send.
+func TestQueuingWriter_DoesNotShrinkDeleteAfterStop(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var tries atomic.Int64
+	started := make(chan struct{})
+	release := make(chan struct{})
+	downstream := &fakeQueueDownstream{
+		writeFn: func(model.KubernetesResource, broker.EventType, config.PipelineConfig) error {
+			if tries.Add(1) == 1 {
+				close(started)
+				<-release
+			}
+			return meshkitnats.ErrPublish(natsgo.ErrMaxPayload)
+		},
+	}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount: 1, RateLimiter: fastRateLimiter(), DrainTimeout: 20 * time.Millisecond,
+	}, false)
+
+	require.NoError(t, qw.Write(
+		queueTestResource("v1", "ConfigMap", "default", "big", "1"), broker.Delete, testQueuePipelineConfig()))
+	qw.startWorkers()
+	<-started
+	qw.Shutdown(true)
+	close(release)
+	qw.waitForWorkers(time.Now().Add(5 * time.Second))
+
+	assert.Equal(t, int64(1), tries.Load())
+}
+
+// Deletes that fit, or fail for another reason, are sent in full.
+func TestQueuingWriter_KeepsNormalDeleteAsIs(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var tries atomic.Int64
+	downstream := &fakeQueueDownstream{
+		writeFn: func(model.KubernetesResource, broker.EventType, config.PipelineConfig) error {
+			if tries.Add(1) == 1 {
+				return meshkitnats.ErrPublish(natsgo.ErrConnectionClosed)
+			}
+			return nil
+		},
+	}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{WorkerCount: 1, RateLimiter: fastRateLimiter()}, false)
+
+	obj := queueTestResource("v1", "ConfigMap", "default", "normal", "1")
+	obj.Data = "data"
+	require.NoError(t, qw.Write(obj, broker.Delete, testQueuePipelineConfig()))
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 1)
+	assert.Equal(t, obj, writes[0].obj)
+}
+
+func TestIsTooLarge(t *testing.T) {
+	assert.True(t, isTooLarge(meshkitnats.ErrPublish(natsgo.ErrMaxPayload)), "MeshKit error, text only")
+	assert.True(t, isTooLarge(reworded{natsgo.ErrMaxPayload}), "wrapped, different text")
+	assert.False(t, isTooLarge(meshkitnats.ErrPublish(natsgo.ErrConnectionClosed)))
+	assert.False(t, isTooLarge(nil))
+}
+
+// reworded wraps an error without showing its text.
+type reworded struct{ err error }
+
+func (reworded) Error() string   { return "publish failed" }
+func (r reworded) Unwrap() error { return r.err }
+
+func TestQueuingWriter_ThrottlesTooLargeLogPerResource(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	downstream := &fakeQueueDownstream{
+		writeFn: func(obj model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
+			if obj.KubernetesResourceMeta.ResourceVersion == "big" {
+				return natsgo.ErrMaxPayload
+			}
+			return nil
+		},
+	}
+	var logs bytes.Buffer
+	log, err := logger.New("test", logger.Options{Output: &logs})
+	require.NoError(t, err)
+	log.SetLevel(logrus.WarnLevel)
+	metrics := newRecordingQueueMetrics()
+	qw := newQueuingWriter(downstream, log, QueueConfig{Metrics: metrics}, false)
+	defer qw.Shutdown(false)
+
+	// No workers are running, so each event is handled here, one at a time.
+	send := func(name, version string) {
+		require.NoError(t, qw.Write(
+			queueTestResource("v1", testQueueKindPod, "default", name, version), broker.Update, testQueuePipelineConfig()))
+		require.True(t, qw.processNextItem())
+	}
+	warnings := func(name string) int { return strings.Count(logs.String(), "for default/"+name+" (Pod)") }
+
+	for range defaultDropLogInterval - 1 {
+		send("a", "big")
+	}
+	assert.Equal(t, 1, warnings("a"), "only the first drop is logged")
+	send("b", "big")
+	assert.Equal(t, 1, warnings("b"), "another resource is still logged")
+	send("a", "big")
+	assert.Equal(t, 2, warnings("a"), "the 100th drop is logged")
+	assert.Equal(t, defaultDropLogInterval+1, metrics.dropCount(DropReasonTooLarge), "every drop is counted")
+
+	send("a", "small")
+	send("a", "big")
+	assert.Equal(t, 3, warnings("a"), "a successful send starts the count again")
 }
