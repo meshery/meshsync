@@ -165,7 +165,7 @@ func TestNoCRUsesDefaultWatchList(t *testing.T) {
 		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "meshery.io", Resource: "meshsyncs"}, "meshery-meshsync")
 	})
 
-	cr, err := readMeshsyncCR(context.Background(), newLibTestLogger(t), &mesherykube.Client{DynamicKubeClient: dynamicClient})
+	cr, err := readMeshsyncCR(context.Background(), context.Background(), newLibTestLogger(t), &mesherykube.Client{DynamicKubeClient: dynamicClient})
 	require.NoError(t, err)
 	assert.Nil(t, cr)
 
@@ -328,10 +328,10 @@ func TestRunAndWaitForShutdownNilContext(t *testing.T) {
 
 func TestStartupReadsWithoutClients(t *testing.T) {
 	for _, client := range []*mesherykube.Client{nil, {}} {
-		cr, err := readMeshsyncCR(context.Background(), nil, client)
+		cr, err := readMeshsyncCR(context.Background(), context.Background(), nil, client)
 		require.NoError(t, err)
 		assert.Nil(t, cr)
-		require.NoError(t, waitForClusterID(context.Background(), nil, client))
+		require.NoError(t, waitForClusterID(context.Background(), context.Background(), nil, client))
 	}
 }
 

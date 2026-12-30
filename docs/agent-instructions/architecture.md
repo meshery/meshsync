@@ -53,7 +53,7 @@ main.go --parses CLI flags--> pkg/lib/meshsync.Run(...)
 - Before discovery, `Run` reads the MeshSync CR and the cluster ID (`pkg/lib/meshsync/startup.go`) and retries until both are known, waiting 0.5s at first and up to 30s, so an API server outage at startup never selects the default watch-list or sends resources without a cluster ID. `/readyz` fails during that time.
   - The default watch-list is used only when there is no CR: the read returns NotFound, or it returns Forbidden and the API server does not serve `meshery.io/v1alpha1`. Other Forbidden answers are retried.
   - A Forbidden or NotFound cluster ID lookup is not retried; MeshSync then runs without an ID.
-  - The retries end when the caller's context does. `-stopAfter` and `-syncTimeout` also limit them, and `Run` then returns the last error.
+  - The retries end when the caller's context does. `-stopAfter` and `-syncTimeout` also limit them, and `Run` then returns the last error. `-stopAfter` does not cancel the first read of each value, so a short one still works when the API server is up.
 - Stop signal: `Watch` registers its `stopCh` with `Handler.SetStopChannel`, and every Handler loop (`Run`, `WatchCRDs`, `WatchMeshsyncCR`, `ListenToRequests`, exec and log-stream sessions) selects on `Handler.stopSignal()` rather than reading `channels.Stop` directly. When `stopCh` is `channels.Stop` itself (today's only caller) or nil, `stopSignal()` is that channel and no goroutine starts. Otherwise it is a channel closed once when either input closes. The Handler never closes `channels.Stop`; its owner (`pkg/lib/meshsync.Run`) closes it exactly once, so there is no double-close path.
 
 ## Discovery Pipeline (`internal/pipeline`)

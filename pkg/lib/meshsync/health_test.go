@@ -130,7 +130,7 @@ func TestLibMeshsyncNilLoggerHelpersDoNotPanic(t *testing.T) {
 	waitForShutdown(ctx, osCh, nil, -1, nil)
 
 	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
-	cr, err := readMeshsyncCR(context.Background(), nil, &mesherykube.Client{DynamicKubeClient: client})
+	cr, err := readMeshsyncCR(context.Background(), context.Background(), nil, &mesherykube.Client{DynamicKubeClient: client})
 	if err != nil || cr != nil {
 		t.Fatalf("readMeshsyncCR = %v, %v, want no CR and no error", cr, err)
 	}

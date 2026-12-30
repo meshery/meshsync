@@ -246,3 +246,16 @@ func TestRunStopsWhileRetrying(t *testing.T) {
 		require.Error(t, run(context.Background(), WithStopAfterDuration(300*time.Millisecond)))
 	})
 }
+
+// -stopAfter limits the retries, not the first read of each value.
+func TestRunShortStopAfterStillStarts(t *testing.T) {
+	run := func(fails ...failedReads) error {
+		return Run(newLibTestLogger(t),
+			WithKubeConfig(startupKubeAPI(t, fails...)),
+			WithOutputMode(config.OutputModeFile),
+			WithOutputFileName(filepath.Join(t.TempDir(), "out.yaml")),
+			WithStopAfterDuration(0))
+	}
+	require.NoError(t, run())
+	require.Error(t, run(failedReads{crPath, 1, math.MaxInt, http.StatusServiceUnavailable}))
+}
