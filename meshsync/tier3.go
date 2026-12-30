@@ -569,7 +569,8 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 
 	h.logDebugf("Starting Tier-3 pipeline for %q", name)
 	pipelineConfigs = h.Snapshot.Admit(pipelineConfigs, h.outputFiltration.ResourceSet)
-	pl := pipeline.New(h.Log, inf, h.activeEmit(), pipelineConfigs, stopCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot))
+	emit, queue := h.activeEmit()
+	pl := pipeline.New(h.Log, inf, emit, pipelineConfigs, stopCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot), pipeline.WithFilteredDelete(queue.ForgetFilteredDelete))
 	result := pl.Run()
 	if result == nil {
 		h.failDiscovery(ErrNewPipeline(ErrNilPipelineResult()))

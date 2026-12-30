@@ -45,7 +45,7 @@ func (w *emitFuncWriter) Write(
 	return w.emit(model.NewKubernetesDiscoveredResource(obj, w.clusterID), evtype, cfg)
 }
 
-func (h *Handler) prepareRunEmit() discovery.EmitFunc {
+func (h *Handler) prepareRunEmit() (discovery.EmitFunc, *output.QueuingWriter) {
 	h.lifecycleMu.Lock()
 	baseEmit := h.emit
 	disableQueue := h.DisableQueue
@@ -73,17 +73,17 @@ func (h *Handler) prepareRunEmit() discovery.EmitFunc {
 	if prev != nil {
 		prev.Shutdown(true)
 	}
-	return nextEmit
+	return nextEmit, nextQueue
 }
 
-func (h *Handler) activeEmit() discovery.EmitFunc {
+func (h *Handler) activeEmit() (discovery.EmitFunc, *output.QueuingWriter) {
 	h.lifecycleMu.Lock()
-	emit := h.currentEmit
+	emit, queue := h.currentEmit, h.currentQueue
 	if emit == nil {
 		emit = h.emit
 	}
 	h.lifecycleMu.Unlock()
-	return emit
+	return emit, queue
 }
 
 func (h *Handler) drainCurrentQueue() {
@@ -126,10 +126,10 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 		return
 	}
 
-	emit := h.prepareRunEmit()
+	emit, queue := h.prepareRunEmit()
 	h.logDebugf("Pipeline started")
 	pipelineConfigs = h.Snapshot.Admit(pipelineConfigs, h.outputFiltration.ResourceSet)
-	pl := pipeline.New(h.Log, inf, emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot))
+	pl := pipeline.New(h.Log, inf, emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot), pipeline.WithFilteredDelete(queue.ForgetFilteredDelete))
 	result := pl.Run()
 	if result == nil {
 		h.drainCurrentQueue()

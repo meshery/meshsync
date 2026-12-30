@@ -143,7 +143,8 @@ func TestStartDiscovery_WiresQueuingWriterAndDecouplesSlowDownstream(t *testing.
 	qw := h.currentQueue
 	h.lifecycleMu.Unlock()
 	require.NotNil(t, qw, "startDiscovery must wrap h.emit in a QueuingWriter")
-	assert.NotNil(t, h.activeEmit())
+	active, _ := h.activeEmit()
+	assert.NotNil(t, active)
 
 	select {
 	case <-firstBlocked:
@@ -344,7 +345,7 @@ func TestPrepareRunEmit_ActiveEmitUsesNewQueueWhilePreviousDrains(t *testing.T) 
 	cfg := internalconfig.PipelineConfig{Name: queueTestPipelineName, PublishTo: queueTestSubject}
 
 	// Start Run 1's queue and block its worker inside downstream emit so Q1.Shutdown(true) stalls.
-	emit1 := h.prepareRunEmit()
+	emit1, _ := h.prepareRunEmit()
 	h.lifecycleMu.Lock()
 	q1 := h.currentQueue
 	h.lifecycleMu.Unlock()
@@ -369,7 +370,7 @@ func TestPrepareRunEmit_ActiveEmitUsesNewQueueWhilePreviousDrains(t *testing.T) 
 
 	// While Q1 is still blocked draining, activeEmit() must return Q2's queued EmitFunc (non-blocking)
 	// rather than falling back to the raw synchronous h.emit (which would block on releaseQ2).
-	active := h.activeEmit()
+	active, _ := h.activeEmit()
 	require.NoError(t, active(newDiscoveredTestResource(h.clusterID, "second-run"), broker.Add, cfg))
 	waitClosed(t, q2Started, time.Second, "expected Q2 worker to pick up event emitted via activeEmit() during Q1 drain")
 

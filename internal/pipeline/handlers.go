@@ -119,14 +119,13 @@ func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype b
 		return nil
 	}
 
-	// if the event is not supported skip
-	if !slices.Contains(ri.config.Events, string(evtype)) {
-		return nil
-	}
 	// Filter before converting: the skip check reads only the namespace off the
 	// unstructured object, so a resource that will be dropped must not pay for
 	// the full model.ParseList conversion.
-	if ri.checkMustSkip(obj) {
+	if !slices.Contains(ri.config.Events, string(evtype)) || ri.checkMustSkip(obj) {
+		if evtype == broker.Delete && ri.onFilteredDelete != nil {
+			ri.onFilteredDelete(obj)
+		}
 		ri.logDebugf("RegisterInformer::publishItem: skipping resource: %s/%s of kind: %s", obj.GetName(), obj.GetNamespace(), obj.GetKind())
 		return nil
 	}
