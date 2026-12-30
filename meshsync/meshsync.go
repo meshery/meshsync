@@ -117,7 +117,35 @@ func GetListOptionsFunc(config config.Handler) (func(*v1.ListOptions), error) {
 	return func(*v1.ListOptions) {}, nil
 }
 
+// New looks up the cluster ID and builds a Handler. A failed lookup is logged
+// and leaves the ID empty.
 func New(
+	config config.Handler,
+	kubeClient *mesherykube.Client,
+	log logger.Handler,
+	br broker.Handler,
+	ow output.Writer,
+	pool map[string]channels.GenericChannel,
+	outputFiltration internalconfig.OutputFiltrationContainer,
+) (*Handler, error) {
+	clusterID := ""
+	if kubeClient != nil && kubeClient.KubeClient != nil {
+		var err error
+		clusterID, err = kubeClient.ClusterID(context.TODO())
+		if err != nil {
+			if log != nil {
+				log.Error(err)
+			}
+			clusterID = ""
+		}
+	}
+	return NewWithClusterID(clusterID, config, kubeClient, log, br, ow, pool, outputFiltration)
+}
+
+// NewWithClusterID is New for a caller that already looked up the cluster ID.
+// It sends no request. An empty clusterID means the ID is not known.
+func NewWithClusterID(
+	clusterID string,
 	config config.Handler,
 	kubeClient *mesherykube.Client,
 	log logger.Handler,
@@ -131,16 +159,6 @@ func New(
 		return nil, err
 	}
 
-	clusterID := ""
-	if kubeClient != nil && kubeClient.KubeClient != nil {
-		clusterID, err = kubeClient.ClusterID(context.TODO())
-		if err != nil {
-			if log != nil {
-				log.Error(err)
-			}
-			clusterID = ""
-		}
-	}
 	var dynamicKubeClient dynamic.Interface
 	if kubeClient != nil {
 		dynamicKubeClient = kubeClient.DynamicKubeClient

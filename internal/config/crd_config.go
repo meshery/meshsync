@@ -31,17 +31,6 @@ var (
 	resource  = "meshsyncs"        // Name of the Resource
 )
 
-func GetMeshsyncCRDConfigs(dyClient dynamic.Interface) (*MeshsyncConfig, error) {
-	// make a call to get the custom resource
-	crd, err := GetMeshsyncCRD(dyClient)
-
-	if err != nil {
-		return nil, ErrInitConfig(err)
-	}
-
-	return ParseMeshsyncCR(crd)
-}
-
 // ParseMeshsyncCR turns a MeshSync custom resource into a MeshsyncConfig. It is
 // shared by the one-off read at startup and the MeshSync CR watch, so both
 // apply exactly the same parsing and whitelist/blacklist validation.
@@ -131,13 +120,18 @@ func isNilDynamicClient(dyClient dynamic.Interface) bool {
 	}
 }
 
-func GetMeshsyncCRD(dyClient dynamic.Interface) (*unstructured.Unstructured, error) {
+// MeshsyncCRGroupVersion returns the API group and version of the MeshSync CR.
+func MeshsyncCRGroupVersion() string {
+	return schema.GroupVersion{Group: group, Version: version}.String()
+}
+
+func GetMeshsyncCRD(ctx context.Context, dyClient dynamic.Interface) (*unstructured.Unstructured, error) {
 	if isNilDynamicClient(dyClient) {
 		return nil, ErrNilDynamicClient()
 	}
 	// initialize the group version resource to access the custom resource
 	gvr := schema.GroupVersionResource{Version: version, Group: group, Resource: resource}
-	return dyClient.Resource(gvr).Namespace(namespace).Get(context.TODO(), crName, metav1.GetOptions{})
+	return dyClient.Resource(gvr).Namespace(namespace).Get(ctx, crName, metav1.GetOptions{})
 }
 
 // WatchMeshsyncCR opens a watch on the MeshSync custom resource alone. With no
