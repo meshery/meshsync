@@ -387,3 +387,82 @@ func TestPrepareRunEmit_ActiveEmitUsesNewQueueWhilePreviousDrains(t *testing.T) 
 	close(releaseQ2)
 	waitClosed(t, q2Delivered, time.Second, "timed out waiting for Q2 event delivery")
 }
+
+type wiringDropMetrics struct{ drops atomic.Int32 }
+
+func (*wiringDropMetrics) SetDepth(int)                      {}
+func (*wiringDropMetrics) IncAdds()                          {}
+func (*wiringDropMetrics) ObserveLatency(time.Duration)      {}
+func (*wiringDropMetrics) ObserveWorkDuration(time.Duration) {}
+func (*wiringDropMetrics) IncRetries()                       {}
+func (m *wiringDropMetrics) IncDrops(reason string) {
+	if reason == output.DropReasonQueueFull {
+		m.drops.Add(1)
+	}
+}
+
+func TestFilteredDeleteThroughDiscovery(t *testing.T) {
+	for _, path := range []string{"standard", "tier3"} {
+		t.Run(path, func(t *testing.T) {
+			client := newQueueTestClient(newQueueTestResource("blocker", "1"))
+			started, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			freed := make(chan struct{})
+			var delivered atomic.Value
+			var deletes atomic.Int32
+			h, stop, _ := newQueueWiringTestHandler(t, client, func(res model.DiscoveredResource, event broker.EventType, _ internalconfig.PipelineConfig) error {
+				if event == broker.Delete {
+					deletes.Add(1)
+				}
+				switch res.Kubernetes.KubernetesResourceMeta.Name {
+				case "blocker":
+					close(started)
+					<-release
+				case "filler":
+					close(freed)
+				case "target":
+					delivered.Store(event)
+				}
+				return nil
+			})
+			defer func() { unblock(); close(stop); h.ShutdownInformer() }()
+			metrics := &wiringDropMetrics{}
+			h.QueueConfig = output.QueueConfig{WorkerCount: 1, QueueSize: 1, Metrics: metrics}
+			configs, err := h.loadPipelineConfigs()
+			require.NoError(t, err)
+			cfg := &configs[internalconfig.LocalResourceKey][0]
+			cfg.Events = []string{string(broker.Add), string(broker.Update)}
+			if path == "standard" {
+				require.NoError(t, h.Config.SetObject(internalconfig.ResourcesKey, configs))
+				h.startDiscovery(stop)
+			} else {
+				h.prepareRunEmit()
+				h.runTier3Pipeline("test", configs, stop)
+			}
+			waitClosed(t, started, 2*time.Second, "worker did not start")
+			resources := client.Resource(queueTestGVR).Namespace(queueTestNamespace)
+			target := newQueueTestResource("target", "1")
+			target.SetUID("target-uid")
+			ctx := context.Background()
+			_, err = resources.Create(ctx, newQueueTestResource("filler", "1"), metav1.CreateOptions{})
+			require.NoError(t, err)
+			_, err = resources.Create(ctx, target, metav1.CreateOptions{})
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { return metrics.drops.Load() == 1 }, 2*time.Second, time.Millisecond)
+			require.NoError(t, resources.Delete(ctx, "target", metav1.DeleteOptions{}))
+			// The same informer delivers this Add after processing the filtered Delete.
+			_, err = resources.Create(ctx, newQueueTestResource("barrier", "1"), metav1.CreateOptions{})
+			require.NoError(t, err)
+			require.Eventually(t, func() bool { return metrics.drops.Load() == 2 }, 2*time.Second, time.Millisecond)
+			unblock()
+			waitClosed(t, freed, 2*time.Second, "pending slot did not clear")
+			// A stale marker would promote this Update to Add.
+			emit, _ := h.activeEmit()
+			probe := model.NewKubernetesDiscoveredResource(model.ParseList(*target, broker.Update, h.clusterID), h.clusterID)
+			require.NoError(t, emit(probe, broker.Update, *cfg))
+			require.Eventually(t, func() bool { return delivered.Load() != nil }, 2*time.Second, time.Millisecond)
+			require.Equal(t, broker.Update, delivered.Load())
+			require.Zero(t, deletes.Load())
+		})
+	}
+}
