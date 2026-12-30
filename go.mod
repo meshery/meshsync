@@ -9,7 +9,7 @@ require (
 	github.com/gofrs/uuid v4.4.0+incompatible
 	github.com/google/uuid v1.6.0
 	github.com/meshery/meshkit v1.0.34-0.20261218173502-717cfe1ef266
-	github.com/meshery/schemas v1.3.178-0.20261229074645-903f030c56bf
+	github.com/meshery/schemas v1.3.180-0.20261229200627-2be2c43bfa44
 	github.com/nats-io/nats.go v1.47.0
 	github.com/sirupsen/logrus v1.9.4
 	github.com/spf13/viper v1.21.0
