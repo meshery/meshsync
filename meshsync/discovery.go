@@ -174,6 +174,7 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	}
 
 	h.setStores(data)
+	h.sendInventories(pipelineCh, data)
 	h.publishMissedDeletes(h.nonDroppingEmit(), pipelineConfigs, data, cacheSynced(inf), pipelineCh)
 	if discoveryCfg := h.loadDiscoveryConfig(); discoveryCfg != nil {
 		h.runInfraDetectionAndTier3(discoveryCfg, data)

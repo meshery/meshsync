@@ -69,9 +69,11 @@ func NewKubernetesDiscoveredResource(kr KubernetesResource, scopeID string) Disc
 	labels := map[string]string{}
 	if kr.KubernetesResourceMeta != nil {
 		name = kr.KubernetesResourceMeta.Name
-		for _, kv := range kr.KubernetesResourceMeta.Labels {
-			if kv != nil {
-				labels[kv.Key] = kv.Value
+		if kr.KubernetesResourceMeta.Labels != nil {
+			for _, kv := range *kr.KubernetesResourceMeta.Labels {
+				if kv != nil {
+					labels[kv.Key] = kv.Value
+				}
 			}
 		}
 	}

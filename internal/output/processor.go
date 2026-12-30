@@ -10,6 +10,8 @@ import (
 
 var errNilOutputWriter = errors.New("output writer is nil")
 
+var _ ResettableWriter = (*Processor)(nil)
+
 type Processor struct {
 	output Writer
 }
@@ -23,6 +25,15 @@ func (p *Processor) SetOutput(output Writer) {
 		return
 	}
 	p.output = output
+}
+
+func (p *Processor) Reset() {
+	if p == nil || isNil(p.output) {
+		return
+	}
+	if r, ok := p.output.(ResettableWriter); ok && !isNil(r) {
+		r.Reset()
+	}
 }
 
 func (p *Processor) Write(

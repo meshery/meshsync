@@ -18,7 +18,7 @@ func resourceWithUID(uid, resourceVersion string) model.KubernetesResource {
 	return model.KubernetesResource{
 		Kind: "Pod",
 		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
-			UID:             uid,
+			Uid:             uid,
 			ResourceVersion: resourceVersion,
 		},
 	}
@@ -127,7 +127,7 @@ func TestContentDeduplicatorWriter_NeverDedupsEmptyUID(t *testing.T) {
 	// always be forwarded, even for byte-identical repeats.
 	noMeta := model.KubernetesResource{KubernetesResourceMeta: nil}
 	emptyUID := model.KubernetesResource{
-		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{UID: ""},
+		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{Uid: ""},
 	}
 
 	assert.NoError(t, writer.Write(noMeta, broker.Add, cfg))
@@ -413,7 +413,7 @@ func TestContentDeduplicatorWriter_DeleteEvictsReplacementWithSameName(t *testin
 
 	named := func(name, uid string) model.KubernetesResource {
 		res := queueTestResource("v1", "ConfigMap", "default", name, "1")
-		res.KubernetesResourceMeta.UID = uid
+		res.KubernetesResourceMeta.Uid = uid
 		return res
 	}
 	assert.NoError(t, writer.Write(named("api", "uid-old"), broker.Add, cfg))
@@ -425,4 +425,38 @@ func TestContentDeduplicatorWriter_DeleteEvictsReplacementWithSameName(t *testin
 
 	assert.Equal(t, []broker.EventType{broker.Add, broker.Add, broker.Add, broker.Delete, broker.Add}, mock.events)
 	assert.Len(t, writer.latest, 2)
+}
+
+func TestResetForwardsThroughProcessorAndCompositeWriter(t *testing.T) {
+	mockA := &mockWriter{}
+	mockB := &mockWriter{}
+	dedupA := NewContentDeduplicatorWriter(mockA)
+	dedupB := NewContentDeduplicatorWriter(mockB)
+	composite := NewCompositeWriter(dedupA, dedupB)
+	processor := NewProcessor()
+	processor.SetOutput(composite)
+
+	cfg := config.PipelineConfig{PublishTo: "meshery.meshsync.core"}
+	res := resourceWithUID("uid-forward-1", "rv-1")
+
+	assert.NoError(t, processor.Write(res, broker.Add, cfg))
+	assert.NoError(t, processor.Write(res, broker.Update, cfg))
+	assert.Len(t, mockA.written, 1, "steady-state duplicate should be suppressed on child A")
+	assert.Len(t, mockB.written, 1, "steady-state duplicate should be suppressed on child B")
+
+	processor.Reset()
+
+	assert.NoError(t, processor.Write(res, broker.Add, cfg))
+	assert.Len(t, mockA.written, 2, "Reset must forward through Processor and CompositeWriter to child A")
+	assert.Len(t, mockB.written, 2, "Reset must forward through Processor and CompositeWriter to child B")
+
+	assert.NoError(t, processor.Write(res, broker.Update, cfg))
+	assert.Len(t, mockA.written, 2, "duplicate after reset must be suppressed again on child A")
+	assert.Len(t, mockB.written, 2, "duplicate after reset must be suppressed again on child B")
+
+	var nilProcessor *Processor
+	nilProcessor.Reset()
+	var nilComposite *CompositeWriter
+	nilComposite.Reset()
+	NewProcessor().Reset()
 }

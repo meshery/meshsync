@@ -1,7 +1,9 @@
 package output
 
 import (
+	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -9,6 +11,7 @@ import (
 	"github.com/meshery/meshkit/logger"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
+	"github.com/nats-io/nats.go"
 	"k8s.io/client-go/util/workqueue"
 )
 
@@ -38,6 +41,9 @@ const (
 	// DropReasonQueueFull is the reason passed to QueueMetrics.IncDrops when an
 	// Add/Update event is dropped because the queue reached QueueSize.
 	DropReasonQueueFull = "queue_full"
+
+	// DropReasonTooLarge is used when an Add/Update is over the NATS size limit.
+	DropReasonTooLarge = "too_large"
 
 	defaultDropLogInterval = 100
 )
@@ -152,6 +158,12 @@ type QueuingWriter struct {
 	drainDeadline time.Time // single absolute deadline shared by drain, workers, and cleanup
 	stateChanged  chan struct{}
 
+	// Too large drops per resource, cleared once it is sent. Guarded by mu.
+	bigDrops map[queuedKey]uint64
+
+	// Sequence of the last capacity-dropped Add for each key. Guarded by mu.
+	capacityDrops map[queuedKey]uint64
+
 	workersWg    sync.WaitGroup
 	shutdownOnce sync.Once
 
@@ -181,13 +193,15 @@ func newQueuingWriter(real Writer, log logger.Handler, cfg QueueConfig, startWor
 	)
 
 	w := &QueuingWriter{
-		real:         real,
-		log:          log,
-		cfg:          normalized,
-		metrics:      normalized.Metrics,
-		queue:        q,
-		pending:      make(map[queuedKey]*keyState),
-		stateChanged: make(chan struct{}),
+		real:          real,
+		log:           log,
+		cfg:           normalized,
+		metrics:       normalized.Metrics,
+		queue:         q,
+		pending:       make(map[queuedKey]*keyState),
+		bigDrops:      make(map[queuedKey]uint64),
+		capacityDrops: make(map[queuedKey]uint64),
+		stateChanged:  make(chan struct{}),
 	}
 
 	if startWorkers {
@@ -292,6 +306,10 @@ func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.Event
 	}
 
 	if mayDrop {
+		if evtype == broker.Add {
+			w.seq++
+			w.capacityDrops[key] = w.seq
+		}
 		w.dropCount++
 		if w.dropCount == 1 || w.dropCount%defaultDropLogInterval == 0 {
 			w.logWarnf(
@@ -378,6 +396,10 @@ func (w *QueuingWriter) storeAndAddLocked(
 	if evtype == broker.Delete {
 		st.pendingDeletes = append(st.pendingDeletes, ev)
 	} else {
+		// Meshery ignores an Update for a resource it doesn't have, so an unsent Add stays an Add.
+		if st.latestUpsert != nil && st.latestUpsert.evtype == broker.Add {
+			ev.evtype = broker.Add
+		}
 		st.latestUpsert = ev
 	}
 
@@ -423,7 +445,14 @@ func (w *QueuingWriter) processNextItem() bool {
 			return true
 		}
 
-		if err := w.real.Write(ev.obj, ev.evtype, ev.config); err != nil {
+		err := w.send(ev)
+		switch {
+		case err == nil:
+			w.clearDropMarkers(key, ev.seq)
+		case !isDelete && isTooLarge(err):
+			// It will never fit, so drop it and move on to the next event.
+			w.recordBigDrop(key, ev.evtype)
+		default:
 			w.logWarnf(
 				"meshsync: queued write failed for %s/%s (%s, %s), will retry: %v",
 				key.namespace, key.name, key.kind, ev.evtype, err,
@@ -436,6 +465,85 @@ func (w *QueuingWriter) processNextItem() bool {
 		if !w.finishSucceededEvent(key) {
 			return true
 		}
+	}
+}
+
+// send writes ev. A delete that is too large is sent again with only what identifies
+// the resource, and ev keeps that small copy for any later retry. Nothing is sent again
+// once the queue has stopped.
+func (w *QueuingWriter) send(ev *queuedEvent) error {
+	err := w.real.Write(ev.obj, ev.evtype, ev.config)
+	if ev.evtype != broker.Delete || !isTooLarge(err) {
+		return err
+	}
+
+	w.mu.Lock()
+	stopped := w.isStoppedLocked()
+	w.mu.Unlock()
+	if stopped {
+		return err
+	}
+
+	ev.obj = identityOnly(ev.obj)
+	return w.real.Write(ev.obj, ev.evtype, ev.config)
+}
+
+// isTooLarge also matches on text because MeshKit does not wrap the NATS error.
+func isTooLarge(err error) bool {
+	return err != nil && (errors.Is(err, nats.ErrMaxPayload) || strings.Contains(err.Error(), nats.ErrMaxPayload.Error()))
+}
+
+// identityOnly returns a copy with just the fields Meshery needs to delete the resource.
+func identityOnly(obj model.KubernetesResource) model.KubernetesResource {
+	var small model.KubernetesResource
+	small.ID = obj.ID
+	small.APIVersion = obj.APIVersion
+	small.Kind = obj.Kind
+	small.Model = obj.Model
+	small.ClusterID = obj.ClusterID
+	if meta := obj.KubernetesResourceMeta; meta != nil {
+		small.KubernetesResourceMeta = &model.KubernetesResourceObjectMeta{
+			ID:              meta.ID,
+			Name:            meta.Name,
+			Namespace:       meta.Namespace,
+			Uid:             meta.Uid,
+			ResourceVersion: meta.ResourceVersion,
+			ClusterID:       meta.ClusterID,
+		}
+	}
+	return small
+}
+
+// recordBigDrop logs the first drop for each resource and then every 100th.
+func (w *QueuingWriter) recordBigDrop(key queuedKey, evtype broker.EventType) {
+	w.metrics.IncDrops(DropReasonTooLarge)
+
+	w.mu.Lock()
+	w.bigDrops[key]++
+	drops := w.bigDrops[key]
+	w.mu.Unlock()
+
+	if drops == 1 || drops%defaultDropLogInterval == 0 {
+		w.logWarnf(
+			"meshsync: %s for %s (%s) is over the NATS message size limit, dropping it (drops: %d); "+
+				"it will not be updated in Meshery until it gets smaller, or the NATS limit is raised and a resync is run",
+			evtype, strings.TrimPrefix(key.namespace+"/"+key.name, "/"), key.kind, drops,
+		)
+	}
+}
+
+func (w *QueuingWriter) hasEarlierCapacityDropLocked(key queuedKey, seq uint64) bool {
+	droppedAt, ok := w.capacityDrops[key]
+	return ok && droppedAt < seq
+}
+
+func (w *QueuingWriter) clearDropMarkers(key queuedKey, sentSeq uint64) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	delete(w.bigDrops, key)
+	// A new Add may have been dropped while an older send was in flight.
+	if w.hasEarlierCapacityDropLocked(key, sentSeq) {
+		delete(w.capacityDrops, key)
 	}
 }
 
@@ -473,6 +581,12 @@ func (w *QueuingWriter) popNextEvent(key queuedKey) (*queuedEvent, bool, bool) {
 
 	if ev != nil {
 		w.inFlight++
+		// A too-large or capacity-dropped Add means Meshery may not have this resource yet.
+		if !isDelete {
+			if w.hasEarlierCapacityDropLocked(key, ev.seq) || w.bigDrops[key] > 0 {
+				ev.evtype = broker.Add
+			}
+		}
 	}
 
 	return ev, isDelete, false
@@ -530,10 +644,14 @@ func (w *QueuingWriter) finishFailedEvent(key queuedKey, ev *queuedEvent, isDele
 		w.pending[key] = st
 	}
 
-	if isDelete {
+	switch {
+	case isDelete:
 		insertDeleteBySeq(st, ev)
-	} else if st.latestUpsert == nil {
+	case st.latestUpsert == nil:
 		st.latestUpsert = ev
+	case ev.evtype == broker.Add:
+		// The Add never got out, so the newer event has to be the Add.
+		st.latestUpsert.evtype = broker.Add
 	}
 
 	delay := w.cfg.RateLimiter.When(key)
@@ -555,8 +673,9 @@ func insertDeleteBySeq(st *keyState, ev *queuedEvent) {
 	st.pendingDeletes = slices.Insert(st.pendingDeletes, idx, ev)
 }
 
-// finishSucceededEvent marks the in-flight write complete and returns true if
-// another event for key should be drained immediately before releasing the key.
+// finishSucceededEvent marks the in-flight write complete (sent, or dropped as
+// too large) and returns true if another event for key should be drained
+// immediately before releasing the key.
 func (w *QueuingWriter) finishSucceededEvent(key queuedKey) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()

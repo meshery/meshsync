@@ -62,12 +62,12 @@ type publishedResource struct {
 //
 // NOTE on informer resyncs: the broker writer (and therefore this wrapper)
 // persists across informer resyncs - a resync recreates the informer factory
-// but not the output writer - so the hash map survives a resync. A resync
-// re-lists every object, and unchanged objects would be suppressed here. That
-// is acceptable while Meshery Server still holds those unchanged objects, but
-// because a resync is also a recovery path it must be an explicit opt-in
-// (see config.EnvBrokerContentDedup); it is OFF by default so the default
-// behaviour - republish everything - is unchanged.
+// but not the output writer. Because a resync is also a recovery path,
+// Handler.restartDiscovery calls Reset() (via ResettableWriter) after the
+// previous queue has drained and before the new discovery run starts, so
+// unchanged objects republish fresh on resync while steady-state duplicates
+// remain suppressed. Content deduplication remains opt-in
+// (see config.EnvBrokerContentDedup) and OFF by default.
 type ContentDeduplicatorWriter struct {
 	realWriter Writer
 	maxEntries int
@@ -103,6 +103,8 @@ func newContentDeduplicatorWriterWithLimit(realWriter Writer, maxEntries int) *C
 		inFlight:   make(map[contentDedupKey]chan struct{}),
 	}
 }
+
+var _ ResettableWriter = (*ContentDeduplicatorWriter)(nil)
 
 // Reset clears cached hashes so subsequent writes republish fresh.
 func (w *ContentDeduplicatorWriter) Reset() {
@@ -228,7 +230,7 @@ func (w *ContentDeduplicatorWriter) Write(
 
 	uid := ""
 	if obj.KubernetesResourceMeta != nil {
-		uid = obj.KubernetesResourceMeta.UID
+		uid = obj.KubernetesResourceMeta.Uid
 	}
 
 	// No UID: cannot be tracked reliably, so always forward (never dedup).
