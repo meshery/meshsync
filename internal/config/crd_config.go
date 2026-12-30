@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"fmt"
 	"io"
 	stdlog "log"
 	"reflect"
@@ -241,7 +242,6 @@ func sameStringSet(a, b []string, trim bool) bool {
 var (
 	tierConfigErrorReporter  = defaultReportTierConfigError
 	invalidWhitelistReporter = defaultReportInvalidWhitelistEntry
-	unknownEventReporter     = defaultReportUnknownEvent
 )
 
 func newConfigLogger() (logger.Handler, error) {
@@ -266,25 +266,21 @@ func defaultReportInvalidWhitelistEntry(raw string) {
 	stdlog.Printf("WARN: meshsync-config logger unavailable (%v); ignoring malformed whitelist resource %q", logErr, raw)
 }
 
-func defaultReportUnknownEvent(resource, event string) {
-	log, logErr := newConfigLogger()
-	if logErr == nil {
-		log.Warnf("whitelist resource %q lists unknown event %q, which never matches (expected one of %s)", resource, event, strings.Join(DefaultEvents, ", "))
-		return
+// UnknownEventWarnings returns a message for each whitelist event name that no
+// broker event will match. Callers log them when a watch-list takes effect.
+func UnknownEventWarnings(cfg *MeshsyncConfig) []string {
+	if cfg == nil {
+		return nil
 	}
-	stdlog.Printf("WARN: meshsync-config logger unavailable (%v); whitelist resource %q lists unknown event %q", logErr, resource, event)
-}
-
-// reportUnknownEvents warns about event names that no broker event will match.
-// The entry is kept as written.
-func reportUnknownEvents(whiteList []ResourceConfig) {
-	for _, entry := range whiteList {
+	var warnings []string
+	for _, entry := range cfg.WhiteList {
 		for _, event := range entry.Events {
-			if !slices.Contains(DefaultEvents, event) {
-				unknownEventReporter(entry.Resource, event)
+			if !slices.Contains(DefaultEvents, strings.TrimSpace(event)) {
+				warnings = append(warnings, fmt.Sprintf("whitelist resource %q lists unknown event %q, which never matches (expected one of %s)", entry.Resource, event, strings.Join(DefaultEvents, ", ")))
 			}
 		}
 	}
+	return warnings
 }
 
 // populateTierConfig parses the optional tier-config JSON key from the CR's
@@ -427,7 +423,6 @@ func populateConfigsFromMap(data map[string]string, strictTierConfig bool) (*Mes
 
 	// Populate pipelines based on whitelist/blacklist
 	if len(meshsyncConfig.WhiteList) != 0 {
-		reportUnknownEvents(meshsyncConfig.WhiteList)
 		populatePipelinesFromWhiteList(meshsyncConfig)
 	} else {
 		populatePipelinesFromBlackList(meshsyncConfig)
@@ -559,7 +554,11 @@ func resolvePipelineEvents(events []string) []string {
 	if len(events) == 0 {
 		return slices.Clone(DefaultEvents)
 	}
-	return slices.Clone(events)
+	trimmed := make([]string, len(events))
+	for i, event := range events {
+		trimmed[i] = strings.TrimSpace(event)
+	}
+	return trimmed
 }
 
 func assignFilteredPipelines(cfg *MeshsyncConfig, globalPipelines, localPipelines PipelineConfigs) {

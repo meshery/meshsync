@@ -4,6 +4,7 @@ package config
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/meshery/meshkit/broker"
@@ -332,28 +333,28 @@ func TestWhiteListIncludesCustomCRDs(t *testing.T) {
 	}
 }
 
-// TestWhiteListReportsUnknownEvents verifies that mistyped event names are
-// reported and that the entry is still kept as written.
-func TestWhiteListReportsUnknownEvents(t *testing.T) {
-	var reported []string
-	prevReporter := unknownEventReporter
-	unknownEventReporter = func(resource, event string) {
-		reported = append(reported, resource+" "+event)
-	}
-	t.Cleanup(func() { unknownEventReporter = prevReporter })
-
+// TestWhiteListUnknownEvents verifies that mistyped and empty event names are
+// reported, and that spaces around a valid name are ignored.
+func TestWhiteListUnknownEvents(t *testing.T) {
 	cfg, err := PopulateConfigsFromMap(map[string]string{
-		testWhitelistKey: `[{"Resource":"pods.v1.","Events":["ADD","MODIFIED","deleted"]},{"Resource":"widgets.v1.example.com","Events":["ADDED","MODIFIED","DELETED"]},{"Resource":"services.v1."}]`,
+		testWhitelistKey: `[{"Resource":"pods.v1.","Events":["ADD"," MODIFIED ","deleted",""]},{"Resource":"widgets.v1.example.com","Events":[" ADDED "]},{"Resource":"services.v1."}]`,
 	})
 	if err != nil {
 		t.Fatalf("PopulateConfigsFromMap returned unexpected error: %v", err)
 	}
 
-	want := []string{"pods.v1. ADD", "pods.v1. deleted"}
-	if !reflect.DeepEqual(reported, want) {
-		t.Fatalf("reported events = %v, want %v", reported, want)
+	warnings := UnknownEventWarnings(cfg)
+	want := []string{`event "ADD"`, `event "deleted"`, `event ""`}
+	if len(warnings) != len(want) {
+		t.Fatalf("warnings = %v, want %d", warnings, len(want))
 	}
-	assertPipelineMatches(t, cfg.Pipelines[LocalResourceKey], testPodsPipeline, []string{"ADD", "MODIFIED", "deleted"})
+	for i, fragment := range want {
+		if !strings.Contains(warnings[i], fragment) {
+			t.Fatalf("warnings[%d] = %q, want it to contain %q", i, warnings[i], fragment)
+		}
+	}
+	assertPipelineMatches(t, cfg.Pipelines[LocalResourceKey], testPodsPipeline, []string{"ADD", "MODIFIED", "deleted", ""})
+	assertPipelineMatches(t, cfg.Pipelines[GlobalResourceKey], testCustomCRD, []string{string(broker.Add)})
 }
 
 // TestLocalMeshsyncConfigIncludesOperatorCRDs verifies GetMeshsyncCRDConfigsLocal

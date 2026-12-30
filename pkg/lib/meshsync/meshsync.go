@@ -88,6 +88,9 @@ func runWithPlatformRegistry(
 		// no configs found from meshsync CRD log warning
 		logWarnf(log, "meshsync: %v", errGetMeshsyncCRDConfigs)
 	}
+	for _, warning := range config.UnknownEventWarnings(crdConfigs) {
+		logWarnf(log, "meshsync: %s", warning)
+	}
 	// Config init and seed
 	cfg, err := config.New(options.MeshkitConfigProvider)
 	if err != nil {
