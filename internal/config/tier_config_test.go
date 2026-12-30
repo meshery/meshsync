@@ -174,6 +174,7 @@ func TestParseMeshsyncCRStrict_RejectsMalformedTierConfig(t *testing.T) {
 			require.Error(t, err)
 			assert.Nil(t, cfg)
 			assert.Equal(t, ErrInvalidTierConfigCode, meshkiterrors.GetCode(err))
+			assert.NotContains(t, err.Error(), "falling back to legacy")
 
 			// Non-fatal startup path remains unchanged.
 			startupCfg, startupErr := ParseMeshsyncCR(makeCR(tc.tierConfig))
