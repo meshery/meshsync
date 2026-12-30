@@ -115,7 +115,7 @@ func (h *Handler) handleMeshsyncCREvent(event watch.Event) error {
 // reloadWatchList parses the watch-list from cr and applies it. It reports
 // whether the discovery config changed, i.e. whether a resync is needed.
 func (h *Handler) reloadWatchList(cr *unstructured.Unstructured) bool {
-	newCfg, err := config.ParseMeshsyncCR(cr)
+	newCfg, err := config.ParseMeshsyncCRStrict(cr)
 	if err != nil {
 		// Fail safe: an invalid watch-list never replaces the one in effect.
 		h.Log.Error(ErrReloadWatchList(err))

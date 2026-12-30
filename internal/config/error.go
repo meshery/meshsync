@@ -75,7 +75,7 @@ func ErrInvalidTierConfig(err error) error {
 	return errors.New(
 		ErrInvalidTierConfigCode,
 		errors.Alert,
-		[]string{"Invalid MeshSync tier-config; ignoring it and falling back to legacy whitelist/blacklist mode"},
+		[]string{"Invalid MeshSync tier-config"},
 		errutil.AppendError(nil, err),
 		[]string{"The tier-config key in spec.watch-list contains malformed JSON or unsupported values"},
 		[]string{"Fix tier-config in the meshery-meshsync custom resource or remove it to use legacy whitelist/blacklist mode"},
