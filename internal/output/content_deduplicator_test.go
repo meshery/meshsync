@@ -404,6 +404,29 @@ func TestContentDeduplicatorWriter_NilSafety(t *testing.T) {
 	assert.Error(t, zeroWriter.Write(resourceWithUID("uid-1", "100"), broker.Add, config.PipelineConfig{}))
 }
 
+// A resync can publish the delete of a resource after its replacement, which
+// has the same name and another UID, was already published.
+func TestContentDeduplicatorWriter_DeleteEvictsReplacementWithSameName(t *testing.T) {
+	mock := &mockWriter{}
+	writer := NewContentDeduplicatorWriter(mock)
+	cfg := config.PipelineConfig{}
+
+	named := func(name, uid string) model.KubernetesResource {
+		res := queueTestResource("v1", "ConfigMap", "default", name, "1")
+		res.KubernetesResourceMeta.Uid = uid
+		return res
+	}
+	assert.NoError(t, writer.Write(named("api", "uid-old"), broker.Add, cfg))
+	assert.NoError(t, writer.Write(named("api", "uid-new"), broker.Add, cfg))
+	assert.NoError(t, writer.Write(named("other", "uid-other"), broker.Add, cfg))
+	assert.NoError(t, writer.Write(named("api", "uid-old"), broker.Delete, cfg))
+	assert.NoError(t, writer.Write(named("api", "uid-new"), broker.Add, cfg))
+	assert.NoError(t, writer.Write(named("other", "uid-other"), broker.Add, cfg))
+
+	assert.Equal(t, []broker.EventType{broker.Add, broker.Add, broker.Add, broker.Delete, broker.Add}, mock.events)
+	assert.Len(t, writer.latest, 2)
+}
+
 func TestResetForwardsThroughProcessorAndCompositeWriter(t *testing.T) {
 	mockA := &mockWriter{}
 	mockB := &mockWriter{}

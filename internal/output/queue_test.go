@@ -1146,6 +1146,29 @@ func TestQueuingWriter_FailedAddDoesNotBlockDeleteAcceptedDuringBackoff(t *testi
 	assert.Equal(t, "2", writes[0].obj.KubernetesResourceMeta.ResourceVersion)
 }
 
+func TestQueuingWriter_NonDroppingAdmitsAddAtCapacity(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	metrics := newRecordingQueueMetrics()
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount:        1,
+		QueueSize:          1,
+		DeleteBlockTimeout: 30 * time.Millisecond,
+		Metrics:            metrics,
+	}, false)
+	cfg := testQueuePipelineConfig()
+
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p1", "1"), broker.Add, cfg))
+	require.NoError(t, qw.NonDropping().Write(queueTestResource("v1", testQueueKindPod, "default", "p2", "1"), broker.Add, cfg))
+	assert.Zero(t, metrics.dropCount(DropReasonQueueFull))
+
+	qw.startWorkers()
+	qw.Shutdown(true)
+	assert.Len(t, downstream.snapshot(), 2)
+	assert.Error(t, qw.NonDropping().Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "1"), broker.Add, cfg))
+}
+
 func TestQueuingWriter_DropsTooLargeUpsert(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
