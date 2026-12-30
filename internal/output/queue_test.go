@@ -383,6 +383,138 @@ func TestQueuingWriter_OverflowDropsAddButPreservesDelete(t *testing.T) {
 	assert.Equal(t, broker.Delete, seen["p4-deleted"].evtype)
 }
 
+func TestQueuingWriter_UpdateAfterCapacityDroppedAddIsSentAsAdd(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	metrics := newRecordingQueueMetrics()
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount: 1,
+		QueueSize:   2,
+		Metrics:     metrics,
+	}, false)
+	cfg := testQueuePipelineConfig()
+
+	first := queueTestResource("v1", testQueueKindPod, "default", "p1", "1")
+	require.NoError(t, qw.Write(first, broker.Add, cfg))
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p2", "1"), broker.Add, cfg))
+
+	// A new key's Add at capacity is dropped, so Meshery never receives it.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "1"), broker.Add, cfg))
+	require.Equal(t, 1, metrics.dropCount(DropReasonQueueFull))
+
+	// Free a slot as a worker would, then update the dropped key.
+	key := queuedKeyFor(first)
+	ev, isDelete, stopped := qw.popNextEvent(key)
+	require.False(t, stopped)
+	require.False(t, isDelete)
+	require.NotNil(t, ev)
+	require.False(t, qw.finishSucceededEvent(key))
+
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "2"), broker.Update, cfg))
+	qw.startWorkers()
+	require.Eventually(t, func() bool {
+		qw.mu.Lock()
+		defer qw.mu.Unlock()
+		return len(downstream.snapshot()) == 2 && len(qw.capacityDrops) == 0
+	}, 2*time.Second, time.Millisecond)
+
+	// Once the promoted Add is sent, later updates stay updates.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "3"), broker.Update, cfg))
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 3)
+	var p3 []recordedWrite
+	for _, wr := range writes {
+		if wr.obj.KubernetesResourceMeta.Name == "p3" {
+			p3 = append(p3, wr)
+		}
+	}
+	require.Len(t, p3, 2)
+	assert.Equal(t, broker.Add, p3[0].evtype)
+	assert.Equal(t, "2", p3[0].obj.KubernetesResourceMeta.ResourceVersion)
+	assert.Equal(t, broker.Update, p3[1].evtype)
+	assert.Equal(t, "3", p3[1].obj.KubernetesResourceMeta.ResourceVersion)
+}
+
+func TestQueuingWriter_InFlightDeletePreservesNewerDroppedAdd(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	metrics := newRecordingQueueMetrics()
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount: 1,
+		QueueSize:   1,
+		Metrics:     metrics,
+	}, false)
+	defer qw.Shutdown(false)
+	cfg := testQueuePipelineConfig()
+	pod := queueTestResource("v1", testQueueKindPod, "default", "web-0", "1")
+	other := queueTestResource("v1", testQueueKindPod, "default", "other", "1")
+
+	// Recreate the pod while the previous incarnation's Delete is being sent.
+	downstream.writeFn = func(_ model.KubernetesResource, event broker.EventType, _ config.PipelineConfig) error {
+		if event == broker.Delete {
+			require.NoError(t, qw.Write(other, broker.Add, cfg))
+			require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "2"), broker.Add, cfg))
+		}
+		return nil
+	}
+	require.NoError(t, qw.Write(pod, broker.Delete, cfg))
+	require.True(t, qw.processNextItem())
+	require.Equal(t, 1, metrics.dropCount(DropReasonQueueFull))
+	require.True(t, qw.processNextItem()) // Free the slot occupied by other.
+
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "3"), broker.Update, cfg))
+	require.True(t, qw.processNextItem())
+	writes := downstream.snapshot()
+	require.Len(t, writes, 3)
+	assert.Equal(t, broker.Add, writes[2].evtype)
+	assert.Equal(t, "3", writes[2].obj.KubernetesResourceMeta.ResourceVersion)
+}
+
+func TestQueuingWriter_DeleteAfterCapacityDroppedAddStaysDelete(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	metrics := newRecordingQueueMetrics()
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount: 1,
+		QueueSize:   2,
+		Metrics:     metrics,
+	}, false)
+	cfg := testQueuePipelineConfig()
+
+	first := queueTestResource("v1", testQueueKindPod, "default", "p1", "1")
+	require.NoError(t, qw.Write(first, broker.Add, cfg))
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p2", "1"), broker.Add, cfg))
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "1"), broker.Add, cfg))
+	require.Equal(t, 1, metrics.dropCount(DropReasonQueueFull))
+
+	key := queuedKeyFor(first)
+	ev, isDelete, stopped := qw.popNextEvent(key)
+	require.False(t, stopped)
+	require.False(t, isDelete)
+	require.NotNil(t, ev)
+	require.False(t, qw.finishSucceededEvent(key))
+
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "2"), broker.Delete, cfg))
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 2)
+	var p3 *recordedWrite
+	for i := range writes {
+		if writes[i].obj.KubernetesResourceMeta.Name == "p3" {
+			p3 = &writes[i]
+		}
+	}
+	require.NotNil(t, p3)
+	assert.Equal(t, broker.Delete, p3.evtype)
+	assert.Equal(t, "2", p3.obj.KubernetesResourceMeta.ResourceVersion)
+}
+
 func TestQueuingWriter_RetryPreservesPayloadOnFailure(t *testing.T) {
 	defer goleak.VerifyNone(t)
 
