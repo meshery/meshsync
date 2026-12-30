@@ -273,6 +273,21 @@ func (w *QueuingWriter) Write(
 	return nil
 }
 
+func (w *QueuingWriter) recordCapacityDropLocked(key queuedKey, evtype broker.EventType, obj model.KubernetesResource) {
+	// A relist can report a replacement object as an Update. Preserve
+	// recovery only for keys whose Add was already dropped.
+	var uid string
+	if obj.KubernetesResourceMeta != nil {
+		uid = obj.KubernetesResourceMeta.Uid
+	}
+	previous, marked := w.capacityDrops[key]
+	replaced := marked && uid != "" && uid != previous.uid
+	if evtype == broker.Add || (evtype == broker.Update && replaced) {
+		w.seq++
+		w.capacityDrops[key] = capacityDrop{seq: w.seq, uid: uid}
+	}
+}
+
 // enforceCapacityLocked checks the QueueSize bound while w.mu is held. It
 // returns (nil, true) when an Add/Update was dropped, (ErrQueueClosed, false)
 // if Shutdown occurred while a Delete was waiting, or (nil, false) when the
@@ -283,14 +298,7 @@ func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.Event
 	}
 
 	if evtype != broker.Delete {
-		if evtype == broker.Add {
-			w.seq++
-			drop := capacityDrop{seq: w.seq}
-			if obj.KubernetesResourceMeta != nil {
-				drop.uid = obj.KubernetesResourceMeta.Uid
-			}
-			w.capacityDrops[key] = drop
-		}
+		w.recordCapacityDropLocked(key, evtype, obj)
 		w.dropCount++
 		if w.dropCount == 1 || w.dropCount%defaultDropLogInterval == 0 {
 			w.logWarnf(

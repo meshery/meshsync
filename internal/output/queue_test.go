@@ -1434,7 +1434,11 @@ func TestFilteredDeleteRetiresOnlyMatchingCapacityDrop(t *testing.T) {
 	pod.KubernetesResourceMeta.Uid = "old"
 	require.NoError(t, q.Write(pod, broker.Add, cfg))
 	pod.KubernetesResourceMeta.Uid = "new"
-	require.NoError(t, q.Write(pod, broker.Add, cfg))
+	require.NoError(t, q.Write(pod, broker.Update, cfg))
+	other := queueTestResource("v1", testQueueKindPod, "default", "other", "1")
+	other.KubernetesResourceMeta.Uid = "other"
+	require.NoError(t, q.Write(other, broker.Update, cfg))
+	require.NotContains(t, q.capacityDrops, queuedKeyFor(other))
 	deleted := &unstructured.Unstructured{}
 	deleted.SetAPIVersion("v1")
 	deleted.SetKind(testQueueKindPod)
