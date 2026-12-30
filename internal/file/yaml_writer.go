@@ -68,8 +68,9 @@ func (w *YAMLWriter) Write(data any) (int, error) {
 }
 
 // Interrupt makes a blocked Write and every later one fail, and keeps what was
-// written. It works for pipes and similar files; writes to a regular file cannot
-// be interrupted. It does not take the lock, which a blocked Write holds.
+// written. It works for pipes and similar files, except named pipes on macOS;
+// writes to those and to a regular file cannot be interrupted. It does not take
+// the lock, which a blocked Write holds.
 func (w *YAMLWriter) Interrupt() {
 	if w == nil || w.descriptor == nil {
 		return

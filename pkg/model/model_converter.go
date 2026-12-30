@@ -8,9 +8,11 @@ import (
 	"slices"
 	"strings"
 
+	gofrsuuid "github.com/gofrs/uuid"
 	"github.com/google/uuid"
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/orchestration"
+	krmodel "github.com/meshery/schemas/models/v1beta3/kubernetes_resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -30,6 +32,30 @@ const redactedSecretPlaceholder = "[REDACTED]"
 
 // secretKind is the Kubernetes Kind for which Secret redaction applies.
 const secretKind = "Secret"
+
+// eventKind is the Kubernetes Kind for both core v1 and events.k8s.io/v1 Events.
+const eventKind = "Event"
+
+var eventSpecKeys = []string{
+	"reason",
+	"note",
+	"message",
+	"type",
+	"regarding",
+	"involvedObject",
+	"series",
+	"action",
+	"eventTime",
+	"reportingController",
+	"reportingComponent",
+	"reportingInstance",
+	"source",
+	"firstTimestamp",
+	"lastTimestamp",
+	"deprecatedSource",
+	"deprecatedFirstTimestamp",
+	"deprecatedLastTimestamp",
+}
 
 // lastAppliedConfigAnnotation is the annotation kubectl apply writes with the
 // full manifest it applied. For a Secret that manifest includes data,
@@ -100,22 +126,22 @@ func marshalOpaqueField(v interface{}, redact bool) string {
 	return string(raw)
 }
 
-func appendKeyValue(kvs []*KubernetesKeyValue, kind, k, val string, patternResource *uuid.UUID) ([]*KubernetesKeyValue, *uuid.UUID) {
+func appendKeyValue(kvs []*KubernetesKeyValue, kind, k, val string, patternResource *gofrsuuid.UUID) ([]*KubernetesKeyValue, *gofrsuuid.UUID) {
 	kvs = append(kvs, &KubernetesKeyValue{
 		Kind:  kind,
 		Key:   k,
 		Value: val,
 	})
 	if kind == KindLabel && k == orchestration.ResourceSourceDesignIdLabelKey {
-		if id, err := uuid.Parse(val); err == nil {
+		if id, err := gofrsuuid.FromString(val); err == nil {
 			patternResource = &id
 		}
 	}
 	return kvs, patternResource
 }
 
-func extractKeyValues(raw interface{}, kind string) ([]*KubernetesKeyValue, *uuid.UUID) {
-	var patternResource *uuid.UUID
+func extractKeyValues(raw interface{}, kind string) ([]*KubernetesKeyValue, *gofrsuuid.UUID) {
+	var patternResource *gofrsuuid.UUID
 	switch m := raw.(type) {
 	case map[string]interface{}:
 		keys := make([]string, 0, len(m))
@@ -202,8 +228,10 @@ func ParseList(
 	clusterID string,
 ) KubernetesResource {
 	result := KubernetesResource{
-		APIVersion: object.GetAPIVersion(),
-		Kind:       object.GetKind(),
+		KubernetesResource: krmodel.KubernetesResource{
+			APIVersion: object.GetAPIVersion(),
+			Kind:       object.GetKind(),
+		},
 	}
 
 	processorInstance := GetProcessorInstanceForResource(result.APIVersion, result.Kind)
@@ -231,22 +259,28 @@ func ParseList(
 			GenerateName:               generateName,
 			Namespace:                  object.GetNamespace(),
 			SelfLink:                   selfLink,
-			UID:                        string(object.GetUID()),
+			Uid:                        string(object.GetUID()),
 			ResourceVersion:            object.GetResourceVersion(),
 			Generation:                 object.GetGeneration(),
 			CreationTimestamp:          creationTS,
 			DeletionTimestamp:          deletionTS,
 			DeletionGracePeriodSeconds: int64FromMap(metaMap, "deletionGracePeriodSeconds"),
 			ClusterName:                clusterName,
-			Labels:                     labels,
-			Annotations:                annotations,
+			Labels:                     &labels,
+			Annotations:                &annotations,
 		}
 		if finalizers, ok := metaMap["finalizers"]; ok {
 			meta.Finalizers = marshalField(finalizers)
 		}
 		// metadata.managedFields is intentionally NOT captured (see contract note).
-		if ownerReferences, ok := metaMap["ownerReferences"]; ok {
-			meta.OwnerReferences = marshalField(ownerReferences)
+		// An empty string means no owner. A malformed value stays nil: ownership is not known.
+		rawOwners := metaMap["ownerReferences"]
+		if refs, ok := rawOwners.([]interface{}); ok || rawOwners == nil {
+			owners := ""
+			if len(refs) > 0 {
+				owners = marshalField(refs)
+			}
+			meta.OwnerReferences = &owners
 		}
 		result.KubernetesResourceMeta = meta
 		result.PatternResource = patternResource
@@ -258,6 +292,7 @@ func ParseList(
 	if status, ok := object.Object["status"]; ok && status != nil {
 		result.Status = &KubernetesResourceStatus{Attribute: marshalField(status)}
 	}
+	populateEventAttributes(&result, object.Object)
 	if immutable, ok := object.Object["immutable"]; ok {
 		result.Immutable = marshalField(immutable)
 	}
@@ -274,6 +309,9 @@ func ParseList(
 	if objType, ok := object.Object["type"]; ok {
 		result.Type = marshalField(objType)
 	}
+	if additional := extractAdditionalFields(object.Object, isKubernetesEvent(result.APIVersion, result.Kind)); len(additional) > 0 {
+		result.AdditionalFields = marshalField(additional)
+	}
 
 	result.ClusterID = clusterID
 	if processorInstance != nil {
@@ -283,6 +321,107 @@ func ParseList(
 	SetID(&result)
 
 	return result
+}
+
+func isKubernetesEvent(apiVersion, kind string) bool {
+	if kind != eventKind {
+		return false
+	}
+	return apiVersion == "v1" || strings.HasPrefix(apiVersion, "events.k8s.io/")
+}
+
+func populateEventAttributes(result *KubernetesResource, obj map[string]interface{}) {
+	if result == nil || !isKubernetesEvent(result.APIVersion, result.Kind) || obj == nil {
+		return
+	}
+	if result.Spec == nil {
+		if specMap := extractEventSpecMap(obj); len(specMap) > 0 {
+			result.Spec = &KubernetesResourceSpec{Attribute: marshalField(specMap)}
+		}
+	}
+	if result.Status == nil {
+		if statusMap := extractEventStatusMap(obj); len(statusMap) > 0 {
+			result.Status = &KubernetesResourceStatus{Attribute: marshalField(statusMap)}
+		}
+	}
+}
+
+func extractEventSpecMap(obj map[string]interface{}) map[string]interface{} {
+	specMap := make(map[string]interface{})
+	for _, key := range eventSpecKeys {
+		if val, ok := obj[key]; ok && val != nil {
+			specMap[key] = val
+		}
+	}
+	return specMap
+}
+
+func extractEventStatusMap(obj map[string]interface{}) map[string]interface{} {
+	statusMap := make(map[string]interface{})
+	if count, ok := obj["count"]; ok && count != nil {
+		statusMap["count"] = count
+		return statusMap
+	}
+	if depCount, ok := obj["deprecatedCount"]; ok && depCount != nil {
+		statusMap["count"] = depCount
+		return statusMap
+	}
+	if series, ok := obj["series"].(map[string]interface{}); ok {
+		if sc, ok := series["count"]; ok && sc != nil {
+			statusMap["count"] = sc
+		}
+	}
+	return statusMap
+}
+
+// knownTopLevelKeys lists top-level Kubernetes object keys already mapped to
+// dedicated fields on KubernetesResource.
+var knownTopLevelKeys = map[string]struct{}{
+	"apiVersion": {},
+	"kind":       {},
+	"metadata":   {},
+	"spec":       {},
+	"status":     {},
+	"immutable":  {},
+	"data":       {},
+	"binaryData": {},
+	"stringData": {},
+	"type":       {},
+}
+
+func extractAdditionalFields(obj map[string]interface{}, isEvent bool) map[string]interface{} {
+	if obj == nil {
+		return nil
+	}
+	var additional map[string]interface{}
+	for key, val := range obj {
+		if val == nil {
+			continue
+		}
+		if _, known := knownTopLevelKeys[key]; known {
+			continue
+		}
+		if isEvent && isEventTopLevelKey(key) {
+			continue
+		}
+		if additional == nil {
+			additional = make(map[string]interface{})
+		}
+		additional[key] = val
+	}
+	return additional
+}
+
+func isEventTopLevelKey(key string) bool {
+	if key == "count" || key == "deprecatedCount" {
+		return true
+	}
+	for _, k := range eventSpecKeys {
+		if k == key {
+			return true
+		}
+	}
+	return false
 }
 
 func IsObject(obj KubernetesResource) bool {
@@ -312,8 +451,12 @@ func SetID(obj *KubernetesResource) {
 		obj.ID = id
 		obj.KubernetesResourceMeta.ID = id
 
-		assignKeyValueIDs(id, obj.KubernetesResourceMeta.Labels)
-		assignKeyValueIDs(id, obj.KubernetesResourceMeta.Annotations)
+		if obj.KubernetesResourceMeta.Labels != nil {
+			assignKeyValueIDs(id, *obj.KubernetesResourceMeta.Labels)
+		}
+		if obj.KubernetesResourceMeta.Annotations != nil {
+			assignKeyValueIDs(id, *obj.KubernetesResourceMeta.Annotations)
+		}
 
 		if obj.Spec != nil {
 			obj.Spec.ID = id

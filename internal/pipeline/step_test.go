@@ -253,3 +253,27 @@ func TestStartInformersExec_NilGuards(t *testing.T) {
 		}
 	})
 }
+
+func TestStepExec_NilReceiverDoesNotPanic(t *testing.T) {
+	t.Run("nil RegisterInformer", func(t *testing.T) {
+		var step *RegisterInformer
+		res := step.Exec(&Request{})
+		if res == nil || res.Error == nil {
+			t.Fatalf("expected non-nil result error for nil RegisterInformer, got %#v", res)
+		}
+		if got := meshkiterrors.GetCode(res.Error); got != ErrNilInformerFactoryCode {
+			t.Fatalf("error code = %q, want %q", got, ErrNilInformerFactoryCode)
+		}
+	})
+
+	t.Run("nil StartInformers", func(t *testing.T) {
+		var step *StartInformers
+		res := step.Exec(&Request{})
+		if res == nil || res.Error == nil {
+			t.Fatalf("expected non-nil result error for nil StartInformers, got %#v", res)
+		}
+		if got := meshkiterrors.GetCode(res.Error); got != ErrNilInformerFactoryCode {
+			t.Fatalf("error code = %q, want %q", got, ErrNilInformerFactoryCode)
+		}
+	})
+}

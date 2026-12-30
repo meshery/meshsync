@@ -22,19 +22,19 @@ func TestInMemoryDeduplicatorStreamingWriter(t *testing.T) {
 
 	resource1 := model.KubernetesResource{
 		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
-			UID: "abc-123",
+			Uid: "abc-123",
 		},
 	}
 
 	resource2 := model.KubernetesResource{
 		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
-			UID: "abc-123", // same UID, should be skipped
+			Uid: "abc-123", // same UID, should be skipped
 		},
 	}
 
 	resource3 := model.KubernetesResource{
 		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
-			UID: "def-456",
+			Uid: "def-456",
 		},
 	}
 
@@ -57,8 +57,8 @@ func TestInMemoryDeduplicatorStreamingWriter(t *testing.T) {
 	assert.Len(t, mock.written, 4)
 
 	// Verify ordering and UID correctness
-	assert.Equal(t, "abc-123", mock.written[0].KubernetesResourceMeta.UID)
-	assert.Equal(t, "def-456", mock.written[1].KubernetesResourceMeta.UID)
+	assert.Equal(t, "abc-123", mock.written[0].KubernetesResourceMeta.Uid)
+	assert.Equal(t, "def-456", mock.written[1].KubernetesResourceMeta.Uid)
 	assert.Nil(t, mock.written[2].KubernetesResourceMeta)
 	assert.Nil(t, mock.written[3].KubernetesResourceMeta)
 }
@@ -92,7 +92,7 @@ type blockingUIDWriter struct {
 }
 
 func (w *blockingUIDWriter) Write(obj model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
-	if obj.KubernetesResourceMeta != nil && obj.KubernetesResourceMeta.UID == w.blockUID {
+	if obj.KubernetesResourceMeta != nil && obj.KubernetesResourceMeta.Uid == w.blockUID {
 		close(w.started)
 		<-w.release
 	}

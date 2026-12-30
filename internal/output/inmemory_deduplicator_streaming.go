@@ -34,7 +34,7 @@ func (w *InMemoryDeduplicatorStreamingWriter) Write(
 ) error {
 	uid := ""
 	if obj.KubernetesResourceMeta != nil {
-		uid = obj.KubernetesResourceMeta.UID
+		uid = obj.KubernetesResourceMeta.Uid
 	}
 
 	// Case 1: No UID — treat as unique and write without touching seenUIDs.

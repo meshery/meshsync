@@ -157,24 +157,23 @@ func TestWaitForShutdownStopsAfterDuration(t *testing.T) {
 	}
 }
 
-// TestDetermineUseCRDFlagAndFallbackOnNotFound verifies that a NotFound CR
-// disables CRD-backed config mode and falls back to GetMeshsyncCRDConfigsLocal.
-func TestDetermineUseCRDFlagAndFallbackOnNotFound(t *testing.T) {
-	log := newLibTestLogger(t)
+// TestNoCRUsesDefaultWatchList verifies that a NotFound CR selects the
+// default watch-list.
+func TestNoCRUsesDefaultWatchList(t *testing.T) {
 	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
 	dynamicClient.PrependReactor("get", "meshsyncs", func(_ k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "meshery.io", Resource: "meshsyncs"}, "meshery-meshsync")
 	})
 
-	kubeClient := &mesherykube.Client{DynamicKubeClient: dynamicClient}
-	useCRD := determineUseCRDFlag(Options{OutputMode: config.OutputModeBroker}, log, kubeClient)
-	assert.False(t, useCRD, "determineUseCRDFlag must return false when MeshSync CR is not found")
+	cr, err := readMeshsyncCR(context.Background(), context.Background(), newLibTestLogger(t), &mesherykube.Client{DynamicKubeClient: dynamicClient})
+	require.NoError(t, err)
+	assert.Nil(t, cr)
 
-	crdCfg, err := getMeshsyncCRDConfigs(useCRD, kubeClient)
+	got, err := watchListFromCR(cr)
 	require.NoError(t, err)
-	localCfg, err := config.GetMeshsyncCRDConfigsLocal()
+	want, err := config.GetMeshsyncCRDConfigsLocal()
 	require.NoError(t, err)
-	assert.Equal(t, localCfg, crdCfg)
+	assert.Equal(t, want, got)
 }
 
 type stubDiscoverer struct {
@@ -327,30 +326,15 @@ func TestRunAndWaitForShutdownNilContext(t *testing.T) {
 	})
 }
 
-func TestNilKubeClientInCRDHelpers(t *testing.T) {
-	t.Run("determineUseCRDFlag returns false for nil kubeClient", func(t *testing.T) {
-		var got bool
-		require.NotPanics(t, func() {
-			got = determineUseCRDFlag(Options{OutputMode: config.OutputModeBroker}, nil, nil)
-		})
-		assert.False(t, got)
-	})
-
-	t.Run("getMeshsyncCRDConfigs returns error for nil kubeClient when useCRDFlag is true", func(t *testing.T) {
-		var cfg *config.MeshsyncConfig
-		var err error
-		require.NotPanics(t, func() {
-			cfg, err = getMeshsyncCRDConfigs(true, nil)
-		})
-		assert.Nil(t, cfg)
-		require.Error(t, err)
-	})
-
-	t.Run("getMeshsyncCRDConfigs falls back to local config when useCRDFlag is false", func(t *testing.T) {
-		cfg, err := getMeshsyncCRDConfigs(false, nil)
+func TestStartupReadsWithoutClients(t *testing.T) {
+	for _, client := range []*mesherykube.Client{nil, {}} {
+		cr, err := readMeshsyncCR(context.Background(), context.Background(), nil, client)
 		require.NoError(t, err)
-		assert.NotNil(t, cfg)
-	})
+		assert.Nil(t, cr)
+		id, err := waitForClusterID(context.Background(), context.Background(), nil, client)
+		require.NoError(t, err)
+		assert.Empty(t, id)
+	}
 }
 
 func newCRDWatchListKubeConfig(t *testing.T, crdWatchListJSON string, onCRDGet func()) []byte {
@@ -471,9 +455,8 @@ func TestConcurrentEmbeddedRunsDoNotRaceOnStartupConfig(t *testing.T) {
 	for i := range workers {
 		var crdHits atomic.Int32
 		kubeCfg := newCRDWatchListKubeConfig(t, `[{"Resource":"pods.v1.","Events":["ADDED"]}]`, func() {
-			// determineUseCRDFlag fetches the CRD once, then getMeshsyncCRDConfigs
-			// fetches it again right before Run enters startup config setup.
-			if crdHits.Add(1) == 2 {
+			// Run reads the CR once, before it enters startup config setup.
+			if crdHits.Add(1) == 1 {
 				arrived <- struct{}{}
 				timer := time.NewTimer(5 * time.Second)
 				defer timer.Stop()
