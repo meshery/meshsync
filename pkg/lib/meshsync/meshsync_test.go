@@ -331,7 +331,9 @@ func TestStartupReadsWithoutClients(t *testing.T) {
 		cr, err := readMeshsyncCR(context.Background(), context.Background(), nil, client)
 		require.NoError(t, err)
 		assert.Nil(t, cr)
-		require.NoError(t, waitForClusterID(context.Background(), context.Background(), nil, client))
+		id, err := waitForClusterID(context.Background(), context.Background(), nil, client)
+		require.NoError(t, err)
+		assert.Empty(t, id)
 	}
 }
 

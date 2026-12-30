@@ -128,19 +128,23 @@ func servesMeshsyncCRD(ctx context.Context, kubeClient *mesherykube.Client) bool
 }
 
 // waitForClusterID retries the cluster ID lookup, because every resource
-// carries the ID. The client caches it for meshsync.New. When the API server
-// refuses the lookup, MeshSync runs without an ID.
-func waitForClusterID(readCtx, retryCtx context.Context, log logger.Handler, kubeClient *mesherykube.Client) error {
+// carries the ID. When the API server refuses the lookup, MeshSync runs without
+// an ID.
+func waitForClusterID(readCtx, retryCtx context.Context, log logger.Handler, kubeClient *mesherykube.Client) (string, error) {
 	if kubeClient == nil || kubeClient.KubeClient == nil {
-		return nil
+		return "", nil
 	}
-	return retryStartupRead(readCtx, retryCtx, log, "the cluster ID", func(ctx context.Context) error {
-		_, err := kubeClient.ClusterID(ctx)
+	var clusterID string
+	err := retryStartupRead(readCtx, retryCtx, log, "the cluster ID", func(ctx context.Context) error {
+		id, err := kubeClient.ClusterID(ctx)
 		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
+			logWarnf(log, "meshsync: running without a cluster ID: %v", err)
 			return nil
 		}
+		clusterID = id
 		return err
 	})
+	return clusterID, err
 }
 
 // watchListFromCR returns the watch-list of cr, or the default one when the

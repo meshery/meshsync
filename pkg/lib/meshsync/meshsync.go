@@ -87,7 +87,8 @@ func runWithPlatformRegistry(
 	if err != nil {
 		return startupError(options, err)
 	}
-	if err = waitForClusterID(readCtx, retryCtx, log, kubeClient); err != nil {
+	clusterID, err := waitForClusterID(readCtx, retryCtx, log, kubeClient)
+	if err != nil {
 		return startupError(options, err)
 	}
 
@@ -232,6 +233,7 @@ func runWithPlatformRegistry(
 	} else {
 		registry.Register(model.PlatformKubernetes, func() (discovery.Discoverer, error) {
 			return k8sdiscovery.New(k8sdiscovery.Options{
+				ClusterID:  clusterID,
 				Config:     cfg,
 				KubeClient: kubeClient,
 				Log:        normalizeLogger(log),

@@ -23,8 +23,9 @@ import (
 )
 
 // Options holds what the Kubernetes Discoverer needs. The first group mirrors
-// the arguments of meshsync.New.
+// the arguments of meshsync.NewWithClusterID.
 type Options struct {
+	ClusterID        string
 	Config           config.Handler
 	KubeClient       *mesherykube.Client
 	Log              logger.Handler
@@ -70,7 +71,8 @@ var _ discovery.Discoverer = (*Discoverer)(nil)
 // New builds a Kubernetes Discoverer. It constructs the meshsync.Handler the
 // same way pkg/lib/meshsync.Run did before the Discoverer existed.
 func New(opts Options) (*Discoverer, error) {
-	h, err := meshsync.New(
+	h, err := meshsync.NewWithClusterID(
+		opts.ClusterID,
 		opts.Config,
 		opts.KubeClient,
 		opts.Log,
@@ -99,9 +101,8 @@ func (d *Discoverer) Platform() string {
 	return model.PlatformKubernetes
 }
 
-// ScopeID returns the cluster ID (the kube-system namespace UID). A failed
-// lookup is logged by meshsync.New and leaves it empty; an absent typed client
-// also leaves it empty.
+// ScopeID returns the cluster ID (the kube-system namespace UID) from
+// Options.ClusterID. It is empty when the ID is not known.
 func (d *Discoverer) ScopeID(_ context.Context) (string, error) {
 	if d == nil || d.handler == nil {
 		return "", nil

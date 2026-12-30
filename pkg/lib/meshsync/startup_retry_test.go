@@ -302,6 +302,38 @@ func TestRunStopsWhenAStartupReadHangs(t *testing.T) {
 	t.Run("sync timeout", func(t *testing.T) { run(t, crPath, WithExitAfterSync(300*time.Millisecond)) })
 }
 
+// When the API server refuses the cluster ID lookup, Run must not ask again: a
+// second request would have no time limit.
+func TestRunReadsARefusedClusterIDOnce(t *testing.T) {
+	for _, status := range []int{http.StatusForbidden, http.StatusNotFound} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			kubeConfig := startupKubeAPI(t,
+				failedReads{kubeSystemPath, 1, 1, status},
+				failedReads{kubeSystemPath, 2, math.MaxInt, 0})
+			assert.Equal(t, map[string]string{podKind: ""}, runForResources(t, kubeConfig))
+		})
+	}
+	t.Run("short stop after", func(t *testing.T) {
+		done := make(chan error, 1)
+		kubeConfig := startupKubeAPI(t,
+			failedReads{kubeSystemPath, 1, 1, http.StatusForbidden},
+			failedReads{kubeSystemPath, 2, math.MaxInt, 0})
+		go func() {
+			done <- Run(newLibTestLogger(t),
+				WithKubeConfig(kubeConfig),
+				WithOutputMode(config.OutputModeFile),
+				WithOutputFileName(filepath.Join(t.TempDir(), "out.yaml")),
+				WithStopAfterDuration(300*time.Millisecond))
+		}()
+		select {
+		case err := <-done:
+			require.NoError(t, err)
+		case <-time.After(startupReadMinTimeout):
+			t.Fatal("Run asked for the cluster ID again")
+		}
+	})
+}
+
 func TestStartupReadTimeout(t *testing.T) {
 	assert.Equal(t, startupReadMaxTimeout, startupReadTimeout(context.Background()))
 	for left, want := range map[time.Duration]time.Duration{
