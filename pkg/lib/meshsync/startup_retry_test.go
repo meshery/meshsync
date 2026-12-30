@@ -38,7 +38,8 @@ var statusReasons = map[int]metav1.StatusReason{
 	http.StatusServiceUnavailable: metav1.StatusReasonServiceUnavailable,
 }
 
-// failedReads answers the requests from first to last for path with status.
+// failedReads answers the requests from first to last for path with status. A
+// zero status leaves them without an answer.
 type failedReads struct {
 	path        string
 	first, last int
@@ -59,6 +60,10 @@ func startupKubeAPI(t *testing.T, fails ...failedReads) []byte {
 		mu.Unlock()
 		for _, f := range fails {
 			if f.path == r.URL.Path && n >= f.first && n <= f.last {
+				if f.status == 0 {
+					<-r.Context().Done()
+					return
+				}
 				writeStatus(w, f.status, string(statusReasons[f.status]))
 				return
 			}
@@ -177,6 +182,14 @@ func TestRunRetriesStartupReads(t *testing.T) {
 			want:  podsOnly,
 		},
 		{
+			name: "no permission at first and the CRD check fails",
+			fails: []failedReads{
+				{crPath, 1, 1, http.StatusForbidden},
+				{crGroupPath, 1, 1, http.StatusServiceUnavailable},
+			},
+			want: podsOnly,
+		},
+		{
 			name: "no permission and the CRD is not installed",
 			fails: []failedReads{
 				{crPath, 1, always, http.StatusForbidden},
@@ -258,4 +271,47 @@ func TestRunShortStopAfterStillStarts(t *testing.T) {
 	}
 	require.NoError(t, run())
 	require.Error(t, run(failedReads{crPath, 1, math.MaxInt, http.StatusServiceUnavailable}))
+}
+
+// A server that accepts a request and never answers must not keep Run waiting.
+func TestRunStopsWhenAStartupReadHangs(t *testing.T) {
+	run := func(t *testing.T, path string, limit OptionsSetter, fails ...failedReads) {
+		t.Helper()
+		t.Parallel()
+		kubeConfig := startupKubeAPI(t, append(fails, failedReads{path, 1, math.MaxInt, 0})...)
+		done := make(chan error, 1)
+		go func() {
+			done <- Run(newLibTestLogger(t),
+				WithKubeConfig(kubeConfig), WithContext(t.Context()),
+				WithOutputMode(config.OutputModeFile),
+				WithOutputFileName(filepath.Join(t.TempDir(), "out.yaml")),
+				limit)
+		}()
+		select {
+		case err := <-done:
+			require.Error(t, err)
+		case <-time.After(startupReadMinTimeout + 5*time.Second):
+			t.Fatal("Run kept waiting for the read")
+		}
+	}
+	noPermission := failedReads{crPath, 1, math.MaxInt, http.StatusForbidden}
+
+	t.Run("CR", func(t *testing.T) { run(t, crPath, WithStopAfterDuration(0)) })
+	t.Run("CRD check", func(t *testing.T) { run(t, crGroupPath, WithStopAfterDuration(0), noPermission) })
+	t.Run("cluster ID", func(t *testing.T) { run(t, kubeSystemPath, WithStopAfterDuration(0)) })
+	t.Run("sync timeout", func(t *testing.T) { run(t, crPath, WithExitAfterSync(300*time.Millisecond)) })
+}
+
+func TestStartupReadTimeout(t *testing.T) {
+	assert.Equal(t, startupReadMaxTimeout, startupReadTimeout(context.Background()))
+	for left, want := range map[time.Duration]time.Duration{
+		time.Hour:        startupReadMaxTimeout,
+		10 * time.Second: 10 * time.Second,
+		time.Second:      startupReadMinTimeout,
+		-time.Second:     startupReadMinTimeout,
+	} {
+		ctx, cancel := context.WithTimeout(context.Background(), left)
+		assert.InDelta(t, want, startupReadTimeout(ctx), float64(time.Second), "%s left", left)
+		cancel()
+	}
 }

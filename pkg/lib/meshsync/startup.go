@@ -16,12 +16,16 @@ import (
 const (
 	startupRetryBaseDelay = 500 * time.Millisecond
 	startupRetryMaxDelay  = 30 * time.Second
+
+	// The Kubernetes clients have no timeout of their own.
+	startupReadMinTimeout = 5 * time.Second
+	startupReadMaxTimeout = 30 * time.Second
 )
 
-// startupContexts returns the context for each startup read and the one that
-// ends the retries. -syncTimeout limits both. -stopAfter limits only the
-// retries, so a short one never cancels a read that works. A run without a time
-// limit retries until its context is done.
+// startupContexts returns the parent context of the startup reads and the
+// context that ends the retries. -syncTimeout limits both. -stopAfter limits
+// only the retries, so a short one never cancels a read that works. A run
+// without a time limit retries until its context is done.
 func startupContexts(options Options) (readCtx, retryCtx context.Context, cancel context.CancelFunc) {
 	switch {
 	case options.exitAfterSync:
@@ -49,9 +53,19 @@ func startupError(options Options, err error) error {
 	}
 }
 
+// startupReadTimeout limits one try, so a server that never answers cannot block
+// startup. It is the time left for retries, but long enough for one read.
+func startupReadTimeout(retryCtx context.Context) time.Duration {
+	deadline, ok := retryCtx.Deadline()
+	if !ok {
+		return startupReadMaxTimeout
+	}
+	return min(max(time.Until(deadline), startupReadMinTimeout), startupReadMaxTimeout)
+}
+
 // retryStartupRead calls read until it succeeds, at least once. When retryCtx is
 // done first, it returns the last error.
-func retryStartupRead(retryCtx context.Context, log logger.Handler, what string, read func() error) error {
+func retryStartupRead(readCtx, retryCtx context.Context, log logger.Handler, what string, read func(context.Context) error) error {
 	backoff := wait.Backoff{
 		Duration: startupRetryBaseDelay,
 		Factor:   2,
@@ -60,7 +74,9 @@ func retryStartupRead(retryCtx context.Context, log logger.Handler, what string,
 		Cap:      startupRetryMaxDelay,
 	}
 	for {
-		err := read()
+		ctx, cancel := context.WithTimeout(readCtx, startupReadTimeout(retryCtx))
+		err := read(ctx)
+		cancel()
 		if err == nil || retryCtx.Err() != nil {
 			return err
 		}
@@ -82,13 +98,13 @@ func readMeshsyncCR(readCtx, retryCtx context.Context, log logger.Handler, kubeC
 		return nil, nil
 	}
 	var cr *unstructured.Unstructured
-	err := retryStartupRead(retryCtx, log, "the MeshSync custom resource", func() error {
-		got, err := config.GetMeshsyncCRD(readCtx, kubeClient.DynamicKubeClient)
+	err := retryStartupRead(readCtx, retryCtx, log, "the MeshSync custom resource", func(ctx context.Context) error {
+		got, err := config.GetMeshsyncCRD(ctx, kubeClient.DynamicKubeClient)
 		switch {
 		case err == nil:
 			cr = got
 			return nil
-		case apierrors.IsNotFound(err), apierrors.IsForbidden(err) && !servesMeshsyncCRD(kubeClient):
+		case apierrors.IsNotFound(err), apierrors.IsForbidden(err) && !servesMeshsyncCRD(ctx, kubeClient):
 			return nil
 		default:
 			return config.ErrInitConfig(err)
@@ -98,12 +114,16 @@ func readMeshsyncCR(readCtx, retryCtx context.Context, log logger.Handler, kubeC
 }
 
 // servesMeshsyncCRD reports whether the MeshSync CRD may be installed. Without
-// permission, the API server answers Forbidden even when it is not.
-func servesMeshsyncCRD(kubeClient *mesherykube.Client) bool {
+// permission, the API server answers Forbidden even when it is not. Only
+// NotFound means it is not installed. After any other error the CR may exist, so
+// startup keeps retrying instead of using the default watch-list.
+func servesMeshsyncCRD(ctx context.Context, kubeClient *mesherykube.Client) bool {
 	if kubeClient.KubeClient == nil {
 		return true
 	}
-	_, err := kubeClient.KubeClient.Discovery().ServerResourcesForGroupVersion(config.MeshsyncCRGroupVersion())
+	// ServerResourcesForGroupVersion takes no context.
+	err := kubeClient.KubeClient.Discovery().RESTClient().Get().
+		AbsPath("/apis", config.MeshsyncCRGroupVersion()).Do(ctx).Error()
 	return !apierrors.IsNotFound(err)
 }
 
@@ -114,8 +134,8 @@ func waitForClusterID(readCtx, retryCtx context.Context, log logger.Handler, kub
 	if kubeClient == nil || kubeClient.KubeClient == nil {
 		return nil
 	}
-	return retryStartupRead(retryCtx, log, "the cluster ID", func() error {
-		_, err := kubeClient.ClusterID(readCtx)
+	return retryStartupRead(readCtx, retryCtx, log, "the cluster ID", func(ctx context.Context) error {
+		_, err := kubeClient.ClusterID(ctx)
 		if apierrors.IsForbidden(err) || apierrors.IsNotFound(err) {
 			return nil
 		}
