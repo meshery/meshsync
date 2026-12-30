@@ -492,9 +492,9 @@ func TestGetMeshsyncCRDNilClient(t *testing.T) {
 			var err error
 			var crd interface{}
 			if tc.untyped {
-				crd, err = GetMeshsyncCRD(nil)
+				crd, err = GetMeshsyncCRD(context.Background(), nil)
 			} else {
-				crd, err = GetMeshsyncCRD(tc.client)
+				crd, err = GetMeshsyncCRD(context.Background(), tc.client)
 			}
 			if crd != (*unstructured.Unstructured)(nil) {
 				t.Fatalf("expected nil CRD, got %v", crd)
@@ -504,16 +504,6 @@ func TestGetMeshsyncCRDNilClient(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("GetMeshsyncCRDConfigs nil client", func(t *testing.T) {
-		cfg, err := GetMeshsyncCRDConfigs(nil)
-		if cfg != nil {
-			t.Fatalf("expected nil config, got %v", cfg)
-		}
-		if got := meshkiterrors.GetCode(err); got != ErrInitConfigCode {
-			t.Fatalf("error code = %q, want %q (err=%v)", got, ErrInitConfigCode, err)
-		}
-	})
 }
 
 func TestWatchMeshsyncCRNilClientAndContext(t *testing.T) {

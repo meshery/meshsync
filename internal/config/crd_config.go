@@ -40,37 +40,6 @@ var (
 	resource  = "meshsyncs"        // Name of the Resource
 )
 
-func GetMeshsyncCRDConfigs(dyClient dynamic.Interface) (*MeshsyncConfig, error) {
-	// make a call to get the custom resource
-	crd, err := GetMeshsyncCRD(dyClient)
-
-	if err != nil {
-		return nil, ErrInitConfig(err)
-	}
-
-	cfg, err := ParseMeshsyncCR(crd)
-	if err == nil {
-		return cfg, nil
-	}
-	// A reload that fails to parse keeps the running config, but at startup
-	// there is none: an error here makes MeshSync watch its default set, which
-	// includes kinds the watch-list left out. If only the tier-config is
-	// invalid, keep the watch-list and ignore the tier-config instead.
-	withoutTier, withoutTierErr := ParseMeshsyncCR(withoutTierConfig(crd))
-	if withoutTierErr != nil {
-		return nil, err
-	}
-	tierConfigErrorReporter(ErrInvalidTierConfig(err))
-	return withoutTier, nil
-}
-
-// withoutTierConfig returns a copy of crd whose watch-list has no tier-config.
-func withoutTierConfig(crd *unstructured.Unstructured) *unstructured.Unstructured {
-	stripped := crd.DeepCopy()
-	unstructured.RemoveNestedField(stripped.Object, "spec", "watch-list", "data", TierConfigKey)
-	return stripped
-}
-
 // ParseMeshsyncCR turns a MeshSync custom resource into a MeshsyncConfig. It is
 // shared by the one-off read at startup and the MeshSync CR watch, so both
 // apply exactly the same parsing and whitelist/blacklist validation.
@@ -160,13 +129,18 @@ func isNilDynamicClient(dyClient dynamic.Interface) bool {
 	}
 }
 
-func GetMeshsyncCRD(dyClient dynamic.Interface) (*unstructured.Unstructured, error) {
+// MeshsyncCRGroupVersion returns the API group and version of the MeshSync CR.
+func MeshsyncCRGroupVersion() string {
+	return schema.GroupVersion{Group: group, Version: version}.String()
+}
+
+func GetMeshsyncCRD(ctx context.Context, dyClient dynamic.Interface) (*unstructured.Unstructured, error) {
 	if isNilDynamicClient(dyClient) {
 		return nil, ErrNilDynamicClient()
 	}
 	// initialize the group version resource to access the custom resource
 	gvr := schema.GroupVersionResource{Version: version, Group: group, Resource: resource}
-	return dyClient.Resource(gvr).Namespace(namespace).Get(context.TODO(), crName, metav1.GetOptions{})
+	return dyClient.Resource(gvr).Namespace(namespace).Get(ctx, crName, metav1.GetOptions{})
 }
 
 // WatchMeshsyncCR opens a watch on the MeshSync custom resource alone. With no
@@ -663,14 +637,11 @@ func populateConfigsFromMap(data map[string]string, strictTierConfig bool) (*Mes
 }
 
 // applyTierConfig parses the optional tier-config key onto cfg. When strict is
-// true (hot-reload), any error is returned so callers keep the active config.
-//
-// When strict is false (startup), malformed tier-config (mode/infra/JSON) is
-// reported loudly and stays non-fatal so it never takes down legacy discovery.
-// An invalid depth specification, or any error in a tier-config that declares
-// depth, is returned via ErrInitConfig like any other invalid watch-list
-// instead: dropping that tier-config would silently revert its shallow kinds to
-// full. Startup has no active config to keep; see GetMeshsyncCRDConfigs.
+// true (hot-reload), any error is returned so callers keep the active config,
+// shallow kinds included. When strict is false (startup), there is no active
+// config to keep: the error is reported loudly and only the tier-config is
+// ignored. Failing instead would make MeshSync watch its default set, which
+// includes kinds the watch-list left out.
 func applyTierConfig(cfg *MeshsyncConfig, data map[string]string, strict bool) error {
 	if cfg == nil {
 		return nil
@@ -680,36 +651,12 @@ func applyTierConfig(cfg *MeshsyncConfig, data map[string]string, strict bool) e
 		if strict {
 			return tierErr
 		}
-		if errors.GetCode(tierErr) == ErrInvalidDiscoveryDepthCode {
-			return ErrInitConfig(tierErr)
-		}
-		if declaresDepth(data[TierConfigKey]) {
-			return ErrInitConfig(ErrInvalidDiscoveryDepth(fmt.Sprintf(
-				"tier-config sets depth but has another error, and ignoring it would revert shallow kinds to full: %s",
-				errors.GetLDescription(tierErr),
-			)))
-		}
 		tierConfigErrorReporter(tierErr)
 		return nil
 	}
 	cfg.Discovery = tierCfg
 	applyDepthToPipelines(cfg)
 	return nil
-}
-
-// declaresDepth reports whether an invalid tier-config sets depth. Valid JSON
-// is checked member by member, so depth as a value or a nested name does not
-// count.
-//
-// Text that is not valid JSON has no dependable names: one missing quote shifts
-// every string after it. There, any mention of depth counts, and so does any
-// Unicode escape, which could spell it. Guessing wrong only rejects a
-// tier-config that is unusable anyway.
-func declaresDepth(raw string) bool {
-	if json.Valid([]byte(raw)) {
-		return len(depthMembers(raw)) > 0
-	}
-	return strings.Contains(strings.ToLower(raw), "depth") || strings.Contains(raw, `\u`)
 }
 
 // applyDepthToPipelines propagates configured shallow depths onto built-in

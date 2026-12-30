@@ -242,7 +242,7 @@ func TestParseMeshsyncCR_DepthWithBlankLists(t *testing.T) {
 	assert.Empty(t, podDepth)
 }
 
-func TestParseMeshsyncCR_InvalidDepthWithBlankListsRejected(t *testing.T) {
+func TestParseMeshsyncCRStrict_InvalidDepthWithBlankListsRejected(t *testing.T) {
 	cr := &unstructured.Unstructured{Object: map[string]interface{}{
 		testSpecKey: map[string]interface{}{
 			testWatchListKey: map[string]interface{}{
@@ -253,9 +253,9 @@ func TestParseMeshsyncCR_InvalidDepthWithBlankListsRejected(t *testing.T) {
 		},
 	}}
 
-	_, err := ParseMeshsyncCR(cr)
+	_, err := ParseMeshsyncCRStrict(cr)
 	require.Error(t, err)
-	assert.Equal(t, ErrInitConfigCode, meshkiterrors.GetCode(err))
+	assert.Equal(t, ErrInvalidDiscoveryDepthCode, meshkiterrors.GetCode(err))
 }
 
 // TestParseMeshsyncCR_ErrorDetailsAndNoDoubleWrap verifies that malformed or

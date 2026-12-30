@@ -419,11 +419,11 @@ func captureIgnoredDepth(t *testing.T) *[]string {
 	return &names
 }
 
-// TestPopulateConfigsFromMap_InvalidDiscoveryDepthRejected verifies that any
+// TestPopulateConfigsFromMap_InvalidDiscoveryDepthRejectedWhenStrict verifies that any
 // invalid depth configuration, and any error in a tier-config that declares
 // depth, is rejected via ErrInitConfig like an invalid watch-list rather than
 // silently falling back to full discovery.
-func TestPopulateConfigsFromMap_InvalidDiscoveryDepthRejected(t *testing.T) {
+func TestPopulateConfigsFromMap_InvalidDiscoveryDepthRejectedWhenStrict(t *testing.T) {
 	cases := []struct {
 		name       string
 		tierConfig string
@@ -462,12 +462,12 @@ func TestPopulateConfigsFromMap_InvalidDiscoveryDepthRejected(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := PopulateConfigsFromMap(map[string]string{
+			_, err := populateConfigsFromMap(map[string]string{
 				testWhitelistKey: testDepthWhitelist,
 				TierConfigKey:    tc.tierConfig,
-			})
+			}, true)
 			require.Error(t, err)
-			assert.Equal(t, ErrInitConfigCode, meshkiterrors.GetCode(err))
+			assert.Contains(t, []string{ErrInvalidDiscoveryDepthCode, ErrInvalidTierConfigCode}, meshkiterrors.GetCode(err))
 		})
 	}
 }

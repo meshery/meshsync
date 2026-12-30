@@ -28,21 +28,19 @@ type specMember struct {
 	// reported whatever follows it.
 	field     string
 	lateCheck bool
-	// mentionsDepth: the word depth appears, escaped or not, but not as the
-	// member name.
-	mentionsDepth bool
 }
 
 type specOutcome int
 
 const (
-	outcomeApplied  specOutcome = iota // tier-config applied
-	outcomeIgnored                     // reported, ignored, whitelist kept
-	outcomeRejected                    // the whole watch-list rejected
+	outcomeApplied specOutcome = iota // tier-config applied
+	// outcomeInvalid: a reload rejects the watch-list; startup reports the
+	// error, ignores the tier-config and keeps the whitelist.
+	outcomeInvalid
 )
 
 func (o specOutcome) String() string {
-	return [...]string{"applied", "ignored", "rejected"}[o]
+	return [...]string{"applied", "invalid"}[o]
 }
 
 const (
@@ -59,13 +57,13 @@ func specMembers() []specMember {
 	members := []specMember{
 		{text: `"mode":"tiered"`, field: specFieldMode},
 		{text: `"mode":"bogus"`, field: specFieldMode, breaksTier: true, lateCheck: true},
-		{text: `"mode":"depth"`, field: specFieldMode, breaksTier: true, lateCheck: true, mentionsDepth: true},
-		{text: `"mode":"d` + backslash + `u0065pth"`, field: specFieldMode, breaksTier: true, lateCheck: true, mentionsDepth: true},
+		{text: `"mode":"depth"`, field: specFieldMode, breaksTier: true, lateCheck: true},
+		{text: `"mode":"d` + backslash + `u0065pth"`, field: specFieldMode, breaksTier: true, lateCheck: true},
 		{text: `"mode":5`, field: specFieldMode, breaksTier: true},
-		{text: `"enabledInfra":["depth"]`, field: specFieldInfra, mentionsDepth: true},
+		{text: `"enabledInfra":["depth"]`, field: specFieldInfra},
 		{text: `"enabledInfra":["istio","istio"]`, field: specFieldInfra, breaksTier: true, lateCheck: true},
-		{text: `"enabledInfra":{"depth":"x"}`, field: specFieldInfra, breaksTier: true, mentionsDepth: true},
-		{text: `"extra":"depth"`, field: "extra", breaksTier: true, mentionsDepth: true},
+		{text: `"enabledInfra":{"depth":"x"}`, field: specFieldInfra, breaksTier: true},
+		{text: `"extra":"depth"`, field: "extra", breaksTier: true},
 	}
 	keys := []string{
 		`"depth"`, `"Depth"`, `"DEPTH"`,
@@ -108,10 +106,8 @@ var specSyntaxErrors = []struct {
 	{"byte order mark", func(body []string) string { return "\ufeff{" + strings.Join(body, ",") + "}" }},
 }
 
-// expectedOutcome is the spec for depth in tier-config. Dropping a tier-config
-// that declares depth would revert its shallow kinds to full, so any doubt
-// about depth rejects the watch-list; a tier-config without depth keeps the
-// legacy behavior, where its errors are reported and ignored.
+// expectedOutcome is the spec for depth in tier-config: it applies only when
+// the whole tier-config is valid and sets depth at most once.
 func expectedOutcome(members []specMember, syntaxErr bool) (specOutcome, string, map[string]DiscoveryDepth) {
 	var depths []specMember
 	for _, m := range members {
@@ -119,33 +115,17 @@ func expectedOutcome(members []specMember, syntaxErr bool) (specOutcome, string,
 			depths = append(depths, m)
 		}
 	}
-	broken := syntaxErr || anyBreaksTier(members)
-	if len(depths) == 0 {
-		return expectedWithoutDepth(members, broken, syntaxErr)
-	}
 	switch {
+	case syntaxErr || anyBreaksTier(members):
+		return outcomeInvalid, "invalid tier-config", nil
 	case len(depths) > 1:
-		return outcomeRejected, "repeated depth member", nil
+		return outcomeInvalid, "repeated depth member", nil
+	case len(depths) == 0:
+		return outcomeApplied, "valid without depth", nil
 	case depths[0].depth == nil:
-		return outcomeRejected, "invalid depth value", nil
-	case broken:
-		return outcomeRejected, "depth in an invalid tier-config", nil
+		return outcomeInvalid, "invalid depth value", nil
 	default:
 		return outcomeApplied, "valid depth", depths[0].depth
-	}
-}
-
-func expectedWithoutDepth(members []specMember, broken, syntaxErr bool) (specOutcome, string, map[string]DiscoveryDepth) {
-	mentioned := slices.ContainsFunc(members, func(m specMember) bool { return m.mentionsDepth })
-	switch {
-	case syntaxErr && mentioned:
-		// Invalid JSON has no reliable keys, values or nesting, so any mention
-		// of depth in it counts as declaring depth.
-		return outcomeRejected, "depth mentioned in invalid JSON", nil
-	case broken:
-		return outcomeIgnored, "invalid tier-config without depth", nil
-	default:
-		return outcomeApplied, "valid without depth", nil
 	}
 }
 
@@ -216,12 +196,12 @@ func specInputs() []specInput {
 }
 
 // TestTierConfigDepthSpec checks every generated tier-config against the
-// expected outcome.
+// expected outcome, both on a reload (strict) and at startup.
 func TestTierConfigDepthSpec(t *testing.T) {
-	var reported bool
+	var reported int
 	prevReporter := tierConfigErrorReporter
 	prevIgnored := ignoredDepthReporter
-	tierConfigErrorReporter = func(error) { reported = true }
+	tierConfigErrorReporter = func(error) { reported++ }
 	ignoredDepthReporter = func(string, string) {}
 	t.Cleanup(func() {
 		tierConfigErrorReporter = prevReporter
@@ -231,14 +211,16 @@ func TestTierConfigDepthSpec(t *testing.T) {
 	inputs := specInputs()
 	failures := map[string][]string{}
 	for _, in := range inputs {
-		reported = false
-		cfg, err := PopulateConfigsFromMap(map[string]string{
-			testWhitelistKey: testDepthWhitelist,
-			TierConfigKey:    in.tierConfig,
-		})
-		if problem := checkOutcome(in, cfg, err, reported); problem != "" {
-			key := fmt.Sprintf("rule %q: %s", in.rule, problem)
-			failures[key] = append(failures[key], fmt.Sprintf("%q [%s]", in.tierConfig, in.syntax))
+		for _, strict := range []bool{true, false} {
+			reported = 0
+			cfg, err := populateConfigsFromMap(map[string]string{
+				testWhitelistKey: testDepthWhitelist,
+				TierConfigKey:    in.tierConfig,
+			}, strict)
+			if problem := checkOutcome(in, strict, cfg, err, reported); problem != "" {
+				key := fmt.Sprintf("rule %q, strict=%t: %s", in.rule, strict, problem)
+				failures[key] = append(failures[key], fmt.Sprintf("%q [%s]", in.tierConfig, in.syntax))
+			}
 		}
 	}
 	for _, key := range slices.Sorted(maps.Keys(failures)) {
@@ -249,8 +231,8 @@ func TestTierConfigDepthSpec(t *testing.T) {
 }
 
 // checkOutcome returns what is wrong with a result, or "" when it is as expected.
-func checkOutcome(in specInput, cfg *MeshsyncConfig, err error, reported bool) string {
-	got, problem := classifyOutcome(cfg, err, reported)
+func checkOutcome(in specInput, strict bool, cfg *MeshsyncConfig, err error, reported int) string {
+	got, problem := classifyOutcome(strict, cfg, err, reported)
 	switch {
 	case problem != "":
 		return problem
@@ -263,22 +245,37 @@ func checkOutcome(in specInput, cfg *MeshsyncConfig, err error, reported bool) s
 	}
 }
 
-func classifyOutcome(cfg *MeshsyncConfig, err error, reported bool) (specOutcome, string) {
+func classifyOutcome(strict bool, cfg *MeshsyncConfig, err error, reported int) (specOutcome, string) {
+	if strict {
+		return classifyReload(cfg, err, reported)
+	}
 	switch {
 	case err != nil:
-		if code := meshkiterrors.GetCode(err); code != ErrInitConfigCode {
-			return outcomeRejected, "unexpected error code " + code
-		}
-		return outcomeRejected, ""
-	case reported && cfg.Discovery != nil:
-		return outcomeIgnored, "reported but applied"
-	case reported:
-		return outcomeIgnored, ""
-	case cfg.Discovery == nil:
-		return outcomeIgnored, "dropped without a report"
+		return outcomeInvalid, "startup failed instead of ignoring the tier-config"
+	case reported == 0 && cfg.Discovery == nil:
+		return outcomeInvalid, "dropped without a report"
+	case reported == 0:
+		return outcomeApplied, ""
+	case reported > 1 || cfg.Discovery != nil:
+		return outcomeInvalid, "want one report and no discovery config"
+	case len(cfg.Pipelines) == 0:
+		return outcomeInvalid, "whitelist dropped with the tier-config"
 	default:
+		return outcomeInvalid, ""
+	}
+}
+
+func classifyReload(cfg *MeshsyncConfig, err error, reported int) (specOutcome, string) {
+	if err == nil {
+		if reported > 0 || cfg.Discovery == nil {
+			return outcomeInvalid, "error not returned"
+		}
 		return outcomeApplied, ""
 	}
+	if code := meshkiterrors.GetCode(err); code != ErrInvalidDiscoveryDepthCode && code != ErrInvalidTierConfigCode {
+		return outcomeInvalid, "unexpected error code " + code
+	}
+	return outcomeInvalid, ""
 }
 
 func sameSpecDepth(got, want map[string]DiscoveryDepth) bool {

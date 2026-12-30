@@ -6,10 +6,10 @@ import (
 )
 
 // FuzzTierConfigDepthNeverDropped checks the fail-safe rule for depth: when
-// Go's JSON decoder sees a depth key in tier-config, the tier-config is never
-// dropped as a non-fatal error, because that would silently revert its shallow
-// kinds to full. Either the whole watch-list is rejected, or the tier-config is
-// applied with only full and shallow depths.
+// Go's JSON decoder sees a depth key in tier-config, a reload never drops the
+// tier-config, because that would silently revert its shallow kinds to full.
+// Either the whole watch-list is rejected, or the tier-config is applied with
+// only full and shallow depths. Startup never fails because of a tier-config.
 func FuzzTierConfigDepthNeverDropped(f *testing.F) {
 	for _, seed := range []string{
 		`{"mode":"tiered","depth":{"configmaps.v1.":"shallow"}}`,
@@ -49,11 +49,13 @@ func FuzzTierConfigDepthNeverDropped(f *testing.F) {
 			return
 		}
 		reported = false
-		cfg, err := PopulateConfigsFromMap(map[string]string{
+		data := map[string]string{
 			testWhitelistKey: testDepthWhitelist,
 			TierConfigKey:    tierConfig,
-		})
+		}
+		cfg, err := populateConfigsFromMap(data, true)
 		if err != nil {
+			requireStartupAccepts(t, data)
 			return
 		}
 		if reported || cfg.Discovery == nil {
@@ -65,4 +67,13 @@ func FuzzTierConfigDepthNeverDropped(f *testing.F) {
 			}
 		}
 	})
+}
+
+// requireStartupAccepts fails t if startup returns an error for data, whose
+// tier-config a reload rejects.
+func requireStartupAccepts(t *testing.T, data map[string]string) {
+	t.Helper()
+	if _, err := populateConfigsFromMap(data, false); err != nil {
+		t.Fatalf("tier-config %q failed startup: %v", data[TierConfigKey], err)
+	}
 }
