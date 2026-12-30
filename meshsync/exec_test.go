@@ -1416,3 +1416,121 @@ func TestStreamSessionAbortsWhenInputSubscribeFails(t *testing.T) {
 		t.Fatalf("published message = %+v, want ErrorObject containing %q", got, subErr.Error())
 	}
 }
+
+type publishToggleBroker struct {
+	broker.Handler
+	failPublish atomic.Bool
+}
+
+var _ broker.Handler = (*publishToggleBroker)(nil)
+
+func (b *publishToggleBroker) Publish(subject string, message *broker.Message) error {
+	if b.failPublish.Load() {
+		return context.Canceled
+	}
+	return b.Handler.Publish(subject, message)
+}
+
+func waitForPoolStop(t *testing.T, h *Handler, stopCh channels.StopChannel) {
+	t.Helper()
+	stopCh.Stop()
+	done := make(chan struct{})
+	go func() {
+		h.sessionsWg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for tracked streamChannelPool to stop")
+	}
+}
+
+func TestProcessActiveExecRequestImmediatePublish(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	br := channel.NewChannelBrokerHandler()
+	defer br.CloseConnection()
+	activeCh := make(chan *broker.Message, 4)
+	if err := br.SubscribeWithChannel(activeExecSessionsSubject, "", activeCh); err != nil {
+		t.Fatalf("SubscribeWithChannel: %v", err)
+	}
+	defer func() { _ = br.Unsubscribe(activeExecSessionsSubject) }()
+
+	stopCh := channels.NewStopChannel()
+	h := &Handler{
+		Log:    newTestLogger(t),
+		Broker: br,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: stopCh,
+		},
+		sessions:           make(map[string]channels.StopChannel),
+		poolTickerInterval: 10 * time.Second,
+	}
+	defer waitForPoolStop(t, h, stopCh)
+
+	execID := execSessionID(model.ExecRequest{ID: "imm-1", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer})
+	h.addSession(execID)
+
+	if err := h.processActiveExecRequest(); err != nil {
+		t.Fatalf("processActiveExecRequest error: %v", err)
+	}
+	waitForActiveExecChannels(t, activeCh, execID, "processActiveExecRequest immediate publish")
+}
+
+func TestProcessActiveExecRequestStartsStreamOnPublishError(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	baseBr := channel.NewChannelBrokerHandler()
+	defer baseBr.CloseConnection()
+	br := &publishToggleBroker{Handler: baseBr}
+	br.failPublish.Store(true)
+
+	activeCh := make(chan *broker.Message, 4)
+	if err := br.SubscribeWithChannel(activeExecSessionsSubject, "", activeCh); err != nil {
+		t.Fatalf("SubscribeWithChannel: %v", err)
+	}
+	defer func() { _ = br.Unsubscribe(activeExecSessionsSubject) }()
+
+	stopCh := channels.NewStopChannel()
+	h := &Handler{
+		Log:    newTestLogger(t),
+		Broker: br,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: stopCh,
+		},
+		sessions:           make(map[string]channels.StopChannel),
+		poolTickerInterval: 5 * time.Millisecond,
+	}
+	defer waitForPoolStop(t, h, stopCh)
+
+	execID := execSessionID(model.ExecRequest{ID: "retry-1", Namespace: testLogNamespace, Name: testLogPod, Container: testLogContainer})
+	h.addSession(execID)
+
+	err := h.processActiveExecRequest()
+	if got := meshkiterrors.GetCode(err); got != ErrGetObjectCode {
+		t.Fatalf("expected error code %s, got %q (err=%v)", ErrGetObjectCode, got, err)
+	}
+
+	br.failPublish.Store(false)
+	waitForActiveExecChannels(t, activeCh, execID, "streamChannelPool recovery tick")
+}
+
+func TestProcessActiveExecRequestNilBrokerReturnsErrorWithoutPanic(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	stopCh := channels.NewStopChannel()
+	h := &Handler{
+		Broker: nil,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: stopCh,
+		},
+		poolTickerInterval: 10 * time.Second,
+	}
+	defer waitForPoolStop(t, h, stopCh)
+
+	err := h.processActiveExecRequest()
+	if got := meshkiterrors.GetCode(err); got != ErrNilBrokerCode {
+		t.Fatalf("expected error code %s, got %q (err=%v)", ErrNilBrokerCode, got, err)
+	}
+}

@@ -94,6 +94,10 @@ func TestProcessActiveExecRequestDeduplicatesPool(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	afterImmediate := br.publishes.Load()
+	if afterImmediate < 10 {
+		t.Fatalf("expected immediate publishes from 10 requests, got %d", afterImmediate)
+	}
 
 	time.Sleep(55 * time.Millisecond)
 	close(stopCh)
@@ -110,7 +114,7 @@ func TestProcessActiveExecRequestDeduplicatesPool(t *testing.T) {
 		t.Fatal("timed out waiting for streamChannelPool to stop")
 	}
 
-	got := br.publishes.Load()
+	got := br.publishes.Load() - afterImmediate
 	if got < 1 || got >= 15 {
 		t.Fatalf("expected single pool to publish 1..14 times in 55ms, got %d", got)
 	}
