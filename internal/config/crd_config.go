@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"fmt"
 	"io"
 	stdlog "log"
 	"reflect"
@@ -263,6 +264,23 @@ func defaultReportInvalidWhitelistEntry(raw string) {
 		return
 	}
 	stdlog.Printf("WARN: meshsync-config logger unavailable (%v); ignoring malformed whitelist resource %q", logErr, raw)
+}
+
+// UnknownEventWarnings returns a message for each whitelist event name that no
+// broker event will match. Callers log them when a watch-list takes effect.
+func UnknownEventWarnings(cfg *MeshsyncConfig) []string {
+	if cfg == nil {
+		return nil
+	}
+	var warnings []string
+	for _, entry := range cfg.WhiteList {
+		for _, event := range entry.Events {
+			if !slices.Contains(DefaultEvents, strings.TrimSpace(event)) {
+				warnings = append(warnings, fmt.Sprintf("whitelist resource %q lists unknown event %q, which never matches (expected one of %s)", entry.Resource, event, strings.Join(DefaultEvents, ", ")))
+			}
+		}
+	}
+	return warnings
 }
 
 // populateTierConfig parses the optional tier-config JSON key from the CR's
@@ -536,7 +554,11 @@ func resolvePipelineEvents(events []string) []string {
 	if len(events) == 0 {
 		return slices.Clone(DefaultEvents)
 	}
-	return slices.Clone(events)
+	trimmed := make([]string, len(events))
+	for i, event := range events {
+		trimmed[i] = strings.TrimSpace(event)
+	}
+	return trimmed
 }
 
 func assignFilteredPipelines(cfg *MeshsyncConfig, globalPipelines, localPipelines PipelineConfigs) {

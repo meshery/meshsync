@@ -1,8 +1,10 @@
 package meshsync
 
 import (
+	"bytes"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -11,6 +13,7 @@ import (
 	meshkitconfig "github.com/meshery/meshkit/config"
 	configprovider "github.com/meshery/meshkit/config/provider"
 	meshkiterrors "github.com/meshery/meshkit/errors"
+	"github.com/meshery/meshkit/logger"
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
@@ -685,5 +688,23 @@ func TestReloadWatchList_MalformedTierConfigPreservesActiveDiscovery(t *testing.
 	}
 	if got := h.loadDiscoveryConfig(); got != nil {
 		t.Fatalf("loadDiscoveryConfig() after blanking tier-config = %+v, want nil", got)
+	}
+}
+
+func TestReloadWatchList_WarnsAboutUnknownEventOnce(t *testing.T) {
+	var out bytes.Buffer
+	log, err := logger.New("meshsync-test", logger.Options{Format: logger.SyslogLogFormat, LogLevel: logInfoLevel, Output: &out})
+	if err != nil {
+		t.Fatalf("failed to create logger: %v", err)
+	}
+	h := newWatchListTestHandler(t, nil)
+	h.Log = log
+	cr := meshsyncCRObject(fmt.Sprintf(`[{"Resource":"%s","Events":["ADD"]}]`, testPodsPipeline), "", "")
+
+	h.reloadWatchList(cr)
+	h.reloadWatchList(cr)
+
+	if got := strings.Count(out.String(), "unknown event"); got != 1 {
+		t.Fatalf("unknown event warnings = %d, want 1:\n%s", got, out.String())
 	}
 }

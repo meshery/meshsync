@@ -133,8 +133,13 @@ func (h *Handler) reloadWatchList(cr *unstructured.Unstructured) bool {
 		// the watch-list as it was; a resync would rebuild every informer for
 		// nothing.
 		h.Log.Debug("MeshSync CR event did not change the watch-list; skipping informer resync")
+		return false
 	}
-	return changed
+	// Warn here, not in the parser, so replays do not repeat the warning.
+	for _, warning := range config.UnknownEventWarnings(newCfg) {
+		h.Log.Warnf("%s", warning)
+	}
+	return true
 }
 
 // applyWatchList makes newCfg the watch-list in effect. It rebuilds the
