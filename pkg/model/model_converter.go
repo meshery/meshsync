@@ -8,9 +8,11 @@ import (
 	"slices"
 	"strings"
 
+	gofrsuuid "github.com/gofrs/uuid"
 	"github.com/google/uuid"
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/orchestration"
+	krmodel "github.com/meshery/schemas/models/v1beta3/kubernetes_resource"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
@@ -124,22 +126,22 @@ func marshalOpaqueField(v interface{}, redact bool) string {
 	return string(raw)
 }
 
-func appendKeyValue(kvs []*KubernetesKeyValue, kind, k, val string, patternResource *uuid.UUID) ([]*KubernetesKeyValue, *uuid.UUID) {
+func appendKeyValue(kvs []*KubernetesKeyValue, kind, k, val string, patternResource *gofrsuuid.UUID) ([]*KubernetesKeyValue, *gofrsuuid.UUID) {
 	kvs = append(kvs, &KubernetesKeyValue{
 		Kind:  kind,
 		Key:   k,
 		Value: val,
 	})
 	if kind == KindLabel && k == orchestration.ResourceSourceDesignIdLabelKey {
-		if id, err := uuid.Parse(val); err == nil {
+		if id, err := gofrsuuid.FromString(val); err == nil {
 			patternResource = &id
 		}
 	}
 	return kvs, patternResource
 }
 
-func extractKeyValues(raw interface{}, kind string) ([]*KubernetesKeyValue, *uuid.UUID) {
-	var patternResource *uuid.UUID
+func extractKeyValues(raw interface{}, kind string) ([]*KubernetesKeyValue, *gofrsuuid.UUID) {
+	var patternResource *gofrsuuid.UUID
 	switch m := raw.(type) {
 	case map[string]interface{}:
 		keys := make([]string, 0, len(m))
@@ -226,8 +228,10 @@ func ParseList(
 	clusterID string,
 ) KubernetesResource {
 	result := KubernetesResource{
-		APIVersion: object.GetAPIVersion(),
-		Kind:       object.GetKind(),
+		KubernetesResource: krmodel.KubernetesResource{
+			APIVersion: object.GetAPIVersion(),
+			Kind:       object.GetKind(),
+		},
 	}
 
 	processorInstance := GetProcessorInstanceForResource(result.APIVersion, result.Kind)
@@ -255,22 +259,28 @@ func ParseList(
 			GenerateName:               generateName,
 			Namespace:                  object.GetNamespace(),
 			SelfLink:                   selfLink,
-			UID:                        string(object.GetUID()),
+			Uid:                        string(object.GetUID()),
 			ResourceVersion:            object.GetResourceVersion(),
 			Generation:                 object.GetGeneration(),
 			CreationTimestamp:          creationTS,
 			DeletionTimestamp:          deletionTS,
 			DeletionGracePeriodSeconds: int64FromMap(metaMap, "deletionGracePeriodSeconds"),
 			ClusterName:                clusterName,
-			Labels:                     labels,
-			Annotations:                annotations,
+			Labels:                     &labels,
+			Annotations:                &annotations,
 		}
 		if finalizers, ok := metaMap["finalizers"]; ok {
 			meta.Finalizers = marshalField(finalizers)
 		}
 		// metadata.managedFields is intentionally NOT captured (see contract note).
-		if ownerReferences, ok := metaMap["ownerReferences"]; ok {
-			meta.OwnerReferences = marshalField(ownerReferences)
+		// An empty string means no owner. A malformed value stays nil: ownership is not known.
+		rawOwners := metaMap["ownerReferences"]
+		if refs, ok := rawOwners.([]interface{}); ok || rawOwners == nil {
+			owners := ""
+			if len(refs) > 0 {
+				owners = marshalField(refs)
+			}
+			meta.OwnerReferences = &owners
 		}
 		result.KubernetesResourceMeta = meta
 		result.PatternResource = patternResource
@@ -441,8 +451,12 @@ func SetID(obj *KubernetesResource) {
 		obj.ID = id
 		obj.KubernetesResourceMeta.ID = id
 
-		assignKeyValueIDs(id, obj.KubernetesResourceMeta.Labels)
-		assignKeyValueIDs(id, obj.KubernetesResourceMeta.Annotations)
+		if obj.KubernetesResourceMeta.Labels != nil {
+			assignKeyValueIDs(id, *obj.KubernetesResourceMeta.Labels)
+		}
+		if obj.KubernetesResourceMeta.Annotations != nil {
+			assignKeyValueIDs(id, *obj.KubernetesResourceMeta.Annotations)
+		}
 
 		if obj.Spec != nil {
 			obj.Spec.ID = id

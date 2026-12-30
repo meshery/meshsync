@@ -38,18 +38,18 @@ func TestInMemoryDeduplicatorWriter(t *testing.T) {
 	// UID-based resources
 	resource1 := model.KubernetesResource{
 		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
-			UID: testUID1,
+			Uid: testUID1,
 		},
 	}
 	resource1Update := model.KubernetesResource{
 		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
-			UID: testUID1,
+			Uid: testUID1,
 		},
 	}
 
 	resource2 := model.KubernetesResource{
 		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
-			UID: "uid-2",
+			Uid: "uid-2",
 		},
 	}
 
@@ -84,7 +84,7 @@ func TestInMemoryDeduplicatorWriter(t *testing.T) {
 		if r.KubernetesResourceMeta == nil {
 			noUIDCount++
 		} else {
-			uidMap[r.KubernetesResourceMeta.UID] = true
+			uidMap[r.KubernetesResourceMeta.Uid] = true
 		}
 	}
 
@@ -97,7 +97,7 @@ func TestInMemoryDeduplicatorWriter(t *testing.T) {
 func TestInMemoryDeduplicatorWriter_NilUnderlyingWriter(t *testing.T) {
 	writer := NewInMemoryDeduplicatorWriter(nil)
 	assert.NoError(t, writer.Write(model.KubernetesResource{
-		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{UID: testUID1},
+		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{Uid: testUID1},
 	}, broker.Add, config.PipelineConfig{}))
 
 	err := writer.Flush()
@@ -122,8 +122,8 @@ func (w *selectiveFailWriter) Write(obj model.KubernetesResource, _ broker.Event
 		w.written = append(w.written, obj)
 		return nil
 	}
-	if w.failUID[obj.KubernetesResourceMeta.UID] {
-		return meshkiterrors.New("test-transient-err", meshkiterrors.Alert, []string{"transient write error"}, []string{obj.KubernetesResourceMeta.UID}, nil, nil)
+	if w.failUID[obj.KubernetesResourceMeta.Uid] {
+		return meshkiterrors.New("test-transient-err", meshkiterrors.Alert, []string{"transient write error"}, []string{obj.KubernetesResourceMeta.Uid}, nil, nil)
 	}
 	w.written = append(w.written, obj)
 	return nil

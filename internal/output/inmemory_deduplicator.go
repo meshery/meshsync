@@ -41,7 +41,7 @@ func (w *InMemoryDeduplicatorWriter) Write(
 ) error {
 	uid := ""
 	if obj.KubernetesResourceMeta != nil {
-		uid = obj.KubernetesResourceMeta.UID
+		uid = obj.KubernetesResourceMeta.Uid
 	}
 
 	entity := &inMemoryDeduplicatorContainer{
