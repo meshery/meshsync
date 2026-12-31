@@ -179,6 +179,12 @@ func TestSameWatchListNormalizesWhitelistEvents(t *testing.T) {
 			want: false,
 		},
 		{
+			name: "leaving out ADDED and DELETED changes nothing",
+			a:    []ResourceConfig{{Resource: testPodsPipeline, Events: []string{string(broker.Update)}}},
+			b:    []ResourceConfig{{Resource: testPodsPipeline, Events: defaultEvents}},
+			want: true,
+		},
+		{
 			name: "duplicate entries use first entry and trim resource",
 			a: []ResourceConfig{
 				{Resource: " " + testPodsPipeline + " "},
@@ -319,14 +325,14 @@ func TestWhiteListIncludesCustomCRDs(t *testing.T) {
 	if len(cfg.Pipelines[LocalResourceKey]) != 1 {
 		t.Fatalf("local pipelines = %+v, want 1 entry", cfg.Pipelines[LocalResourceKey])
 	}
-	assertPipelineMatches(t, cfg.Pipelines[LocalResourceKey], testPodsPipeline, []string{string(broker.Add)})
+	assertPipelineMatches(t, cfg.Pipelines[LocalResourceKey], testPodsPipeline, []string{string(broker.Add), string(broker.Delete)})
 
 	globals := cfg.Pipelines[GlobalResourceKey]
 	if len(globals) != 2 || countPipelinesNamed(globals, testCustomCRD) != 1 {
 		t.Fatalf("global pipelines = %+v, want 2 deduplicated custom CRD entries", globals)
 	}
-	assertPipelineMatches(t, globals, testCustomCRD, []string{string(broker.Add)})
-	assertPipelineMatches(t, globals, trimmedCRD, []string{string(broker.Update)})
+	assertPipelineMatches(t, globals, testCustomCRD, []string{string(broker.Add), string(broker.Delete)})
+	assertPipelineMatches(t, globals, trimmedCRD, []string{string(broker.Update), string(broker.Add), string(broker.Delete)})
 
 	if !reflect.DeepEqual(invalidEntries, []string{"not-a-gvr", "bad..group", ""}) {
 		t.Fatalf("reported invalid whitelist entries = %v, want [not-a-gvr bad..group ]", invalidEntries)
@@ -353,8 +359,8 @@ func TestWhiteListUnknownEvents(t *testing.T) {
 			t.Fatalf("warnings[%d] = %q, want it to contain %q", i, warnings[i], fragment)
 		}
 	}
-	assertPipelineMatches(t, cfg.Pipelines[LocalResourceKey], testPodsPipeline, []string{"ADD", "MODIFIED", "deleted", ""})
-	assertPipelineMatches(t, cfg.Pipelines[GlobalResourceKey], testCustomCRD, []string{string(broker.Add)})
+	assertPipelineMatches(t, cfg.Pipelines[LocalResourceKey], testPodsPipeline, []string{"ADD", "MODIFIED", "deleted", "", string(broker.Add), string(broker.Delete)})
+	assertPipelineMatches(t, cfg.Pipelines[GlobalResourceKey], testCustomCRD, []string{string(broker.Add), string(broker.Delete)})
 }
 
 // TestLocalMeshsyncConfigIncludesOperatorCRDs verifies GetMeshsyncCRDConfigsLocal
@@ -374,7 +380,8 @@ func TestLocalMeshsyncConfigIncludesOperatorCRDs(t *testing.T) {
 
 // TestWhiteListEmptyEventsFallBackToDefaultEvents checks that whitelist entries
 // omitting Events or providing an empty slice inherit DefaultEvents (like
-// blacklist entries), while explicit non-empty Events remain untouched.
+// blacklist entries), while an explicit list without MODIFIED
+// still leaves changes out.
 func TestWhiteListEmptyEventsFallBackToDefaultEvents(t *testing.T) {
 	const servicesPipeline = "services.v1."
 
@@ -397,7 +404,7 @@ func TestWhiteListEmptyEventsFallBackToDefaultEvents(t *testing.T) {
 		assertPipelineMatches(t, cfg.Pipelines[tc.bucket], tc.name, DefaultEvents)
 	}
 
-	assertPipelineMatches(t, cfg.Pipelines[LocalResourceKey], servicesPipeline, []string{string(broker.Add)})
+	assertPipelineMatches(t, cfg.Pipelines[LocalResourceKey], servicesPipeline, []string{string(broker.Add), string(broker.Delete)})
 
 	var nilCfg *MeshsyncConfig
 	if got := nilCfg.PipelineEventsFor(testCustomCRD); !reflect.DeepEqual(got, DefaultEvents) {
@@ -441,7 +448,7 @@ func TestWhiteListEventsDoNotAliasBackingSlices(t *testing.T) {
 	podEvents = append(podEvents, extra)
 	cfg.Pipelines[LocalResourceKey][0].Events[0] = mutated
 
-	if got := explicit[:2]; podEvents[1] != extra || got[0] != string(broker.Add) || got[1] != "" {
+	if got := explicit[:2]; podEvents[len(podEvents)-1] != extra || got[0] != string(broker.Add) || got[1] != "" {
 		t.Fatalf("source whitelist Events backing array mutated: got=%v podEvents=%v", got, podEvents)
 	}
 }

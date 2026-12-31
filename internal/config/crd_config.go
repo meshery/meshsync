@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"strings"
 
+	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/logger"
 	"github.com/meshery/meshkit/utils"
@@ -519,8 +520,9 @@ func isValidResourceArg(name string) bool {
 }
 
 // PipelineEventsFor returns a copy of the Events configured for name in c's
-// whitelist, falling back to a copy of DefaultEvents when c is nil, name has no
-// whitelist entry, or the matching entry leaves Events empty.
+// whitelist, plus ADDED and DELETED, falling back to a copy of DefaultEvents
+// when c is nil, name has no whitelist entry, or the matching entry leaves
+// Events empty.
 func (c *MeshsyncConfig) PipelineEventsFor(name string) []string {
 	if c != nil {
 		if entry, ok := findWhitelistEntry(c.WhiteList, name); ok {
@@ -540,19 +542,27 @@ func findWhitelistEntry(whiteList []ResourceConfig, name string) (ResourceConfig
 	return whiteList[idx], true
 }
 
-// resolvePipelineEvents preserves explicit non-empty event filters and falls back
-// to DefaultEvents when Events is omitted or empty so publishItem does not
-// silently drop all broker deliveries. Returned slices are always cloned so
-// caller mutations cannot corrupt DefaultEvents or shared whitelist configs.
+// resolvePipelineEvents falls back to DefaultEvents when Events is omitted or
+// empty so publishItem does not silently drop all broker deliveries. An explicit
+// list always gains ADDED and DELETED: Meshery Server ignores a MODIFIED for a
+// resource it was never told about, and keeps a resource it was never told is
+// gone. So an explicit list only decides whether changes are sent. Returned
+// slices are always cloned so caller mutations cannot corrupt DefaultEvents or
+// shared whitelist configs.
 func resolvePipelineEvents(events []string) []string {
 	if len(events) == 0 {
 		return slices.Clone(DefaultEvents)
 	}
-	trimmed := make([]string, len(events))
+	resolved := make([]string, len(events), len(events)+2)
 	for i, event := range events {
-		trimmed[i] = strings.TrimSpace(event)
+		resolved[i] = strings.TrimSpace(event)
 	}
-	return trimmed
+	for _, required := range []string{string(broker.Add), string(broker.Delete)} {
+		if !slices.Contains(resolved, required) {
+			resolved = append(resolved, required)
+		}
+	}
+	return resolved
 }
 
 func assignFilteredPipelines(cfg *MeshsyncConfig, globalPipelines, localPipelines PipelineConfigs) {
