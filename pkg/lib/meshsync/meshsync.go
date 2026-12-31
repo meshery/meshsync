@@ -27,7 +27,6 @@ import (
 	k8sdiscovery "github.com/meshery/meshsync/internal/discovery/kubernetes"
 	"github.com/meshery/meshsync/internal/output"
 	"github.com/meshery/meshsync/pkg/model"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 )
 
 // TODO fix cyclop error
@@ -82,12 +81,33 @@ func runWithPlatformRegistry(
 		return err
 	}
 
-	useCRDFlag, crNamespace := determineUseCRDFlag(options, log, kubeClient)
+	readCtx, retryCtx, cancelStartup := startupContexts(options)
+	defer cancelStartup()
+	meshsyncCR, err := readMeshsyncCR(readCtx, retryCtx, log, kubeClient, options.MeshsyncCRNamespace)
+	if err != nil {
+		return startupError(options, err)
+	}
+	clusterID, err := waitForClusterID(readCtx, retryCtx, log, kubeClient)
+	if err != nil {
+		return startupError(options, err)
+	}
 
-	crdConfigs, errGetMeshsyncCRDConfigs := getMeshsyncCRDConfigs(useCRDFlag, kubeClient, crNamespace)
+	useCRDFlag := meshsyncCR != nil
+	crNamespace := ""
+	if useCRDFlag {
+		crNamespace = meshsyncCR.GetNamespace()
+		logDebugf(log, "meshsync: running in %s output mode with the MeshSync custom resource in namespace %s", options.OutputMode, crNamespace)
+	} else {
+		logInfof(log, "meshsync: running in %s output mode with the default watch-list, no MeshSync custom resource found", options.OutputMode)
+	}
+
+	crdConfigs, errGetMeshsyncCRDConfigs := watchListFromCR(meshsyncCR)
 	if errGetMeshsyncCRDConfigs != nil {
 		// no configs found from meshsync CRD log warning
 		logWarnf(log, "meshsync: %v", errGetMeshsyncCRDConfigs)
+	}
+	for _, warning := range config.UnknownEventWarnings(crdConfigs) {
+		logWarnf(log, "meshsync: %s", warning)
 	}
 	// Config init and seed
 	cfg, err := config.New(options.MeshkitConfigProvider)
@@ -215,6 +235,7 @@ func runWithPlatformRegistry(
 	} else {
 		registry.Register(model.PlatformKubernetes, func() (discovery.Discoverer, error) {
 			return k8sdiscovery.New(k8sdiscovery.Options{
+				ClusterID:  clusterID,
 				Config:     cfg,
 				KubeClient: kubeClient,
 				Log:        normalizeLogger(log),
@@ -260,6 +281,7 @@ func runWithPlatformRegistry(
 	// that arrives once discovery is running is never missed.
 	osCh := chPool[channels.OS].(channels.OSChannel)
 	signal.Notify(osCh, syscall.SIGTERM, os.Interrupt)
+	defer signal.Stop(osCh)
 
 	watchDone := make(chan struct{})
 	var errWatch error
@@ -278,7 +300,6 @@ func runWithPlatformRegistry(
 	logInfo(log, "meshsync: run started")
 
 	if snapshot != nil {
-		defer signal.Stop(osCh)
 		return finishSnapshot(log, options, snapshot, files, snapshotRun{
 			osCh: osCh, watchDone: watchDone, stopCh: stopCh, discoverer: discoverer, watchErr: &errWatch,
 		})
@@ -536,75 +557,4 @@ func natsBrokerOptions(brokerURL string) nats.Options {
 		ReconnectWait:  2 * time.Second,
 		MaxReconnect:   -1,
 	}
-}
-
-// determineUseCRDFlag reports whether the MeshSync CR can be read, and the
-// namespace it was read from: options.MeshsyncCRNamespace first, then
-// config.DefaultMeshsyncCRNamespace.
-//
-// A read that fails for any reason other than NotFound is logged as a
-// warning, in either namespace. The default namespace is still tried after
-// such a failure in the first one, as it is when the CR is simply not there:
-// MeshSync has always read its CR in the default namespace, so a failed read
-// in the new first namespace must not leave an install whose CR is still in
-// the default namespace worse off than before.
-func determineUseCRDFlag(
-	options Options,
-	log logger.Handler,
-	kubeClient *mesherykube.Client,
-) (bool, string) {
-	// if output mode is not broker generally it is not expected to have CRD present in cluster.
-	// theoretically CRD could be present even in file output mode.
-	// hence check if CRD are present in the cluster,
-	// and only skip them if it is not present.
-	if kubeClient != nil {
-		for _, crNamespace := range meshsyncCRNamespaces(options.MeshsyncCRNamespace) {
-			crd, errGetMeshsyncCRD := config.GetMeshsyncCRD(kubeClient.DynamicKubeClient, crNamespace)
-			if crd != nil && errGetMeshsyncCRD == nil {
-				logDebugf(
-					log,
-					"meshsync: running in %s output mode and meshsync CRD is present in the cluster (namespace %s)",
-					options.OutputMode,
-					crNamespace,
-				)
-				return true, crNamespace
-			}
-			// A missing CR is the expected case and needs no warning. Any other
-			// error (RBAC, an unreachable API server) would otherwise hide behind
-			// the next namespace or the default watch-list.
-			if errGetMeshsyncCRD != nil && !apierrors.IsNotFound(errGetMeshsyncCRD) {
-				logWarnf(log, "meshsync: could not read the MeshSync CR in namespace %s: %v", crNamespace, errGetMeshsyncCRD)
-			}
-		}
-	}
-	logDebugf(
-		log,
-		"meshsync: running in %s mode and NO meshsync CRD is present in the cluster",
-		options.OutputMode,
-	)
-
-	return false, ""
-}
-
-// meshsyncCRNamespaces lists the namespaces to look for the MeshSync CR in:
-// crNamespace, if it is set, and then config.DefaultMeshsyncCRNamespace, so a
-// CR in the default namespace is still found as before.
-func meshsyncCRNamespaces(crNamespace string) []string {
-	crNamespace = strings.TrimSpace(crNamespace)
-	if crNamespace == "" || crNamespace == config.DefaultMeshsyncCRNamespace {
-		return []string{config.DefaultMeshsyncCRNamespace}
-	}
-	return []string{crNamespace, config.DefaultMeshsyncCRNamespace}
-}
-
-func getMeshsyncCRDConfigs(useCRDFlag bool, kubeClient *mesherykube.Client, crNamespace string) (*config.MeshsyncConfig, error) {
-	if useCRDFlag {
-		// get configs from meshsync crd if available
-		if kubeClient == nil {
-			return config.GetMeshsyncCRDConfigs(nil, crNamespace)
-		}
-		return config.GetMeshsyncCRDConfigs(kubeClient.DynamicKubeClient, crNamespace)
-	}
-	// get configs from local variable
-	return config.GetMeshsyncCRDConfigsLocal()
 }

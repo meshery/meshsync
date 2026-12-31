@@ -1,8 +1,10 @@
 package meshsync
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 
 	"github.com/meshery/meshkit/logger"
@@ -63,41 +65,36 @@ func (r *warningRecorder) Warnf(format string, args ...interface{}) {
 	r.warnings = append(r.warnings, fmt.Sprintf(format, args...))
 }
 
-// TestDetermineUseCRDFlagLooksInTheGivenNamespaceFirst checks where MeshSync
+// TestReadMeshsyncCRLooksInTheGivenNamespaceFirst checks where MeshSync
 // looks for its CR: in the namespace it is given, and then in "meshery".
-func TestDetermineUseCRDFlagLooksInTheGivenNamespaceFirst(t *testing.T) {
+func TestReadMeshsyncCRLooksInTheGivenNamespaceFirst(t *testing.T) {
 	testCases := []struct {
 		name          string
 		given         string
 		crNamespaces  []string
-		wantFound     bool
 		wantNamespace string
 	}{
 		{
 			name:          "CR in the given namespace",
 			given:         teamNamespace,
 			crNamespaces:  []string{teamNamespace},
-			wantFound:     true,
 			wantNamespace: teamNamespace,
 		},
 		{
 			name:          "the given namespace wins over the default",
 			given:         teamNamespace,
 			crNamespaces:  []string{config.DefaultMeshsyncCRNamespace, teamNamespace},
-			wantFound:     true,
 			wantNamespace: teamNamespace,
 		},
 		{
 			name:          "CR only in the default namespace",
 			given:         teamNamespace,
 			crNamespaces:  []string{config.DefaultMeshsyncCRNamespace},
-			wantFound:     true,
 			wantNamespace: config.DefaultMeshsyncCRNamespace,
 		},
 		{
 			name:          "no namespace given: the default namespace, as before",
 			crNamespaces:  []string{config.DefaultMeshsyncCRNamespace},
-			wantFound:     true,
 			wantNamespace: config.DefaultMeshsyncCRNamespace,
 		},
 		{
@@ -108,7 +105,6 @@ func TestDetermineUseCRDFlagLooksInTheGivenNamespaceFirst(t *testing.T) {
 			name:          "spaces around the given namespace are ignored",
 			given:         " " + teamNamespace + "\n",
 			crNamespaces:  []string{config.DefaultMeshsyncCRNamespace, teamNamespace},
-			wantFound:     true,
 			wantNamespace: teamNamespace,
 		},
 	}
@@ -119,55 +115,71 @@ func TestDetermineUseCRDFlagLooksInTheGivenNamespaceFirst(t *testing.T) {
 			for _, namespace := range tc.crNamespaces {
 				objects = append(objects, meshsyncCRIn(namespace, "pods.v1."))
 			}
-			options := Options{OutputMode: config.OutputModeBroker, MeshsyncCRNamespace: tc.given}
 			log := &warningRecorder{Handler: newLibTestLogger(t)}
 
-			found, namespace := determineUseCRDFlag(options, log, kubeClientWith(objects...))
+			cr, err := readMeshsyncCR(context.Background(), context.Background(), log, kubeClientWith(objects...), tc.given)
 
-			assert.Equal(t, tc.wantFound, found)
-			assert.Equal(t, tc.wantNamespace, namespace)
+			require.NoError(t, err)
+			if tc.wantNamespace == "" {
+				assert.Nil(t, cr)
+			} else {
+				require.NotNil(t, cr)
+				assert.Equal(t, tc.wantNamespace, cr.GetNamespace())
+			}
 			assert.Empty(t, log.warnings, "a CR that is not there is not worth a warning")
 		})
 	}
 }
 
-// TestGetMeshsyncCRDConfigsReadsTheCRInItsNamespace checks that the watch-list
-// comes from the CR in the namespace it was found in, not from the one in
-// "meshery".
-func TestGetMeshsyncCRDConfigsReadsTheCRInItsNamespace(t *testing.T) {
-	kubeClient := kubeClientWith(
-		meshsyncCRIn(teamNamespace, "pods.v1."),
-		meshsyncCRIn(config.DefaultMeshsyncCRNamespace, "namespaces.v1."),
-	)
-
-	cfg, err := getMeshsyncCRDConfigs(true, kubeClient, teamNamespace)
-
-	require.NoError(t, err)
-	require.Len(t, cfg.WhiteList, 1)
-	assert.Equal(t, "pods.v1.", cfg.WhiteList[0].Resource)
-}
-
-// TestDetermineUseCRDFlagWarnsWhenTheCRCannotBeRead checks that an error other
-// than NotFound in the given namespace, here a Forbidden from RBAC, is logged
-// with the namespace and the error before the default namespace is tried, so
-// it is not hidden behind the CR found there.
-func TestDetermineUseCRDFlagWarnsWhenTheCRCannotBeRead(t *testing.T) {
-	client := fakeDynamicClientWith(meshsyncCRIn(config.DefaultMeshsyncCRNamespace, "pods.v1."))
-	forbidden := apierrors.NewForbidden(meshsyncsGVR.GroupResource(), "meshery-meshsync", errors.New("not allowed by the Role"))
+// failGivenNamespace makes the first reads of the CR in teamNamespace fail with err.
+func failGivenNamespace(client *dynamicfake.FakeDynamicClient, err error, reads int) {
 	client.PrependReactor("get", "meshsyncs", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		if action.GetNamespace() == teamNamespace {
-			return true, nil, forbidden
+		if action.GetNamespace() == teamNamespace && reads > 0 {
+			reads--
+			return true, nil, err
 		}
 		return false, nil, nil
 	})
+}
+
+// TestReadMeshsyncCRWarnsWhenTheCRIsForbidden checks that a Forbidden from RBAC
+// in the given namespace is logged with the namespace and the error when the CR
+// in the default namespace is used instead, so it is not hidden behind that CR.
+func TestReadMeshsyncCRWarnsWhenTheCRIsForbidden(t *testing.T) {
+	client := fakeDynamicClientWith(meshsyncCRIn(config.DefaultMeshsyncCRNamespace, "pods.v1."))
+	forbidden := apierrors.NewForbidden(meshsyncsGVR.GroupResource(), "meshery-meshsync", errors.New("not allowed by the Role"))
+	failGivenNamespace(client, forbidden, math.MaxInt)
 	log := &warningRecorder{Handler: newLibTestLogger(t)}
-	options := Options{OutputMode: config.OutputModeBroker, MeshsyncCRNamespace: teamNamespace}
 
-	found, namespace := determineUseCRDFlag(options, log, &mesherykube.Client{DynamicKubeClient: client})
+	cr, err := readMeshsyncCR(context.Background(), context.Background(), log,
+		&mesherykube.Client{DynamicKubeClient: client}, teamNamespace)
 
-	assert.True(t, found)
-	assert.Equal(t, config.DefaultMeshsyncCRNamespace, namespace)
+	require.NoError(t, err)
+	require.NotNil(t, cr)
+	assert.Equal(t, config.DefaultMeshsyncCRNamespace, cr.GetNamespace())
 	require.Len(t, log.warnings, 1)
 	assert.Contains(t, log.warnings[0], teamNamespace)
 	assert.Contains(t, log.warnings[0], "not allowed by the Role")
+}
+
+// TestReadMeshsyncCRRetriesTheGivenNamespace checks that an outage while the
+// given namespace is read is retried, and does not select the CR of another
+// install in the default namespace.
+func TestReadMeshsyncCRRetriesTheGivenNamespace(t *testing.T) {
+	client := fakeDynamicClientWith(
+		meshsyncCRIn(teamNamespace, "pods.v1."),
+		meshsyncCRIn(config.DefaultMeshsyncCRNamespace, "namespaces.v1."),
+	)
+	failGivenNamespace(client, apierrors.NewServiceUnavailable("API server is starting"), 1)
+
+	cr, err := readMeshsyncCR(context.Background(), context.Background(), newLibTestLogger(t),
+		&mesherykube.Client{DynamicKubeClient: client}, teamNamespace)
+
+	require.NoError(t, err)
+	require.NotNil(t, cr)
+	assert.Equal(t, teamNamespace, cr.GetNamespace())
+	cfg, err := watchListFromCR(cr)
+	require.NoError(t, err)
+	require.Len(t, cfg.WhiteList, 1)
+	assert.Equal(t, "pods.v1.", cfg.WhiteList[0].Resource)
 }

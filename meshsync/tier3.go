@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshsync/internal/config"
@@ -167,6 +168,32 @@ type delegatedBrokerEvent struct {
 	prev      infra.DetectedInfra
 }
 
+const (
+	defaultDelegatedRetryBaseDelay = 500 * time.Millisecond
+	defaultDelegatedRetryMaxDelay  = 30 * time.Second
+)
+
+func (h *Handler) delegatedRetryDelays() (time.Duration, time.Duration) {
+	base := h.delegatedRetryBaseDelay
+	if base <= 0 {
+		base = defaultDelegatedRetryBaseDelay
+	}
+	maxDelay := h.delegatedRetryMaxDelay
+	if maxDelay <= 0 {
+		maxDelay = defaultDelegatedRetryMaxDelay
+	}
+	if maxDelay < base {
+		maxDelay = base
+	}
+	return base, maxDelay
+}
+
+// reconcileDelegatedInfra publishes InfraDetected Add/Update/Delete events for
+// adapter-delegated Tier-3 infrastructure. Reconciliation and publishing are
+// serialized under tier3DelegatedPublishMu (never holding tier3Mu across
+// Broker.Publish) so concurrent transitions cannot reorder events. Failed
+// publishes are rolled back and retried in a single coalescing background
+// goroutine until they converge or the handler stops.
 func (h *Handler) reconcileDelegatedInfra(delegated map[string]infra.DetectedInfra) {
 	if h.Broker == nil {
 		if len(delegated) > 0 {
@@ -175,12 +202,130 @@ func (h *Handler) reconcileDelegatedInfra(delegated map[string]infra.DetectedInf
 		return
 	}
 
+	h.tier3DelegatedPublishMu.Lock()
+	defer h.tier3DelegatedPublishMu.Unlock()
+
+	if h.reconcileDelegatedInfraLocked(delegated) {
+		h.scheduleDelegatedRetryLocked()
+	}
+}
+
+// reconcileDelegatedInfraLocked must be called with tier3DelegatedPublishMu held.
+// It returns true if at least one Broker.Publish call failed.
+func (h *Handler) reconcileDelegatedInfraLocked(delegated map[string]infra.DetectedInfra) bool {
 	events := h.computeDelegatedEvents(delegated)
+	failed := false
 	for _, ev := range events {
 		if err := h.publishDelegatedInfra(ev.eventType, ev.infra); err != nil {
 			h.rollbackDelegatedInfra(ev)
+			failed = true
 		}
 	}
+	return failed
+}
+
+func (h *Handler) scheduleDelegatedRetryLocked() {
+	stopCh := h.stopSignal()
+	if stopChannelClosed(stopCh) {
+		return
+	}
+
+	h.tier3Mu.Lock()
+	if h.tier3DelegatedRetryCancel != nil {
+		h.tier3Mu.Unlock()
+		return
+	}
+	cancelCh := make(chan struct{})
+	h.tier3DelegatedRetryCancel = cancelCh
+	h.tier3DelegatedRetryWg.Add(1)
+	h.tier3Mu.Unlock()
+
+	go func() {
+		defer h.tier3DelegatedRetryWg.Done()
+		h.runDelegatedRetryLoop(stopCh, cancelCh)
+	}()
+}
+
+func (h *Handler) runDelegatedRetryLoop(stopCh <-chan struct{}, cancelCh chan struct{}) {
+	defer h.clearDelegatedRetry(cancelCh)
+
+	delay, maxDelay := h.delegatedRetryDelays()
+	for {
+		timer := time.NewTimer(delay)
+		select {
+		case <-stopCh:
+			timer.Stop()
+			return
+		case <-cancelCh:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+
+		if h.Broker == nil {
+			return
+		}
+
+		h.tier3DelegatedPublishMu.Lock()
+		if stopChannelClosed(stopCh) || stopChannelClosed(cancelCh) {
+			h.clearDelegatedRetry(cancelCh)
+			h.tier3DelegatedPublishMu.Unlock()
+			return
+		}
+		desired := h.snapshotDelegatedDesired()
+		failed := h.reconcileDelegatedInfraLocked(desired)
+		if !failed {
+			// Clear retry ownership while holding tier3DelegatedPublishMu so a
+			// concurrent reconcile that fails right after acquiring this mutex
+			// always schedules a fresh retry instead of seeing this exiting handle.
+			h.clearDelegatedRetry(cancelCh)
+			h.tier3DelegatedPublishMu.Unlock()
+			return
+		}
+		h.tier3DelegatedPublishMu.Unlock()
+
+		delay = min(delay*2, maxDelay)
+	}
+}
+
+// stopDelegatedRetry cancels any active delegated-infra retry goroutine and
+// waits for it to exit. It is called on handler shutdown (not in
+// ShutdownTier3Pipelines) so pending Delete retries survive mode transitions
+// and informer-factory restarts.
+func (h *Handler) stopDelegatedRetry() {
+	h.tier3Mu.Lock()
+	if h.tier3DelegatedRetryCancel != nil {
+		close(h.tier3DelegatedRetryCancel)
+		h.tier3DelegatedRetryCancel = nil
+	}
+	h.tier3Mu.Unlock()
+
+	h.tier3DelegatedRetryWg.Wait()
+}
+
+func (h *Handler) clearDelegatedRetry(cancelCh chan struct{}) {
+	h.tier3Mu.Lock()
+	if h.tier3DelegatedRetryCancel == cancelCh {
+		h.tier3DelegatedRetryCancel = nil
+	}
+	h.tier3Mu.Unlock()
+}
+
+func (h *Handler) snapshotDelegatedDesired() map[string]infra.DetectedInfra {
+	h.tier3Mu.Lock()
+	defer h.tier3Mu.Unlock()
+	return cloneDetectedInfraMap(h.tier3DelegatedDesired)
+}
+
+func cloneDetectedInfraMap(src map[string]infra.DetectedInfra) map[string]infra.DetectedInfra {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]infra.DetectedInfra, len(src))
+	for name, d := range src {
+		dst[name] = cloneDetectedInfra(d)
+	}
+	return dst
 }
 
 func (h *Handler) computeDelegatedEvents(delegated map[string]infra.DetectedInfra) []delegatedBrokerEvent {
@@ -189,6 +334,7 @@ func (h *Handler) computeDelegatedEvents(delegated map[string]infra.DetectedInfr
 	if h.tier3Delegated == nil {
 		h.tier3Delegated = make(map[string]infra.DetectedInfra)
 	}
+	h.tier3DelegatedDesired = cloneDetectedInfraMap(delegated)
 	var events []delegatedBrokerEvent
 	for name, prev := range h.tier3Delegated {
 		if _, keep := delegated[name]; !keep {
@@ -471,6 +617,7 @@ func (h *Handler) registerTier3Stores(name string, result *pipeline.Result, stop
 	}
 
 	h.setTier3Stores(name, stores)
+	h.sendInventories(stopCh, stores)
 }
 
 // ShutdownTier3Pipelines stops every running Tier-3 pipeline, clears the active

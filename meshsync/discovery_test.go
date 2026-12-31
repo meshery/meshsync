@@ -131,6 +131,16 @@ func TestEmitFuncWriterNilGuards(t *testing.T) {
 	}
 }
 
+func TestHandlerClusterIDAndSetEmitFuncNilSafe(t *testing.T) {
+	var nilHandler *Handler
+	if got := nilHandler.ClusterID(); got != "" {
+		t.Fatalf("nil Handler.ClusterID() = %q, want empty", got)
+	}
+	nilHandler.SetEmitFunc(func(model.DiscoveredResource, broker.EventType, config.PipelineConfig) error {
+		return nil
+	})
+}
+
 func TestRunDrainsAndClearsCurrentQueueOnShutdown(t *testing.T) {
 	stopCh := channels.NewStopChannel()
 	resyncCh := channels.NewReSyncChannel()

@@ -31,8 +31,8 @@ type Options struct {
 	// MeshsyncCRNamespace is the namespace of the MeshSync custom resource.
 	// Run looks for the resource there first and then in "meshery", where it
 	// has always looked. It goes on to "meshery" when the resource is not
-	// there, and also when that read fails for another reason (RBAC, an
-	// unreachable API server), which it logs as a warning first.
+	// there, and also when it is not allowed to read it there, which it logs
+	// as a warning. A read that fails for another reason is retried.
 	// Empty means "meshery" only.
 	MeshsyncCRNamespace string
 

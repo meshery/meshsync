@@ -4,6 +4,7 @@ package config
 import (
 	"context"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/meshery/meshkit/broker"
@@ -145,6 +146,58 @@ func TestDefaultEventsMatchBrokerWireTypes(t *testing.T) {
 	}
 }
 
+func TestSameWatchListNormalizesWhitelistEvents(t *testing.T) {
+	defaultEvents := []string{string(broker.Add), string(broker.Update), string(broker.Delete)}
+
+	tests := []struct {
+		name string
+		a, b []ResourceConfig
+		want bool
+	}{
+		{
+			name: "omitted events match explicit defaults",
+			a:    []ResourceConfig{{Resource: testPodsPipeline}},
+			b:    []ResourceConfig{{Resource: testPodsPipeline, Events: defaultEvents}},
+			want: true,
+		},
+		{
+			name: "empty events match explicit defaults",
+			a:    []ResourceConfig{{Resource: testPodsPipeline, Events: []string{}}},
+			b:    []ResourceConfig{{Resource: testPodsPipeline, Events: defaultEvents}},
+			want: true,
+		},
+		{
+			name: "event order is ignored after normalization",
+			a:    []ResourceConfig{{Resource: testPodsPipeline, Events: []string{string(broker.Delete), string(broker.Add), string(broker.Update)}}},
+			b:    []ResourceConfig{{Resource: testPodsPipeline, Events: defaultEvents}},
+			want: true,
+		},
+		{
+			name: "restricted events differ from defaults",
+			a:    []ResourceConfig{{Resource: testPodsPipeline}},
+			b:    []ResourceConfig{{Resource: testPodsPipeline, Events: []string{string(broker.Add)}}},
+			want: false,
+		},
+		{
+			name: "duplicate entries use first entry and trim resource",
+			a: []ResourceConfig{
+				{Resource: " " + testPodsPipeline + " "},
+				{Resource: testPodsPipeline, Events: []string{string(broker.Add)}},
+			},
+			b:    []ResourceConfig{{Resource: testPodsPipeline, Events: defaultEvents}},
+			want: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := SameWatchList(&MeshsyncConfig{WhiteList: tc.a}, &MeshsyncConfig{WhiteList: tc.b}); got != tc.want {
+				t.Errorf("SameWatchList() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestBlackListResourcesUseBrokerEvents is the regression test for the
 // blacklist silent-drop bug: filterBlacklistedPipelines stamps DefaultEvents
 // onto every blacklist-derived pipeline, and those events must be the broker
@@ -278,6 +331,30 @@ func TestWhiteListIncludesCustomCRDs(t *testing.T) {
 	if !reflect.DeepEqual(invalidEntries, []string{"not-a-gvr", "bad..group", ""}) {
 		t.Fatalf("reported invalid whitelist entries = %v, want [not-a-gvr bad..group ]", invalidEntries)
 	}
+}
+
+// TestWhiteListUnknownEvents verifies that mistyped and empty event names are
+// reported, and that spaces around a valid name are ignored.
+func TestWhiteListUnknownEvents(t *testing.T) {
+	cfg, err := PopulateConfigsFromMap(map[string]string{
+		testWhitelistKey: `[{"Resource":"pods.v1.","Events":["ADD"," MODIFIED ","deleted",""]},{"Resource":"widgets.v1.example.com","Events":[" ADDED "]},{"Resource":"services.v1."}]`,
+	})
+	if err != nil {
+		t.Fatalf("PopulateConfigsFromMap returned unexpected error: %v", err)
+	}
+
+	warnings := UnknownEventWarnings(cfg)
+	want := []string{`event "ADD"`, `event "deleted"`, `event ""`}
+	if len(warnings) != len(want) {
+		t.Fatalf("warnings = %v, want %d", warnings, len(want))
+	}
+	for i, fragment := range want {
+		if !strings.Contains(warnings[i], fragment) {
+			t.Fatalf("warnings[%d] = %q, want it to contain %q", i, warnings[i], fragment)
+		}
+	}
+	assertPipelineMatches(t, cfg.Pipelines[LocalResourceKey], testPodsPipeline, []string{"ADD", "MODIFIED", "deleted", ""})
+	assertPipelineMatches(t, cfg.Pipelines[GlobalResourceKey], testCustomCRD, []string{string(broker.Add)})
 }
 
 // TestLocalMeshsyncConfigIncludesOperatorCRDs verifies GetMeshsyncCRDConfigsLocal
@@ -415,9 +492,9 @@ func TestGetMeshsyncCRDNilClient(t *testing.T) {
 			var err error
 			var crd interface{}
 			if tc.untyped {
-				crd, err = GetMeshsyncCRD(nil, "")
+				crd, err = GetMeshsyncCRD(context.Background(), nil, "")
 			} else {
-				crd, err = GetMeshsyncCRD(tc.client, "")
+				crd, err = GetMeshsyncCRD(context.Background(), tc.client, "")
 			}
 			if crd != (*unstructured.Unstructured)(nil) {
 				t.Fatalf("expected nil CRD, got %v", crd)
@@ -427,16 +504,6 @@ func TestGetMeshsyncCRDNilClient(t *testing.T) {
 			}
 		})
 	}
-
-	t.Run("GetMeshsyncCRDConfigs nil client", func(t *testing.T) {
-		cfg, err := GetMeshsyncCRDConfigs(nil, "")
-		if cfg != nil {
-			t.Fatalf("expected nil config, got %v", cfg)
-		}
-		if got := meshkiterrors.GetCode(err); got != ErrInitConfigCode {
-			t.Fatalf("error code = %q, want %q (err=%v)", got, ErrInitConfigCode, err)
-		}
-	})
 }
 
 func TestWatchMeshsyncCRNilClientAndContext(t *testing.T) {

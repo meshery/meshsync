@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	stderrors "errors"
+	"fmt"
 	"io"
 	stdlog "log"
 	"reflect"
@@ -42,17 +43,6 @@ func meshsyncCRNamespaceOrDefault(crNamespace string) string {
 	return crNamespace
 }
 
-func GetMeshsyncCRDConfigs(dyClient dynamic.Interface, crNamespace string) (*MeshsyncConfig, error) {
-	// make a call to get the custom resource
-	crd, err := GetMeshsyncCRD(dyClient, crNamespace)
-
-	if err != nil {
-		return nil, ErrInitConfig(err)
-	}
-
-	return ParseMeshsyncCR(crd)
-}
-
 // ParseMeshsyncCR turns a MeshSync custom resource into a MeshsyncConfig. It is
 // shared by the one-off read at startup and the MeshSync CR watch, so both
 // apply exactly the same parsing and whitelist/blacklist validation.
@@ -61,6 +51,18 @@ func GetMeshsyncCRDConfigs(dyClient dynamic.Interface, crNamespace string) (*Mes
 // whitelist and blacklist keys empty in watch-list.data) falls back cleanly to
 // GetMeshsyncCRDConfigsLocal instead of surfacing an error.
 func ParseMeshsyncCR(crd *unstructured.Unstructured) (*MeshsyncConfig, error) {
+	return parseMeshsyncCR(crd, false)
+}
+
+// ParseMeshsyncCRStrict behaves like ParseMeshsyncCR except that a malformed
+// tier-config returns an error instead of falling back to nil Discovery. Use it
+// on hot-reload so a typo in tier-config fails safe without wiping the active
+// tiered discovery config.
+func ParseMeshsyncCRStrict(crd *unstructured.Unstructured) (*MeshsyncConfig, error) {
+	return parseMeshsyncCR(crd, true)
+}
+
+func parseMeshsyncCR(crd *unstructured.Unstructured, strictTierConfig bool) (*MeshsyncConfig, error) {
 	if crd == nil {
 		return nil, ErrInitConfig(ErrNilMeshsyncCR())
 	}
@@ -74,13 +76,15 @@ func ParseMeshsyncCR(crd *unstructured.Unstructured) (*MeshsyncConfig, error) {
 		if err != nil {
 			return nil, err
 		}
-		applyTierConfig(cfg, configMap.Data)
+		if err := applyTierConfig(cfg, configMap.Data, strictTierConfig); err != nil {
+			return nil, err
+		}
 		return cfg, nil
 	}
 
-	// PopulateConfigs already returns ErrInitConfig-wrapped errors, so return it
-	// directly without double-wrapping.
-	return PopulateConfigs(configMap)
+	// populateConfigsFromMap already returns ErrInitConfig-wrapped errors, so
+	// return it directly without double-wrapping.
+	return populateConfigsFromMap(configMap.Data, strictTierConfig)
 }
 
 func extractWatchListConfigMap(crd *unstructured.Unstructured) (corev1.ConfigMap, bool, error) {
@@ -128,15 +132,20 @@ func isNilDynamicClient(dyClient dynamic.Interface) bool {
 	}
 }
 
+// MeshsyncCRGroupVersion returns the API group and version of the MeshSync CR.
+func MeshsyncCRGroupVersion() string {
+	return schema.GroupVersion{Group: group, Version: version}.String()
+}
+
 // GetMeshsyncCRD reads the MeshSync custom resource from crNamespace, or from
 // DefaultMeshsyncCRNamespace when crNamespace is empty.
-func GetMeshsyncCRD(dyClient dynamic.Interface, crNamespace string) (*unstructured.Unstructured, error) {
+func GetMeshsyncCRD(ctx context.Context, dyClient dynamic.Interface, crNamespace string) (*unstructured.Unstructured, error) {
 	if isNilDynamicClient(dyClient) {
 		return nil, ErrNilDynamicClient()
 	}
 	// initialize the group version resource to access the custom resource
 	gvr := schema.GroupVersionResource{Version: version, Group: group, Resource: resource}
-	return dyClient.Resource(gvr).Namespace(meshsyncCRNamespaceOrDefault(crNamespace)).Get(context.TODO(), crName, metav1.GetOptions{})
+	return dyClient.Resource(gvr).Namespace(meshsyncCRNamespaceOrDefault(crNamespace)).Get(ctx, crName, metav1.GetOptions{})
 }
 
 // WatchMeshsyncCR opens a watch on the MeshSync custom resource alone, in
@@ -202,7 +211,9 @@ func whiteListMap(list []ResourceConfig) map[string]map[string]struct{} {
 		if _, exists := indexed[name]; exists {
 			continue
 		}
-		indexed[name] = stringSet(entry.Events, false)
+		// Normalize omitted/empty Events to DefaultEvents to match
+		// filterWhitelistedPipelines and appendCustomWhitelistedPipelines.
+		indexed[name] = stringSet(resolvePipelineEvents(entry.Events), false)
 	}
 	return indexed
 }
@@ -262,6 +273,23 @@ func defaultReportInvalidWhitelistEntry(raw string) {
 		return
 	}
 	stdlog.Printf("WARN: meshsync-config logger unavailable (%v); ignoring malformed whitelist resource %q", logErr, raw)
+}
+
+// UnknownEventWarnings returns a message for each whitelist event name that no
+// broker event will match. Callers log them when a watch-list takes effect.
+func UnknownEventWarnings(cfg *MeshsyncConfig) []string {
+	if cfg == nil {
+		return nil
+	}
+	var warnings []string
+	for _, entry := range cfg.WhiteList {
+		for _, event := range entry.Events {
+			if !slices.Contains(DefaultEvents, strings.TrimSpace(event)) {
+				warnings = append(warnings, fmt.Sprintf("whitelist resource %q lists unknown event %q, which never matches (expected one of %s)", entry.Resource, event, strings.Join(DefaultEvents, ", ")))
+			}
+		}
+	}
+	return warnings
 }
 
 // populateTierConfig parses the optional tier-config JSON key from the CR's
@@ -383,6 +411,10 @@ func PopulateConfigs(configMap corev1.ConfigMap) (*MeshsyncConfig, error) {
 }
 
 func PopulateConfigsFromMap(data map[string]string) (*MeshsyncConfig, error) {
+	return populateConfigsFromMap(data, false)
+}
+
+func populateConfigsFromMap(data map[string]string, strictTierConfig bool) (*MeshsyncConfig, error) {
 	meshsyncConfig := &MeshsyncConfig{}
 
 	// Populate whitelist and blacklist from input data
@@ -405,24 +437,31 @@ func PopulateConfigsFromMap(data map[string]string) (*MeshsyncConfig, error) {
 		populatePipelinesFromBlackList(meshsyncConfig)
 	}
 
-	applyTierConfig(meshsyncConfig, data)
+	if err := applyTierConfig(meshsyncConfig, data, strictTierConfig); err != nil {
+		return nil, err
+	}
 
 	return meshsyncConfig, nil
 }
 
-// applyTierConfig parses the optional tier-config key onto cfg. A malformed
-// tier-config is reported loudly but is intentionally non-fatal so it never
-// takes down the existing whitelist/blacklist path.
-func applyTierConfig(cfg *MeshsyncConfig, data map[string]string) {
+// applyTierConfig parses the optional tier-config key onto cfg. When strict is
+// false (startup), a malformed tier-config is reported loudly and left non-fatal
+// so it never takes down legacy whitelist/blacklist discovery. When strict is
+// true (hot-reload), the error is returned so callers fail safe.
+func applyTierConfig(cfg *MeshsyncConfig, data map[string]string, strict bool) error {
 	if cfg == nil {
-		return
+		return nil
 	}
 	tierCfg, tierErr := populateTierConfig(data)
 	if tierErr != nil {
+		if strict {
+			return tierErr
+		}
 		tierConfigErrorReporter(tierErr)
-		return
+		return nil
 	}
 	cfg.Discovery = tierCfg
+	return nil
 }
 
 // Populate either whitelist or blacklist from map
@@ -524,7 +563,11 @@ func resolvePipelineEvents(events []string) []string {
 	if len(events) == 0 {
 		return slices.Clone(DefaultEvents)
 	}
-	return slices.Clone(events)
+	trimmed := make([]string, len(events))
+	for i, event := range events {
+		trimmed[i] = strings.TrimSpace(event)
+	}
+	return trimmed
 }
 
 func assignFilteredPipelines(cfg *MeshsyncConfig, globalPipelines, localPipelines PipelineConfigs) {
