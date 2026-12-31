@@ -114,6 +114,15 @@ func (d *Discoverer) ScopeID(_ context.Context) (string, error) {
 	return d.handler.ClusterID(), nil
 }
 
+// StatusSnapshot returns the live, in-memory discovery status snapshot from
+// the underlying meshsync.Handler for the /statusz endpoint.
+func (d *Discoverer) StatusSnapshot() meshsync.StatusSnapshot {
+	if d == nil || d.handler == nil {
+		return meshsync.StatusSnapshot{}
+	}
+	return d.handler.StatusSnapshot()
+}
+
 // Discover is not supported on its own: Kubernetes informers list every
 // resource before they start watching, so the initial inventory is emitted by
 // Watch as ADD events.
