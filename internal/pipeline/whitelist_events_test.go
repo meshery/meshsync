@@ -29,6 +29,10 @@ func TestWhitelistEventsOnlyControlChanges(t *testing.T) {
 		{events: `[]`, want: withChanges},
 		{events: `["ADDED"]`, want: withoutChanges},
 		{events: `["DELETED"]`, want: withoutChanges},
+		// Names that match no event are reported by config.UnknownEventWarnings.
+		// The resource is still announced, so a typo does not hide it.
+		{events: `["deleted"]`, want: withoutChanges},
+		{events: `[""]`, want: withoutChanges},
 	} {
 		t.Run(tc.events, func(t *testing.T) {
 			cfg, err := config.PopulateConfigsFromMap(map[string]string{
