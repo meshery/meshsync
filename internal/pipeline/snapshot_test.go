@@ -53,6 +53,7 @@ type snapshotRun struct {
 	timeout   time.Duration  // defaults to 5s
 	emit      discovery.EmitFunc
 	stopped   bool // stop was signaled before the run
+	interrupt bool // discovery was stopped after this pipeline had loaded
 }
 
 func serve(resources ...string) ResourceLookup {
@@ -129,6 +130,9 @@ func (r snapshotRun) run(t *testing.T) SnapshotResult {
 	configs = snapshot.Admit(configs, filtration.ResourceSet)
 	result := New(newTestLogger(t), factory, r.emit, configs, stopCh, "test-cluster", filtration, WithSnapshot(snapshot)).Run()
 	require.NoError(t, result.Error)
+	if r.interrupt {
+		snapshot.Interrupt()
+	}
 	snapshot.Finish()
 	return snapshot.Result()
 }
@@ -370,6 +374,11 @@ func TestSnapshot_DeadlineInterruptsABlockedWrite(t *testing.T) {
 func TestSnapshot_StoppedBeforeCompletion(t *testing.T) {
 	result := snapshotRun{configs: []string{gadgetsName}, forbidden: gadgets, stopped: true}.run(t)
 	assert.Equal(t, SnapshotResult{Missing: []string{gadgetsName}, Cause: context.Canceled}, result)
+}
+
+func TestSnapshot_InterruptedRunIsNotComplete(t *testing.T) {
+	result := snapshotRun{configs: []string{widgetsName}, objects: 1, interrupt: true}.run(t)
+	assert.Equal(t, SnapshotResult{Loaded: 1, Cause: context.Canceled}, result)
 }
 
 func TestSnapshot_UnreachableAPIServerIsAnError(t *testing.T) {

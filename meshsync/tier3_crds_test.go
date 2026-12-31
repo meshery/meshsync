@@ -19,6 +19,7 @@ import (
 	"errors"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/meshery/meshkit/broker"
 	meshkiterrors "github.com/meshery/meshkit/errors"
@@ -30,6 +31,7 @@ import (
 	"github.com/meshery/meshsync/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -214,6 +216,77 @@ func TestTier3_ReadsEveryPageOfCRDs(t *testing.T) {
 	assert.True(t, c.active(infra.InfraIstio))
 }
 
+// A cluster with many CRDs can take longer than the API server keeps the list for.
+func TestTier3_StartsOverOnceWhenThePageExpires(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		expired int
+		found   bool
+	}{{"once", 1, true}, {"every time", 9, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTier3CRDCluster(t, config.DiscoveryModeTiered, infra.NamespacesStoreKey)
+			c.handler.crdRetryDelay = time.Hour
+			c.handler.Snapshot = newTestSnapshot()
+			first := &unstructured.UnstructuredList{}
+			first.SetContinue("page 2")
+			var asked []string
+			c.handler.kubeClient.DynamicKubeClient = &crdLister{c.client, func(_ context.Context, options metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+				asked = append(asked, options.Continue)
+				if options.Continue == "" {
+					return first, nil
+				}
+				if tc.expired--; tc.expired >= 0 {
+					return nil, apierrors.NewResourceExpired("the provided continue parameter is too old")
+				}
+				return &unstructured.UnstructuredList{Items: []unstructured.Unstructured{*newTestIstioCRD(t)}}, nil
+			}}
+			stores, ok := c.handler.infraDetectionStores(nil, c.handler.loadDiscoveryConfig(), nil)
+
+			assert.Equal(t, []string{"", "page 2", "", "page 2"}, asked)
+			assert.Equal(t, tc.found, ok)
+			if tc.found {
+				assert.Len(t, stores[infra.CRDDefinitionsStoreKey].List(), 1)
+			}
+		})
+	}
+}
+
+// Nothing else would start the Tier-3 pipelines again, which a resync has stopped.
+func TestTier3_ReadsCRDsAgainAfterAFailure(t *testing.T) {
+	c := newTier3CRDCluster(t, config.DiscoveryModeTiered, infra.NamespacesStoreKey)
+	c.handler.crdRetryDelay = time.Millisecond
+	failures := 2
+	c.client.PrependReactor("list", "customresourcedefinitions", func(k8stesting.Action) (bool, runtime.Object, error) {
+		failures--
+		return failures >= 0, nil, errors.New("the API server is starting")
+	})
+	c.discover(t)
+
+	assert.True(t, c.active(infra.InfraIstio))
+	assert.Equal(t, []string{ErrListCRDsCode, ErrListCRDsCode}, c.log.codes())
+}
+
+// The blacklist holds for what tiered mode finds by itself, and only for that.
+func TestTier3_KeepsBlacklistedKindsOut(t *testing.T) {
+	const gateways = "gateways.v1." + testIstioGroup
+	c := newTier3CRDCluster(t, config.DiscoveryModeTiered, infra.NamespacesStoreKey)
+	c.handler.BlackList = []string{infra.CRDDefinitionsStoreKey, testIstioVSName}
+	c.discover(t)
+	assert.False(t, c.active(infra.InfraIstio))
+	assert.Empty(t, c.log.codes())
+
+	scoped := scopedTier3Configs(infra.DetectedInfra{MatchedCRDs: []string{testIstioVSName, gateways}}, nil, c.handler.currentBlackList())
+	require.Len(t, scoped[config.LocalResourceKey], 1)
+	assert.Equal(t, gateways, scoped[config.LocalResourceKey][0].Name)
+}
+
+func TestTier3_ReportsAMissingClient(t *testing.T) {
+	c := newTier3CRDCluster(t, config.DiscoveryModeTiered, infra.NamespacesStoreKey)
+	c.handler.kubeClient = nil
+	c.discover(t)
+	assert.Equal(t, []string{ErrNilClientCode}, c.log.codes())
+}
+
 // Not knowing the CRDs is no reason to report infrastructure as gone.
 func TestTier3_KeepsStateWhenCRDsCannotBeRead(t *testing.T) {
 	c := newTier3CRDCluster(t, config.DiscoveryModeTiered, infra.NamespacesStoreKey)
@@ -223,7 +296,11 @@ func TestTier3_KeepsStateWhenCRDsCannotBeRead(t *testing.T) {
 	mb := &mockTier3Broker{}
 	c.handler.Broker = mb
 	c.handler.tier3Delegated = map[string]infra.DetectedInfra{infra.InfraLinkerd: {Name: infra.InfraLinkerd}}
-	c.discover(t)
+	c.handler.Snapshot = newTestSnapshot() // a one-shot run does not try again
+	_, ok := c.handler.infraDetectionStores(nil, c.handler.loadDiscoveryConfig(), nil)
+	assert.False(t, ok)
+	c.handler.Snapshot.Finish()
+	assert.Error(t, c.handler.Snapshot.Result().Err)
 
 	assert.Equal(t, []string{ErrListCRDsCode}, c.log.codes())
 	assert.Contains(t, c.handler.tier3Delegated, infra.InfraLinkerd)
@@ -238,6 +315,7 @@ func TestTier3_ReadingCRDsEndsWithTheRun(t *testing.T) {
 		<-ctx.Done() // the API server does not answer
 		return nil, ctx.Err()
 	}}
+	c.handler.Snapshot = newTestSnapshot("namespaces")
 	stop := sync.OnceFunc(func() { close(pipelineCh) })
 	t.Cleanup(func() {
 		stop()
@@ -252,4 +330,9 @@ func TestTier3_ReadingCRDsEndsWithTheRun(t *testing.T) {
 	waitClosed(t, done, testWaitTimeout, "discovery did not end with its run")
 
 	assert.Empty(t, c.log.codes(), "a restart is not an error")
+	c.handler.Snapshot.Finish()
+	result := c.handler.Snapshot.Result()
+	assert.NoError(t, result.Err)
+	assert.False(t, result.Complete)
+	assert.ErrorIs(t, result.Cause, context.Canceled, "but the run has not looked for the infrastructure")
 }

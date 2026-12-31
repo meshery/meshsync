@@ -101,6 +101,7 @@ type Handler struct {
 	tier3Starter            func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})
 	delegatedRetryBaseDelay time.Duration
 	delegatedRetryMaxDelay  time.Duration
+	crdRetryDelay           time.Duration
 
 	// extraStop is the optional stop signal set by SetStopChannel; stopCh is
 	// the resolved signal every loop selects on, built once by stopSignal.

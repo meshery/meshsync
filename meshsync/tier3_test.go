@@ -412,7 +412,7 @@ func TestTier3_DerivesEntriesWhenOnlyGlobalLocalConfigured(t *testing.T) {
 		Tier3ResourceKey: infra.InfraIstio,
 	}, map[string]config.PipelineConfigs{
 		config.GlobalResourceKey: {{Name: testIstioVSName, PublishTo: config.DefaultPublishingSubject, Events: config.DefaultEvents}},
-	}))
+	}, nil))
 }
 
 func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {
@@ -441,7 +441,7 @@ func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {
 		Name:             infra.InfraIstio,
 		MatchedCRDs:      []string{testIstioVSName},
 		Tier3ResourceKey: infra.InfraIstio,
-	}, prodConfigs)
+	}, prodConfigs, nil)
 	require.Contains(t, scoped, config.LocalResourceKey)
 
 	stopCh := make(chan struct{})

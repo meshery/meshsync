@@ -101,7 +101,7 @@ func ErrWatchCRDs(err error) error {
 }
 
 func ErrListCRDs(err error) error {
-	return errors.New(ErrListCRDsCode, errors.Alert, []string{"Error listing CustomResourceDefinitions; tiered discovery could not look for installed infrastructure"}, errutil.AppendError([]string{}, err), []string{"MeshSync is not allowed to list CustomResourceDefinitions, or the Kubernetes API server did not answer"}, []string{"Allow MeshSync's service account to list customresourcedefinitions in apiextensions.k8s.io, then restart MeshSync"})
+	return errors.New(ErrListCRDsCode, errors.Alert, []string{"Error listing CustomResourceDefinitions; tiered discovery could not look for installed infrastructure"}, errutil.AppendError([]string{}, err), []string{"MeshSync is not allowed to list CustomResourceDefinitions, or the Kubernetes API server did not answer"}, []string{"Allow MeshSync's service account to list customresourcedefinitions in apiextensions.k8s.io; MeshSync tries again by itself, except in a one-shot run"})
 }
 
 func ErrNilClient() error {
