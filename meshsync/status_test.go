@@ -35,6 +35,15 @@ func TestHandlerStatusSnapshot_SteadyStateAndTier3(t *testing.T) {
 		testPodsPipeline:        nil,
 		testDeploymentsPipeline: nil,
 	})
+	h.storesMu.Lock()
+	if h.tier3Stores == nil {
+		h.tier3Stores = make(map[string]map[string]cache.Store)
+	}
+	h.tier3Stores["prometheus"] = map[string]cache.Store{
+		testPodsPipeline:             nil,
+		"servicemonitors.v1.monitor": nil,
+	}
+	h.storesMu.Unlock()
 	h.tier3Mu.Lock()
 	if h.tier3Managers == nil {
 		h.tier3Managers = make(map[string]*tier3Pipeline)
@@ -51,7 +60,7 @@ func TestHandlerStatusSnapshot_SteadyStateAndTier3(t *testing.T) {
 	assert.Equal(t, "v1.2.3", snap.Version)
 	assert.Equal(t, "cluster-123", snap.ClusterID)
 	assert.Equal(t, string(config.DiscoveryModeTiered), snap.DiscoveryMode)
-	assert.Equal(t, []string{testDeploymentsPipeline, testPodsPipeline}, snap.WatchedResources)
+	assert.Equal(t, []string{testDeploymentsPipeline, testPodsPipeline, "servicemonitors.v1.monitor"}, snap.WatchedResources)
 	assert.Equal(t, []string{"cert-manager", "prometheus"}, snap.Tier3Active)
 	assert.Equal(t, []string{testIstioInfra}, snap.Tier3Delegated)
 	assert.Empty(t, snap.LastResyncAt)
@@ -60,25 +69,40 @@ func TestHandlerStatusSnapshot_SteadyStateAndTier3(t *testing.T) {
 
 func TestHandlerStatusSnapshot_TracksResyncAndUpdateInformerError(t *testing.T) {
 	h, _ := newTier3TestHandler(t)
-	h.InformerUpdater = func() error { return errors.New("informer boom") }
+	h.InformerUpdater = func() error {
+		return errors.New("open /etc/kubernetes/pki/apiserver.key: dial https://admin:s3cr3t@10.0.0.1:6443 failed")
+	}
 	h.DiscoveryStarter = func(_ chan struct{}) {}
 
 	assert.False(t, h.restartDiscovery(nil))
 	snap := h.StatusSnapshot()
-	assert.NotEmpty(t, snap.LastResyncAt)
-	_, err := time.Parse(time.RFC3339, snap.LastResyncAt)
-	assert.NoError(t, err)
-	assert.Equal(t, "informer boom", snap.LastDiscoveryError)
+	assert.Empty(t, snap.LastResyncAt, "failed resync should not advance lastResyncAt")
+	assert.Equal(t, discoveryErrInformerUpdate, snap.LastDiscoveryError)
+	assert.NotContains(t, snap.LastDiscoveryError, "apiserver.key")
+	assert.NotContains(t, snap.LastDiscoveryError, "s3cr3t")
+	assert.NotContains(t, snap.LastDiscoveryError, "10.0.0.1")
 
-	// Recovery clears the recorded error while preserving lastResyncAt.
+	// Recovery clears the recorded error and stamps lastResyncAt once discovery starts.
 	h.InformerUpdater = func() error { return nil }
 	assert.False(t, h.restartDiscovery(nil))
 	h.discoveryWg.Wait()
 
 	recovered := h.StatusSnapshot()
 	assert.NotEmpty(t, recovered.LastResyncAt)
+	_, err := time.Parse(time.RFC3339, recovered.LastResyncAt)
+	assert.NoError(t, err)
 	assert.Empty(t, recovered.LastDiscoveryError)
 	assert.Equal(t, string(config.DiscoveryModeWhitelistBlacklist), recovered.DiscoveryMode)
+}
+
+func TestHandlerStatusSnapshot_StoppedHandlerDoesNotStampResync(t *testing.T) {
+	h, _ := newTier3TestHandler(t)
+	h.lifecycleMu.Lock()
+	h.stopped = true
+	h.lifecycleMu.Unlock()
+
+	assert.True(t, h.restartDiscovery(nil))
+	assert.Empty(t, h.StatusSnapshot().LastResyncAt)
 }
 
 func TestHandlerStatusSnapshot_ConcurrentRestartRace(t *testing.T) {
@@ -104,9 +128,9 @@ func TestHandlerStatusSnapshot_ConcurrentRestartRace(t *testing.T) {
 	for i := range 10 {
 		h.setStores(map[string]cache.Store{testPodsPipeline: nil})
 		if i%2 == 0 {
-			h.setLastDiscoveryError(errors.New("transient"))
+			h.setLastDiscoveryError(discoveryErrPipelineFailed)
 		} else {
-			h.setLastDiscoveryError(nil)
+			h.setLastDiscoveryError("")
 		}
 		h.restartDiscovery(nil)
 	}

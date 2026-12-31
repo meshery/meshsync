@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -107,12 +108,19 @@ func assertStatuszUnavailable(t *testing.T, url string) {
 	if err != nil {
 		t.Fatalf("GET /statusz: %v", err)
 	}
-	_ = resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("GET /statusz status = %d, want 503", resp.StatusCode)
 	}
 	if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
 		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode 503 /statusz JSON: %v", err)
+	}
+	if body["status"] != "starting" {
+		t.Fatalf("503 /statusz status = %q, want starting", body["status"])
 	}
 }
 
@@ -144,23 +152,23 @@ func TestHealthServerStatusz(t *testing.T) {
 	// Before a status provider is registered, /statusz returns 503 JSON.
 	assertStatuszUnavailable(t, srv.URL)
 
+	want := StatusSnapshot{
+		Version:          "v1.0.99",
+		ClusterID:        "cluster-xyz",
+		DiscoveryMode:    "tiered",
+		WatchedResources: []string{"pods.v1."},
+		Tier3Active:      []string{"prometheus"},
+		Tier3Delegated:   []string{"istio"},
+	}
 	var connected atomic.Bool
 	connected.Store(true)
 	h.markReady(connected.Load)
-	h.setStatusProvider(func() StatusSnapshot {
-		return StatusSnapshot{
-			Version:          "v1.0.99",
-			ClusterID:        "cluster-xyz",
-			DiscoveryMode:    "tiered",
-			WatchedResources: []string{"pods.v1."},
-			Tier3Active:      []string{"prometheus"},
-			Tier3Delegated:   []string{"istio"},
-		}
-	})
+	h.setStatusProvider(func() StatusSnapshot { return want })
 
 	snap := fetchStatusz(t, srv.URL)
-	if !snap.BrokerConnected || snap.Version != "v1.0.99" || snap.ClusterID != "cluster-xyz" || snap.DiscoveryMode != "tiered" {
-		t.Fatalf("unexpected /statusz snapshot: %+v", snap)
+	want.BrokerConnected = true
+	if !reflect.DeepEqual(snap, want) {
+		t.Fatalf("unexpected /statusz snapshot:\n got: %+v\nwant: %+v", snap, want)
 	}
 
 	connected.Store(false)

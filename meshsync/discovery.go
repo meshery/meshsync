@@ -161,7 +161,7 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	}
 
 	h.setStores(data)
-	h.setLastDiscoveryError(nil)
+	h.setLastDiscoveryError("")
 	h.sendInventories(pipelineCh, data)
 	if discoveryCfg := h.loadDiscoveryConfig(); discoveryCfg != nil {
 		h.runInfraDetectionAndTier3(discoveryCfg, data)
@@ -175,7 +175,7 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 // failDiscovery logs an error that ended a discovery run and reports it to the
 // one-shot run, if there is one.
 func (h *Handler) failDiscovery(err error) {
-	h.setLastDiscoveryError(err)
+	h.setLastDiscoveryError(discoveryErrPipelineFailed)
 	h.logError(err)
 	h.Snapshot.Fail(err)
 }

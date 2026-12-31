@@ -82,6 +82,7 @@ type Handler struct {
 	currentEmit        discovery.EmitFunc
 	discoveryWg        sync.WaitGroup
 	stopped            bool
+	statusMu           sync.Mutex
 	lastResyncAt       time.Time
 	lastDiscoveryError string
 
