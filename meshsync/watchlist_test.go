@@ -17,6 +17,7 @@ import (
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/infra"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -485,7 +486,7 @@ func TestWatchCRDsAndApplyWatchList_RespectTier3GatingAndTrimmedBlacklist(t *tes
 		customPlural   = "customitems"
 		customPipeline = customPlural + ".v1." + customGroup
 	)
-	vsGVR := &schema.GroupVersionResource{Group: "networking.istio.io", Version: "v1beta1", Resource: "virtualservices"}
+	vsGVR := &schema.GroupVersionResource{Group: testIstioGroup, Version: "v1beta1", Resource: testIstioVSPlural}
 	customGVR := &schema.GroupVersionResource{Group: customGroup, Version: "v1", Resource: customPlural}
 
 	h := newWatchListTestHandler(t, &config.MeshsyncConfig{
@@ -653,6 +654,63 @@ func TestApplyWatchListPreservesStoredDiscoveryOnResourcesError(t *testing.T) {
 	got := h.loadDiscoveryConfig()
 	if got == nil || got.Mode != config.DiscoveryModeTiered || !slices.Equal(got.EnabledInfra, []string{testCiliumInfra}) {
 		t.Fatalf("loadDiscoveryConfig() after rollback = %+v, want %+v", got, storedDiscovery)
+	}
+}
+
+// A CRD is registered under the first version it lists. disabledInfra has to
+// hold for that name too, not only for the version named in the signature.
+func TestTier3Gating_CRDWithAnotherFirstVersion(t *testing.T) {
+	const istioV1 = "virtualservices.v1.networking.istio.io"
+	vs := &schema.GroupVersionResource{Group: testIstioGroup, Version: "v1", Resource: testIstioVSPlural}
+	profiles := &schema.GroupVersionResource{Group: "linkerd.io", Version: "v1alpha1", Resource: "serviceprofiles"}
+	otherGroup := &schema.GroupVersionResource{Group: "example.test", Version: "v1", Resource: testIstioVSPlural}
+	sidecars := &schema.GroupVersionResource{Group: testIstioGroup, Version: "v1", Resource: "sidecars"}
+	istioOff := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered, DisabledInfra: []string{infra.InfraIstio}}
+
+	tests := []struct {
+		name       string
+		disc       *config.DiscoveryConfig
+		gvr        *schema.GroupVersionResource
+		registered bool
+	}{
+		{name: "istio disabled", disc: istioOff, gvr: vs},
+		{name: "linkerd disabled", disc: &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered, DisabledInfra: []string{infra.InfraLinkerd}}, gvr: profiles},
+		{name: "istio not in enabledInfra", disc: &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered, EnabledInfra: []string{infra.InfraLinkerd}}, gvr: vs},
+		{name: "istio enabled", disc: &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}, gvr: vs, registered: true},
+		{name: "another infra disabled", disc: istioOff, gvr: profiles, registered: true},
+		{name: "same plural in another group", disc: istioOff, gvr: otherGroup, registered: true},
+		{name: "resource outside the signature", disc: istioOff, gvr: sidecars, registered: true},
+		{name: "not tiered", disc: &config.DiscoveryConfig{Mode: config.DiscoveryModeWhitelistBlacklist, DisabledInfra: []string{infra.InfraIstio}}, gvr: vs, registered: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newWatchListTestHandler(t, &config.MeshsyncConfig{Discovery: tt.disc, Pipelines: map[string]config.PipelineConfigs{}})
+			changed, err := h.updatePipelineConfig(watch.Added, tt.gvr)
+			if err != nil {
+				t.Fatalf("updatePipelineConfig() error = %v", err)
+			}
+			if changed != tt.registered {
+				t.Fatalf("registered in Tier-1 = %v, want %v", changed, tt.registered)
+			}
+		})
+	}
+
+	// The same holds when the watch-list is reloaded while MeshSync runs.
+	h := newWatchListTestHandler(t, &config.MeshsyncConfig{
+		Discovery: &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered},
+		Pipelines: map[string]config.PipelineConfigs{},
+	})
+	if _, err := h.updatePipelineConfig(watch.Added, vs); err != nil {
+		t.Fatalf("updatePipelineConfig() error = %v", err)
+	}
+	if !globalPipelines(t, h).Contains(istioV1) {
+		t.Fatalf("%s is not registered while istio is enabled", istioV1)
+	}
+	if _, err := h.applyWatchList(&config.MeshsyncConfig{Discovery: istioOff}); err != nil {
+		t.Fatalf("applyWatchList() error = %v", err)
+	}
+	if globalPipelines(t, h).Contains(istioV1) {
+		t.Fatalf("%s is still registered after istio was disabled", istioV1)
 	}
 }
 

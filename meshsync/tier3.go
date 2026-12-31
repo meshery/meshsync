@@ -99,22 +99,36 @@ func isBlacklisted(blackList []string, name string) bool {
 	})
 }
 
-// isTier3ManagedCRD reports whether name belongs to any infrastructure
-// signature's IndicatorCRDs while DiscoveryModeTiered is active. When true,
-// WatchCRDs and applyWatchList leave the CRD out of Tier-1 global pipelines so
-// Tier-3 gating (enabledInfra/disabledInfra) controls whether it is watched.
+// isTier3ManagedCRD reports whether name is left to Tier-3 while
+// DiscoveryModeTiered is active, so WatchCRDs and applyWatchList keep it out of
+// Tier-1 global pipelines. That is the case for a signature's IndicatorCRDs, and
+// for every other version of them while their infrastructure is not enabled: a
+// CRD is registered under the first version it lists, which can differ from the
+// version the signature names. Another version of an enabled infrastructure stays
+// in Tier-1, because Tier-3 only watches the version in the signature. Whitelist
+// entries that name a CRD do not pass through here.
 func (h *Handler) isTier3ManagedCRD(discoveryCfg *config.DiscoveryConfig, name string) bool {
 	if discoveryCfg == nil || discoveryCfg.Mode != config.DiscoveryModeTiered {
 		return false
 	}
 	for _, sig := range h.infraSignatures() {
+		enabled := discoveryCfg.IsInfraEnabled(strings.TrimSpace(sig.Name))
 		if slices.ContainsFunc(sig.IndicatorCRDs, func(crd string) bool {
-			return strings.TrimSpace(crd) == name
+			crd = strings.TrimSpace(crd)
+			return crd == name || (!enabled && sameResourceAnyVersion(crd, name))
 		}) {
 			return true
 		}
 	}
 	return false
+}
+
+// sameResourceAnyVersion reports whether two "resource.version.group" names
+// differ at most in their version.
+func sameResourceAnyVersion(a, b string) bool {
+	aParts, bParts := strings.SplitN(a, ".", 3), strings.SplitN(b, ".", 3)
+	return len(aParts) == 3 && len(bParts) == 3 &&
+		aParts[0] == bParts[0] && aParts[2] == bParts[2]
 }
 
 func (h *Handler) infraSignatures() []infra.InfraSignature {
