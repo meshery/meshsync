@@ -163,7 +163,11 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	h.setStores(data)
 	h.sendInventories(pipelineCh, data)
 	if discoveryCfg := h.loadDiscoveryConfig(); discoveryCfg != nil {
-		h.runInfraDetectionAndTier3(discoveryCfg, data)
+		detectionStores, ok := h.infraDetectionStores(pipelineCh, discoveryCfg, data)
+		if !ok {
+			return
+		}
+		h.runInfraDetectionAndTier3(discoveryCfg, detectionStores)
 		h.waitForSnapshotTier3()
 		return
 	}

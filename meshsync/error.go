@@ -39,6 +39,7 @@ var (
 	ErrNilPipelineResultCode = "1031"
 	ErrWatchCRDsCode         = "1040"
 	ErrNilEmitFuncCode       = "1041"
+	ErrListCRDsCode          = "1046"
 
 	ErrInvalidRequest = errors.New(ErrInvalidRequestCode, errors.Alert, []string{"Request is invalid"}, []string{}, []string{"Stale request on the broker"}, []string{"Make sure the request format is correctly configured"})
 )
@@ -97,6 +98,10 @@ func ErrWatchCRDs(err error) error {
 		details = []string{err.Error()}
 	}
 	return errors.New(ErrWatchCRDsCode, errors.Alert, []string{"Error watching CustomResourceDefinitions"}, details, []string{"The watch expired or the Kubernetes API server returned an error"}, []string{"No action is usually needed: MeshSync re-establishes the CRD watch with backoff"})
+}
+
+func ErrListCRDs(err error) error {
+	return errors.New(ErrListCRDsCode, errors.Alert, []string{"Error listing CustomResourceDefinitions; tiered discovery could not look for installed infrastructure"}, errutil.AppendError([]string{}, err), []string{"MeshSync is not allowed to list CustomResourceDefinitions, or the Kubernetes API server did not answer"}, []string{"Allow MeshSync's service account to list customresourcedefinitions in apiextensions.k8s.io, then restart MeshSync"})
 }
 
 func ErrNilClient() error {

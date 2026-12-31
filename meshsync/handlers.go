@@ -857,19 +857,19 @@ func (h *Handler) watchCRDsIteration() error {
 	}
 }
 
+var crdResource = schema.GroupVersionResource{
+	Group:    "apiextensions.k8s.io",
+	Version:  "v1",
+	Resource: "customresourcedefinitions",
+}
+
 func (h *Handler) createCRDWatcher(
 	ctx context.Context,
 ) (watch.Interface, error) {
 	if h.kubeClient == nil || h.kubeClient.DynamicKubeClient == nil {
 		return nil, ErrNilClient()
 	}
-	return h.kubeClient.DynamicKubeClient.Resource(
-		schema.GroupVersionResource{
-			Group:    "apiextensions.k8s.io",
-			Version:  "v1",
-			Resource: "customresourcedefinitions",
-		},
-	).Watch(ctx, metav1.ListOptions{})
+	return h.kubeClient.DynamicKubeClient.Resource(crdResource).Watch(ctx, metav1.ListOptions{})
 }
 
 func isCRDMutationEvent(t watch.EventType) bool {

@@ -16,6 +16,9 @@ package meshsync
 
 import (
 	"cmp"
+	"context"
+	"errors"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -25,7 +28,15 @@ import (
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/internal/pipeline"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/cache"
+)
+
+const (
+	// crdPageSize is small because a CRD carries its schema and can be 1 MB.
+	crdPageSize = 50
+	// crdListTimeout is for an API server that stops answering.
+	crdListTimeout = 2 * time.Minute
 )
 
 type tier3Pipeline struct {
@@ -122,6 +133,56 @@ func (h *Handler) infraSignatures() []infra.InfraSignature {
 		return h.tier3Signatures
 	}
 	return infra.DefaultSignatures()
+}
+
+// infraDetectionStores returns the stores to detect infrastructure in: those of
+// the discovery run, and the installed CRDs if the run does not watch them. The
+// watch-list decides what MeshSync publishes, and tiered mode has to find the
+// infrastructure either way, so these CRDs are read for detection only.
+//
+// It returns false if the CRDs could not be read. Then nothing is known about
+// the infrastructure, and what was detected before must stay as it is.
+func (h *Handler) infraDetectionStores(runCh <-chan struct{}, discoveryCfg *config.DiscoveryConfig, stores map[string]cache.Store) (map[string]cache.Store, bool) {
+	if discoveryCfg.Mode != config.DiscoveryModeTiered ||
+		stores[infra.CRDDefinitionsStoreKey] != nil || stores[infra.LegacyCRDDefinitionsStoreKey] != nil ||
+		h.kubeClient == nil || h.kubeClient.DynamicKubeClient == nil {
+		return stores, true
+	}
+
+	ctx, cancel := h.sessionContext(runCh)
+	defer cancel()
+	ctx, cancelTimeout := context.WithTimeout(ctx, crdListTimeout)
+	defer cancelTimeout()
+	crds, err := h.listCRDs(ctx)
+	if err != nil {
+		if !errors.Is(ctx.Err(), context.Canceled) { // the run ended, or the handler stopped
+			h.failDiscovery(ErrListCRDs(err))
+		}
+		return nil, false
+	}
+
+	detectionStores := maps.Clone(stores)
+	detectionStores[infra.CRDDefinitionsStoreKey] = crds
+	return detectionStores, true
+}
+
+func (h *Handler) listCRDs(ctx context.Context) (cache.Store, error) {
+	crds := cache.NewStore(cache.MetaNamespaceKeyFunc)
+	options := metav1.ListOptions{Limit: crdPageSize}
+	for {
+		page, err := h.kubeClient.DynamicKubeClient.Resource(crdResource).List(ctx, options)
+		if err != nil {
+			return nil, err
+		}
+		for i := range page.Items {
+			if err := crds.Add(&page.Items[i]); err != nil {
+				return nil, err
+			}
+		}
+		if options.Continue = page.GetContinue(); options.Continue == "" {
+			return crds, nil
+		}
+	}
 }
 
 // runInfraDetectionAndTier3 detects installed infrastructure from already-synced
