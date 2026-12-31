@@ -2,7 +2,6 @@ package meshsync
 
 import (
 	"context"
-	"fmt"
 	"math"
 	"strings"
 	"time"
@@ -128,22 +127,23 @@ func findMeshsyncCR(
 	namespaces []string,
 ) (*unstructured.Unstructured, error) {
 	var forbidden error
+	var forbiddenNamespace string
 	for _, namespace := range namespaces {
 		cr, err := config.GetMeshsyncCRD(ctx, kubeClient.DynamicKubeClient, namespace)
 		switch {
 		case err == nil:
 			if forbidden != nil {
-				logWarnf(log, "meshsync: using the MeshSync custom resource in namespace %s, because the read failed in %v", namespace, forbidden)
+				logWarnf(log, "meshsync: using the MeshSync custom resource in namespace %s, because the read in namespace %s failed: %v", namespace, forbiddenNamespace, forbidden)
 			}
 			return cr, nil
 		case apierrors.IsNotFound(err):
 			continue
 		case !apierrors.IsForbidden(err):
-			return nil, fmt.Errorf("namespace %s: %w", namespace, err)
+			return nil, err
 		case !servesMeshsyncCRD(ctx, kubeClient):
 			return nil, nil
 		case forbidden == nil:
-			forbidden = fmt.Errorf("namespace %s: %w", namespace, err)
+			forbidden, forbiddenNamespace = err, namespace
 		}
 	}
 	return nil, forbidden

@@ -183,3 +183,19 @@ func TestReadMeshsyncCRRetriesTheGivenNamespace(t *testing.T) {
 	require.Len(t, cfg.WhiteList, 1)
 	assert.Equal(t, "pods.v1.", cfg.WhiteList[0].Resource)
 }
+
+// TestReadMeshsyncCRRetriesAForbiddenReadWithoutAnotherCR checks that a
+// Forbidden read is retried when the default namespace has no CR either. The
+// given namespace may have one, so the default watch-list is not used.
+func TestReadMeshsyncCRRetriesAForbiddenReadWithoutAnotherCR(t *testing.T) {
+	client := fakeDynamicClientWith(meshsyncCRIn(teamNamespace, "pods.v1."))
+	forbidden := apierrors.NewForbidden(meshsyncsGVR.GroupResource(), "meshery-meshsync", errors.New("not allowed by the Role"))
+	failGivenNamespace(client, forbidden, 1)
+
+	cr, err := readMeshsyncCR(context.Background(), context.Background(), newLibTestLogger(t),
+		&mesherykube.Client{DynamicKubeClient: client}, teamNamespace)
+
+	require.NoError(t, err)
+	require.NotNil(t, cr)
+	assert.Equal(t, teamNamespace, cr.GetNamespace())
+}
