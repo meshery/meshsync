@@ -189,6 +189,8 @@ loop:
 // one. It reports true when Stop was observed, telling the caller to break its
 // loop.
 func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
+	h.recordResyncStart()
+
 	// Signal previous discovery pipeline to stop
 	h.lifecycleMu.Lock()
 	if h.stopped {
@@ -225,10 +227,12 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 	// previous informer factory may already be stopped, so drain the queue and
 	// leave discovery paused rather than restarting on a dead factory.
 	if err := h.updateInformer(); err != nil {
+		h.setLastDiscoveryError(err)
 		h.logError(ErrNewInformer(err))
 		h.drainCurrentQueue()
 		return false
 	}
+	h.setLastDiscoveryError(nil)
 	// Drain the previous discovery run's output queue now that its informers
 	// have been shut down, then clear any resettable output cache (such as
 	// ContentDeduplicatorWriter) before starting a fresh discovery run so a

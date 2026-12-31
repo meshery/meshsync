@@ -2,6 +2,7 @@ package meshsync
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -98,6 +99,78 @@ func TestHealthServerStartNilLogDoesNotPanic(t *testing.T) {
 
 	errStop := h.start(nil, "127.0.0.1:-1")
 	errStop()
+}
+
+func assertStatuszUnavailable(t *testing.T, url string) {
+	t.Helper()
+	resp, err := http.Get(url + "/statusz")
+	if err != nil {
+		t.Fatalf("GET /statusz: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("GET /statusz status = %d, want 503", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+}
+
+func fetchStatusz(t *testing.T, url string) StatusSnapshot {
+	t.Helper()
+	resp, err := http.Get(url + "/statusz")
+	if err != nil {
+		t.Fatalf("GET /statusz: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /statusz status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+	var snap StatusSnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+		t.Fatalf("decode /statusz JSON: %v", err)
+	}
+	return snap
+}
+
+func TestHealthServerStatusz(t *testing.T) {
+	h := newHealthServer()
+	srv := httptest.NewServer(h.handler())
+	defer srv.Close()
+
+	// Before a status provider is registered, /statusz returns 503 JSON.
+	assertStatuszUnavailable(t, srv.URL)
+
+	var connected atomic.Bool
+	connected.Store(true)
+	h.markReady(connected.Load)
+	h.setStatusProvider(func() StatusSnapshot {
+		return StatusSnapshot{
+			Version:          "v1.0.99",
+			ClusterID:        "cluster-xyz",
+			DiscoveryMode:    "tiered",
+			WatchedResources: []string{"pods.v1."},
+			Tier3Active:      []string{"prometheus"},
+			Tier3Delegated:   []string{"istio"},
+		}
+	})
+
+	snap := fetchStatusz(t, srv.URL)
+	if !snap.BrokerConnected || snap.Version != "v1.0.99" || snap.ClusterID != "cluster-xyz" || snap.DiscoveryMode != "tiered" {
+		t.Fatalf("unexpected /statusz snapshot: %+v", snap)
+	}
+
+	connected.Store(false)
+	if snap := fetchStatusz(t, srv.URL); snap.BrokerConnected {
+		t.Fatalf("expected brokerConnected=false when check reports disconnected, got %+v", snap)
+	}
+
+	// Clearing the provider returns /statusz to 503.
+	h.setStatusProvider(nil)
+	assertStatuszUnavailable(t, srv.URL)
 }
 
 func TestHealthServerStartRapidSequentialBindDoesNotLeak(t *testing.T) {
