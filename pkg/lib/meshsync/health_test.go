@@ -104,6 +104,8 @@ func TestHealthServerStartNilLogDoesNotPanic(t *testing.T) {
 	errStop()
 }
 
+const testContentTypeJSON = "application/json"
+
 func assertStatuszUnavailable(t *testing.T, url string) {
 	t.Helper()
 	resp, err := http.Get(url + "/statusz")
@@ -114,8 +116,8 @@ func assertStatuszUnavailable(t *testing.T, url string) {
 	if resp.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("GET /statusz status = %d, want 503", resp.StatusCode)
 	}
-	if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
-		t.Fatalf("Content-Type = %q, want application/json", ct)
+	if ct := resp.Header.Get("Content-Type"); ct != testContentTypeJSON {
+		t.Fatalf("Content-Type = %q, want %s", ct, testContentTypeJSON)
 	}
 	var body map[string]string
 	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
@@ -136,8 +138,8 @@ func fetchStatusz(t *testing.T, url string) StatusSnapshot {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /statusz status = %d, want 200", resp.StatusCode)
 	}
-	if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
-		t.Fatalf("Content-Type = %q, want application/json", ct)
+	if ct := resp.Header.Get("Content-Type"); ct != testContentTypeJSON {
+		t.Fatalf("Content-Type = %q, want %s", ct, testContentTypeJSON)
 	}
 	var snap StatusSnapshot
 	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
@@ -158,7 +160,7 @@ func TestHealthServerStatusz(t *testing.T) {
 		Version:          "v1.0.99",
 		ClusterID:        "cluster-xyz",
 		DiscoveryMode:    "tiered",
-		WatchedResources: []string{"pods.v1."},
+		WatchedResources: []string{podsEntry},
 		Tier3Active:      []string{"prometheus"},
 		Tier3Delegated:   []string{"istio"},
 	}
@@ -219,7 +221,7 @@ func TestHealthServerMetrics(t *testing.T) {
 	h.markReady(connected.Load)
 	h.setStatusProvider(func() StatusSnapshot {
 		return StatusSnapshot{
-			WatchedResources: []string{"deployments.v1.apps", "pods.v1."},
+			WatchedResources: []string{"deployments.v1.apps", podsEntry},
 			Tier3Active:      []string{"prometheus"},
 			Tier3Delegated:   []string{"istio"},
 		}
@@ -291,6 +293,82 @@ func TestHealthServerMetrics(t *testing.T) {
 	after := fetchMetrics(t, srv.URL)
 	if !strings.Contains(after, "meshsync_broker_connected 0\n") || strings.Contains(after, "meshsync_queue_depth") {
 		t.Fatalf("unexpected /metrics after disconnect and clear:\n%s", after)
+	}
+}
+
+func assertInventoryzUnavailable(t *testing.T, url string) {
+	t.Helper()
+	resp, err := http.Get(url + "/inventoryz")
+	if err != nil {
+		t.Fatalf("GET /inventoryz: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("GET /inventoryz status = %d, want 503", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != testContentTypeJSON {
+		t.Fatalf("Content-Type = %q, want %s", ct, testContentTypeJSON)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode 503 /inventoryz JSON: %v", err)
+	}
+	if body["status"] != "starting" {
+		t.Fatalf("503 /inventoryz status = %q, want starting", body["status"])
+	}
+}
+
+func TestHealthServerInventoryz(t *testing.T) {
+	h := newHealthServer()
+	srv := httptest.NewServer(h.handler())
+	defer srv.Close()
+
+	assertInventoryzUnavailable(t, srv.URL)
+
+	want := InventorySummary{
+		TotalObjects: 7,
+		Resources: map[string]int{
+			"deployments.v1.apps": 2,
+			podsEntry:             4,
+			`weird"gvr\name`:      1,
+		},
+	}
+	h.setInventoryProvider(func() InventorySummary { return want })
+
+	resp, err := http.Get(srv.URL + "/inventoryz")
+	if err != nil {
+		t.Fatalf("GET /inventoryz: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /inventoryz status = %d, want 200", resp.StatusCode)
+	}
+	var got InventorySummary
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatalf("decode /inventoryz JSON: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("unexpected /inventoryz payload:\n got: %+v\nwant: %+v", got, want)
+	}
+
+	metrics := fetchMetrics(t, srv.URL)
+	for _, m := range []string{
+		"meshsync_cached_objects_total 7\n",
+		"# HELP meshsync_cached_objects ",
+		"# TYPE meshsync_cached_objects gauge\n",
+		`meshsync_cached_objects{resource="deployments.v1.apps"} 2` + "\n",
+		`meshsync_cached_objects{resource="pods.v1."} 4` + "\n",
+		`meshsync_cached_objects{resource="weird\"gvr\\name"} 1` + "\n",
+	} {
+		if !strings.Contains(metrics, m) {
+			t.Fatalf("missing %q in /metrics output:\n%s", m, metrics)
+		}
+	}
+
+	h.setInventoryProvider(nil)
+	assertInventoryzUnavailable(t, srv.URL)
+	if strings.Contains(fetchMetrics(t, srv.URL), "meshsync_cached_objects") {
+		t.Fatalf("expected meshsync_cached_objects to be omitted after clearing provider")
 	}
 }
 

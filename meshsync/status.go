@@ -2,11 +2,13 @@ package meshsync
 
 import (
 	"maps"
+	"reflect"
 	"slices"
 	"time"
 
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/output"
+	"k8s.io/client-go/tools/cache"
 )
 
 const (
@@ -132,6 +134,69 @@ func (h *Handler) QueueMetricsSnapshot() (output.QueueMetricsSnapshot, bool) {
 		return output.QueueMetricsSnapshot{DropsByReason: map[string]int64{}}, false
 	}
 	return m.Snapshot(), true
+}
+
+// InventorySummary is a read-only, in-memory count of cached objects per
+// watched resource for GET /inventoryz and GET /metrics. It exposes GVR
+// strings and integer counts only - no object names, namespaces, UIDs,
+// labels, secrets, or payloads.
+type InventorySummary struct {
+	TotalObjects int            `json:"totalObjects"`
+	Resources    map[string]int `json:"resources"`
+}
+
+// InventorySummary counts cached objects across both h.stores and
+// h.tier3Stores without issuing any Kubernetes API calls. Duplicate resource
+// keys across store groups are counted once (preferring h.stores, then
+// h.tier3Stores in sorted pipeline order).
+func (h *Handler) InventorySummary() InventorySummary {
+	resources := map[string]int{}
+	if h == nil {
+		return InventorySummary{Resources: resources}
+	}
+
+	h.storesMu.RLock()
+	for gvr, store := range h.stores {
+		resources[gvr] = storeObjectCount(store)
+	}
+	for _, pipelineName := range slices.Sorted(maps.Keys(h.tier3Stores)) {
+		for gvr, store := range h.tier3Stores[pipelineName] {
+			if _, exists := resources[gvr]; exists {
+				continue
+			}
+			resources[gvr] = storeObjectCount(store)
+		}
+	}
+	h.storesMu.RUnlock()
+
+	total := 0
+	for _, count := range resources {
+		total += count
+	}
+	return InventorySummary{
+		TotalObjects: total,
+		Resources:    resources,
+	}
+}
+
+func storeObjectCount(store cache.Store) int {
+	if isNilStore(store) {
+		return 0
+	}
+	return len(store.ListKeys())
+}
+
+func isNilStore(store cache.Store) bool {
+	if store == nil {
+		return true
+	}
+	rv := reflect.ValueOf(store)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
 }
 
 func nonNilSlice(s []string) []string {
