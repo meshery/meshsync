@@ -129,6 +129,7 @@ func (h *Handler) Run() {
 
 		h.logDebugf("Run: Shutting down Tier-3 pipelines...")
 		h.ShutdownTier3Pipelines()
+		h.stopDelegatedRetry()
 		h.logDebugf("Run: Tier-3 pipelines shut down.")
 
 		h.ShutdownInformer()
@@ -224,13 +225,20 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 	// previous informer factory may already be stopped, so drain the queue and
 	// leave discovery paused rather than restarting on a dead factory.
 	if err := h.updateInformer(); err != nil {
+		h.setLastDiscoveryError(discoveryErrInformerUpdate)
 		h.logError(ErrNewInformer(err))
 		h.drainCurrentQueue()
 		return false
 	}
+	h.setLastDiscoveryError("")
 	// Drain the previous discovery run's output queue now that its informers
-	// have been shut down, before starting a fresh discovery run and queue.
+	// have been shut down, then clear any resettable output cache (such as
+	// ContentDeduplicatorWriter) before starting a fresh discovery run so a
+	// resync republishes unchanged resources.
 	h.drainCurrentQueue()
+	if h.outputReset != nil {
+		h.outputReset()
+	}
 
 	h.lifecycleMu.Lock()
 	if h.stopped {
@@ -238,6 +246,10 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 		return true
 	}
 	h.logDebugf("Starting new discovery process...")
+	// Record lastResyncAt only when a resync actually starts (after stop checks
+	// and UpdateInformer succeed). Initial startup discovery intentionally does
+	// not stamp lastResyncAt.
+	h.recordResyncStart()
 	h.startAndTrackDiscoveryLocked()
 	h.lifecycleMu.Unlock()
 	return false
@@ -295,27 +307,54 @@ var (
 )
 
 func (h *Handler) ListenToRequests() {
-	reqChan, subject, listenerConfigs, ok := h.subscribeRequestLoop()
-	if !ok {
-		h.logDebugf("Stopping ListenToRequests")
-		return
-	}
-	defer h.unsubscribeRequestListener(subject)
+	stopCh := h.stopSignal()
+	delay := requestSubscribeBaseBackoff
 
-loop:
+	for {
+		reqChan, subject, listenerConfigs, ok := h.subscribeRequestLoop()
+		if !ok {
+			break
+		}
+
+		start := time.Now()
+		closed := h.serveRequestChannel(stopCh, reqChan, listenerConfigs)
+		lasted := time.Since(start)
+		h.unsubscribeRequestListener(subject)
+
+		if !closed || stopChannelClosed(stopCh) {
+			break
+		}
+
+		if lasted >= requestSubscribeBaseBackoff {
+			delay = requestSubscribeBaseBackoff
+		}
+		h.logInfo("Request channel closed; re-subscribing ListenToRequests")
+		if !waitRequestBackoff(stopCh, jitteredDelay(delay)) {
+			break
+		}
+		delay = min(delay*2, requestSubscribeMaxBackoff)
+	}
+	h.logDebugf("Stopping ListenToRequests")
+}
+
+// serveRequestChannel reads requests until stopCh closes (returning false) or
+// reqChan closes (returning true).
+func (h *Handler) serveRequestChannel(
+	stopCh <-chan struct{},
+	reqChan <-chan *broker.Message,
+	listenerConfigs map[string]config.ListenerConfig,
+) bool {
 	for {
 		select {
-		case <-h.stopSignal():
-			break loop
+		case <-stopCh:
+			return false
 		case request, ok := <-reqChan:
 			if !ok {
-				h.logInfo("Request channel closed; stopping ListenToRequests")
-				break loop
+				return true
 			}
 			h.handleRequest(request, listenerConfigs)
 		}
 	}
-	h.logDebugf("Stopping ListenToRequests")
 }
 
 // subscribeRequestLoop retries loading listener config and subscribing to the
@@ -545,8 +584,12 @@ func (h *Handler) handleInformerStoreRequest(request *broker.Message) {
 	}
 
 	if !h.trackSession(func() {
-		defer release()
 		h.publishInformerStore(payload.Reply, stopCh)
+		ctx, cancel := h.newInventoryRound()
+		defer cancel()
+		// A slow API server must not hold up the next snapshot.
+		release()
+		h.publishInventories(ctx, h.watchedResources())
 	}) {
 		release()
 		h.logDebugf("Dropping informer-store request: handler already stopped")
@@ -560,20 +603,23 @@ func (h *Handler) publishInformerStore(reply string, stopCh <-chan struct{}) {
 		return
 	}
 
-	objects := splitIntoMultipleSlices(parsedObjects, 5) //  performance of NATS is bound to degrade if huge messages are sent
 	h.logDebugf("Publishing the data from informer stores to the subject: %s", reply)
 
-	for _, batch := range objects {
+	for len(parsedObjects) > 0 {
 		if stopChannelClosed(stopCh) {
 			h.logDebugf("Aborting informer-store snapshot publish: stop signal received")
 			return
 		}
+		n := nextBatchLen(parsedObjects)
+		batch := parsedObjects[:n:n]
+		parsedObjects = parsedObjects[n:]
 		// broker.Handler.Publish takes no context: MeshKit's NATS Publish writes
 		// into the client outbound buffer without waiting for the server, and
 		// ChannelBrokerHandler.Publish bounds waits via PublishToChannelDelay.
 		// A custom blocking Publish cannot be interrupted mid-call by stopCh.
 		if err := h.Broker.Publish(reply, &broker.Message{Object: batch}); err != nil {
 			h.logError(err)
+			h.logWarnf("Snapshot is missing: %s", resourceNames(batch))
 		}
 	}
 }
@@ -979,27 +1025,43 @@ func (h *Handler) applyCRDToPipelinesLocked(
 	}
 }
 
-// TODO: move this to meshkit
-// given [1,2,3,4,5,6,7,5,4,4] and 3 as its arguments, it would
-// return [[1,2,3], [4,5,6], [7,5,4], [4]]
-func splitIntoMultipleSlices(s []model.KubernetesResource, maxItmsPerSlice int) []([]model.KubernetesResource) {
-	result := make([]([]model.KubernetesResource), 0)
-	temp := make([]model.KubernetesResource, 0)
+const (
+	snapshotBatchItems = 5
+	// NATS allows 1048576 bytes by default. The gap is room for the envelope.
+	snapshotBatchBytes = 1_000_000
+)
 
-	for idx, val := range s {
-		temp = append(temp, val)
-		if ((idx + 1) % maxItmsPerSlice) == 0 {
-			result = append(result, temp)
-			temp = nil
-		}
-		if idx+1 == len(s) {
-			if len(temp) != 0 {
-				result = append(result, temp)
-			}
+// nextBatchLen returns how many leading objects fit in one message. It is at
+// least 1, so an object that is too big is sent alone and cannot sink others.
+// An object that fails to marshal is also sent alone, so Publish reports the error.
+func nextBatchLen(objects []model.KubernetesResource) int {
+	limit := min(len(objects), snapshotBatchItems)
+	total := 0
+	for i := range limit {
+		// Measure the JSON, since escaping can make it much bigger.
+		data, err := json.Marshal(objects[i])
+		total += len(data) + 1 // comma
+		if err != nil || total > snapshotBatchBytes {
+			return max(i, 1)
 		}
 	}
+	return limit
+}
 
-	return result
+func resourceNames(objects []model.KubernetesResource) string {
+	names := make([]string, 0, len(objects))
+	for _, obj := range objects {
+		name := obj.Kind
+		if meta := obj.KubernetesResourceMeta; meta != nil {
+			if meta.Namespace == "" {
+				name = fmt.Sprintf("%s %s", obj.Kind, meta.Name)
+			} else {
+				name = fmt.Sprintf("%s %s/%s", obj.Kind, meta.Namespace, meta.Name)
+			}
+		}
+		names = append(names, name)
+	}
+	return strings.Join(names, ", ")
 }
 
 // TODO: this is temp fix, original is here

@@ -2,11 +2,13 @@ package meshsync
 
 import (
 	"context"
+	"encoding/json"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -100,6 +102,85 @@ func TestHealthServerStartNilLogDoesNotPanic(t *testing.T) {
 	errStop()
 }
 
+func assertStatuszUnavailable(t *testing.T, url string) {
+	t.Helper()
+	resp, err := http.Get(url + "/statusz")
+	if err != nil {
+		t.Fatalf("GET /statusz: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("GET /statusz status = %d, want 503", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+	var body map[string]string
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatalf("decode 503 /statusz JSON: %v", err)
+	}
+	if body["status"] != "starting" {
+		t.Fatalf("503 /statusz status = %q, want starting", body["status"])
+	}
+}
+
+func fetchStatusz(t *testing.T, url string) StatusSnapshot {
+	t.Helper()
+	resp, err := http.Get(url + "/statusz")
+	if err != nil {
+		t.Fatalf("GET /statusz: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /statusz status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "application/json" {
+		t.Fatalf("Content-Type = %q, want application/json", ct)
+	}
+	var snap StatusSnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&snap); err != nil {
+		t.Fatalf("decode /statusz JSON: %v", err)
+	}
+	return snap
+}
+
+func TestHealthServerStatusz(t *testing.T) {
+	h := newHealthServer()
+	srv := httptest.NewServer(h.handler())
+	defer srv.Close()
+
+	// Before a status provider is registered, /statusz returns 503 JSON.
+	assertStatuszUnavailable(t, srv.URL)
+
+	want := StatusSnapshot{
+		Version:          "v1.0.99",
+		ClusterID:        "cluster-xyz",
+		DiscoveryMode:    "tiered",
+		WatchedResources: []string{"pods.v1."},
+		Tier3Active:      []string{"prometheus"},
+		Tier3Delegated:   []string{"istio"},
+	}
+	var connected atomic.Bool
+	connected.Store(true)
+	h.markReady(connected.Load)
+	h.setStatusProvider(func() StatusSnapshot { return want })
+
+	snap := fetchStatusz(t, srv.URL)
+	want.BrokerConnected = true
+	if !reflect.DeepEqual(snap, want) {
+		t.Fatalf("unexpected /statusz snapshot:\n got: %+v\nwant: %+v", snap, want)
+	}
+
+	connected.Store(false)
+	if snap := fetchStatusz(t, srv.URL); snap.BrokerConnected {
+		t.Fatalf("expected brokerConnected=false when check reports disconnected, got %+v", snap)
+	}
+
+	// Clearing the provider returns /statusz to 503.
+	h.setStatusProvider(nil)
+	assertStatuszUnavailable(t, srv.URL)
+}
+
 func TestHealthServerStartRapidSequentialBindDoesNotLeak(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	log := newLibTestLogger(t)
@@ -130,8 +211,9 @@ func TestLibMeshsyncNilLoggerHelpersDoNotPanic(t *testing.T) {
 	waitForShutdown(ctx, osCh, nil, -1, nil)
 
 	client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
-	if useCRD := determineUseCRDFlag(startingOptions(), nil, &mesherykube.Client{DynamicKubeClient: client}); useCRD {
-		t.Fatal("expected determineUseCRDFlag to return false when no MeshSync CR exists")
+	cr, err := readMeshsyncCR(context.Background(), context.Background(), nil, &mesherykube.Client{DynamicKubeClient: client})
+	if err != nil || cr != nil {
+		t.Fatalf("readMeshsyncCR = %v, %v, want no CR and no error", cr, err)
 	}
 
 	var requests atomic.Int32

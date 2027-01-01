@@ -2,6 +2,7 @@ package meshsync
 
 import (
 	"context"
+	"reflect"
 	"sync"
 	"time"
 
@@ -40,6 +41,8 @@ type Handler struct {
 	sessionsWg            sync.WaitGroup
 	snapshotOnce          sync.Once
 	snapshotSem           chan struct{}
+	inventoryMu           sync.Mutex
+	cancelInventory       context.CancelFunc // ends the last requested round of inventories
 	streamChannelPoolOnce sync.Once
 	poolTickerInterval    time.Duration
 	stores                map[string]cache.Store
@@ -49,6 +52,7 @@ type Handler struct {
 	// output.Writer (via discovery.WriterEmitFunc); the Kubernetes Discoverer
 	// replaces it with its own EmitFunc before Run starts.
 	emit             discovery.EmitFunc
+	outputReset      func()
 	outputFiltration internalconfig.OutputFiltrationContainer
 
 	// BlackList is the watch-list blacklist; the CRD watch skips the CRDs it names.
@@ -67,30 +71,39 @@ type Handler struct {
 	watchList *internalconfig.MeshsyncConfig
 
 	// Debounce and discovery lifecycle fields
-	DebounceDuration  time.Duration
-	InformerUpdater   func() error
-	DiscoveryStarter  func(pipelineCh chan struct{})
-	QueueConfig       output.QueueConfig
-	DisableQueue      bool
-	lifecycleMu       sync.Mutex
-	currentPipelineCh chan struct{}
-	currentQueue      *output.QueuingWriter
-	currentEmit       discovery.EmitFunc
-	discoveryWg       sync.WaitGroup
-	stopped           bool
+	DebounceDuration   time.Duration
+	InformerUpdater    func() error
+	DiscoveryStarter   func(pipelineCh chan struct{})
+	QueueConfig        output.QueueConfig
+	DisableQueue       bool
+	lifecycleMu        sync.Mutex
+	currentPipelineCh  chan struct{}
+	currentQueue       *output.QueuingWriter
+	currentEmit        discovery.EmitFunc
+	discoveryWg        sync.WaitGroup
+	stopped            bool
+	statusMu           sync.Mutex
+	lastResyncAt       time.Time
+	lastDiscoveryError string
 
 	// Snapshot makes Run a one-shot run that returns once discovery has loaded
 	// and written everything; nil means continuous discovery.
 	Snapshot *pipeline.Snapshot
 
 	// Tier-3 conditional pipeline tracking (guarded by tier3Mu)
-	tier3Mu        sync.Mutex
-	tier3Managers  map[string]*tier3Pipeline
-	tier3Delegated map[string]infra.DetectedInfra
-	tier3Wg        sync.WaitGroup
+	tier3Mu                   sync.Mutex
+	tier3Managers             map[string]*tier3Pipeline
+	tier3Delegated            map[string]infra.DetectedInfra
+	tier3DelegatedDesired     map[string]infra.DetectedInfra
+	tier3DelegatedRetryCancel chan struct{}
+	tier3DelegatedPublishMu   sync.Mutex
+	tier3DelegatedRetryWg     sync.WaitGroup
+	tier3Wg                   sync.WaitGroup
 	// Optional test/extension hooks; nil uses defaults in tier3.go.
-	tier3Signatures []infra.InfraSignature
-	tier3Starter    func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})
+	tier3Signatures         []infra.InfraSignature
+	tier3Starter            func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})
+	delegatedRetryBaseDelay time.Duration
+	delegatedRetryMaxDelay  time.Duration
 
 	// extraStop is the optional stop signal set by SetStopChannel; stopCh is
 	// the resolved signal every loop selects on, built once by stopSignal.
@@ -107,7 +120,35 @@ func GetListOptionsFunc(config config.Handler) (func(*v1.ListOptions), error) {
 	return func(*v1.ListOptions) {}, nil
 }
 
+// New looks up the cluster ID and builds a Handler. A failed lookup is logged
+// and leaves the ID empty.
 func New(
+	config config.Handler,
+	kubeClient *mesherykube.Client,
+	log logger.Handler,
+	br broker.Handler,
+	ow output.Writer,
+	pool map[string]channels.GenericChannel,
+	outputFiltration internalconfig.OutputFiltrationContainer,
+) (*Handler, error) {
+	clusterID := ""
+	if kubeClient != nil && kubeClient.KubeClient != nil {
+		var err error
+		clusterID, err = kubeClient.ClusterID(context.TODO())
+		if err != nil {
+			if log != nil {
+				log.Error(err)
+			}
+			clusterID = ""
+		}
+	}
+	return NewWithClusterID(clusterID, config, kubeClient, log, br, ow, pool, outputFiltration)
+}
+
+// NewWithClusterID is New for a caller that already looked up the cluster ID.
+// It sends no request. An empty clusterID means the ID is not known.
+func NewWithClusterID(
+	clusterID string,
 	config config.Handler,
 	kubeClient *mesherykube.Client,
 	log logger.Handler,
@@ -121,27 +162,23 @@ func New(
 		return nil, err
 	}
 
-	clusterID := ""
-	if kubeClient != nil && kubeClient.KubeClient != nil {
-		clusterID, err = kubeClient.ClusterID(context.TODO())
-		if err != nil {
-			if log != nil {
-				log.Error(err)
-			}
-			clusterID = ""
-		}
-	}
 	var dynamicKubeClient dynamic.Interface
 	if kubeClient != nil {
 		dynamicKubeClient = kubeClient.DynamicKubeClient
 	}
 	informer := GetDynamicInformer(config, dynamicKubeClient, listOptionsFunc)
 
+	var outputReset func()
+	if r, ok := ow.(output.ResettableWriter); ok && !isNilResettableWriter(r) {
+		outputReset = r.Reset
+	}
+
 	return &Handler{
 		Config:           config,
 		Log:              log,
 		Broker:           br,
 		emit:             discovery.WriterEmitFunc(ow),
+		outputReset:      outputReset,
 		informer:         informer,
 		kubeClient:       kubeClient,
 		clusterID:        clusterID,
@@ -169,6 +206,19 @@ func (h *Handler) SetEmitFunc(emit discovery.EmitFunc) {
 		return
 	}
 	h.emit = emit
+}
+
+func isNilResettableWriter(r output.ResettableWriter) bool {
+	if r == nil {
+		return true
+	}
+	rv := reflect.ValueOf(r)
+	switch rv.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return rv.IsNil()
+	default:
+		return false
+	}
 }
 
 func GetDynamicInformer(config config.Handler, dynamicKubeClient dynamic.Interface, listOptionsFunc func(*v1.ListOptions)) dynamicinformer.DynamicSharedInformerFactory {

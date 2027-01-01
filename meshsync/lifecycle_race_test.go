@@ -176,7 +176,9 @@ func (c *raceDetectingConfigHandler) SetObject(key string, value interface{}) er
 }
 
 func (c *raceDetectingConfigHandler) GetObject(key string, result interface{}) error {
-	c.getCount.Add(1)
+	if key == internalconfig.ResourcesKey {
+		c.getCount.Add(1)
+	}
 	if c.inSet.Load() {
 		c.overlap.Store(true)
 	}

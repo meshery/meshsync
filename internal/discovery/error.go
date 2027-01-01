@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"github.com/meshery/meshkit/errors"
+	"github.com/meshery/meshsync/internal/errutil"
 )
 
 const (
@@ -23,14 +24,10 @@ func ErrUnknownPlatform(platform string) error {
 }
 
 func ErrBuildDiscoverer(platform string, err error) error {
-	details := []string{"Building the discoverer for platform " + platform + " failed"}
-	if err != nil {
-		details = append(details, err.Error())
-	}
 	return errors.New(
 		ErrBuildDiscovererCode, errors.Alert,
 		[]string{"Unable to build the discoverer"},
-		details,
+		errutil.AppendError([]string{"Building the discoverer for platform " + platform + " failed"}, err),
 		[]string{"The platform client could not be initialized"},
 		[]string{"Check that the platform is reachable and its credentials are valid"},
 	)

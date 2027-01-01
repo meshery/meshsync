@@ -1,6 +1,7 @@
 package meshsync
 
 import (
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/go-logr/logr"
 	"github.com/meshery/meshkit/logger"
+	meshsyncpkg "github.com/meshery/meshsync/meshsync"
 	"github.com/sirupsen/logrus"
 	gormlogger "gorm.io/gorm/logger"
 )
@@ -77,7 +79,11 @@ func logError(log logger.Handler, err error) {
 	}
 }
 
-// healthServer exposes minimal liveness and readiness endpoints:
+// StatusSnapshot re-exports meshsync.StatusSnapshot for callers of the
+// library package.
+type StatusSnapshot = meshsyncpkg.StatusSnapshot
+
+// healthServer exposes minimal liveness, readiness, and discovery status endpoints:
 //
 //   - GET /healthz always returns 200 and only signals that the process
 //     is alive.
@@ -86,14 +92,27 @@ func logError(log logger.Handler, err error) {
 //     200, unless markReady was given a check function that currently
 //     reports false (e.g. the broker connection is down), in which case it
 //     returns 503 again until the check recovers.
+//   - GET /statusz returns a read-only JSON snapshot of live discovery state
+//     (503 until setStatusProvider is registered).
 type healthServer struct {
 	ready atomic.Bool
 	// check is optional; nil means "ready as soon as markReady is called".
-	check atomic.Pointer[func() bool]
+	check    atomic.Pointer[func() bool]
+	statusFn atomic.Pointer[func() StatusSnapshot]
 }
 
 func newHealthServer() *healthServer {
 	return &healthServer{}
+}
+
+// setStatusProvider registers the callback used by GET /statusz. Passing nil
+// clears any previously registered provider.
+func (h *healthServer) setStatusProvider(fn func() StatusSnapshot) {
+	if fn != nil {
+		h.statusFn.Store(&fn)
+	} else {
+		h.statusFn.Store(nil)
+	}
 }
 
 // markReady flips the readiness flag so that /readyz starts returning 200.
@@ -130,6 +149,23 @@ func (h *healthServer) handler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("ok"))
 	})
+	mux.HandleFunc("/statusz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fn := h.statusFn.Load()
+		if fn == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "starting"})
+			return
+		}
+		snap := (*fn)()
+		if check := h.check.Load(); check != nil {
+			snap.BrokerConnected = (*check)()
+		} else {
+			snap.BrokerConnected = h.ready.Load()
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(snap)
+	})
 	return mux
 }
 
@@ -149,7 +185,7 @@ func (h *healthServer) start(log logger.Handler, addr string) func() {
 		Handler:           h.handler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
-	logInfof(log, "meshsync: health endpoints /healthz and /readyz listening on %s", ln.Addr().String())
+	logInfof(log, "meshsync: health endpoints /healthz, /readyz, and /statusz listening on %s", ln.Addr().String())
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
