@@ -94,6 +94,7 @@ type Handler struct {
 
 	// Tier-3 conditional pipeline tracking (guarded by tier3Mu)
 	tier3Mu                   sync.Mutex
+	initialTier3Adds          map[string]struct{} // nil after the first discovery pass
 	tier3Managers             map[string]*tier3Pipeline
 	tier3Delegated            map[string]infra.DetectedInfra
 	tier3DelegatedDesired     map[string]infra.DetectedInfra
@@ -186,6 +187,7 @@ func NewWithClusterID(
 		clusterID:        clusterID,
 		channelPool:      pool,
 		sessions:         make(map[string]channels.StopChannel),
+		initialTier3Adds: make(map[string]struct{}),
 		tier3Managers:    make(map[string]*tier3Pipeline),
 		tier3Delegated:   make(map[string]infra.DetectedInfra),
 		outputFiltration: outputFiltration,

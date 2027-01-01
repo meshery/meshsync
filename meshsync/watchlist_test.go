@@ -18,6 +18,7 @@ import (
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/infra"
+	"github.com/stretchr/testify/require"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -863,4 +864,65 @@ func TestHandleCRDEvent_Tier3DelegatedInfra(t *testing.T) {
 	assertCRDResync(t, h, crdEvent(watch.Added, testIstioGroup, testIstioVSPlural, testIstioVSVersion), false, "Added for already-delegated CRD")
 	assertCRDResync(t, h, crdEvent(watch.Added, testIstioGroup, testIstioGWPlural, testIstioVSVersion), true, "Added for new delegated indicator CRD")
 	assertCRDResync(t, h, crdEvent(watch.Deleted, testIstioGroup, testIstioVSPlural, testIstioVSVersion), true, "Deleted for active delegated indicator CRD")
+}
+
+func TestTier3AddsDuringInitialDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		inSnapshot    bool
+		delegated     bool
+		skipDetection bool
+	}{
+		{name: "startup replay", inSnapshot: true},
+		{name: "delegated replay", inSnapshot: true, delegated: true},
+		{name: "installed after the initial list"},
+		{name: "initial discovery ended before detection", skipDetection: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			disc := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
+			seed := newTieredWatchTestHandler(t, disc, nil)
+			br := &mockTier3Broker{}
+			h, err := NewWithClusterID("", seed.Config, nil, seed.Log, br, nil, seed.channelPool, config.OutputFiltrationContainer{})
+			require.NoError(t, err)
+			h.SetWatchList(&config.MeshsyncConfig{Discovery: disc})
+			h.tier3Signatures = []infra.InfraSignature{{
+				Name:              infra.InfraIstio,
+				IndicatorCRDs:     []string{testIstioVSName, testIstioGWName},
+				DelegateToAdapter: tc.delegated,
+			}}
+			rec := newTier3TestRecorder()
+			h.tier3Starter = rec.start
+			t.Cleanup(h.ShutdownTier3Pipelines)
+
+			add := crdEvent(watch.Added, testIstioGroup, testIstioVSPlural, testIstioVSVersion)
+			assertCRDResync(t, h, add, false, "Added before initial detection")
+			stores := map[string]cache.Store{}
+			if tc.inSnapshot {
+				stores[infra.CRDDefinitionsStoreKey] = newTestCRDStore(t, struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion})
+			}
+			h.DiscoveryStarter = func(chan struct{}) {
+				if !tc.skipDetection {
+					h.runInfraDetectionAndTier3(disc, stores)
+				}
+			}
+			h.runDiscovery(make(chan struct{}))
+			if tc.delegated {
+				msgs := br.snapshot()
+				require.Len(t, msgs, 1)
+				require.Equal(t, broker.InfraDetected, msgs[0].msg.ObjectType)
+			} else if tc.inSnapshot {
+				rec.waitStarted(t, infra.InfraIstio)
+			}
+
+			_, resync := h.getSystemChannels()
+			if tc.inSnapshot {
+				require.Empty(t, resync, "initial discovery already covered the replayed indicator")
+			} else {
+				require.Len(t, resync, 1, "missing resync for indicator absent from initial discovery")
+				<-resync
+			}
+			assertCRDResync(t, h, add, false, "reconnect")
+			assertCRDResync(t, h, crdEvent(watch.Added, testIstioGroup, testIstioGWPlural, testIstioVSVersion), true, "runtime install")
+		})
+	}
 }
