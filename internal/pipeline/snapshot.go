@@ -7,7 +7,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/meshery/meshkit/broker"
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -196,10 +195,7 @@ func (s *Snapshot) admitLocked(cfg internalconfig.PipelineConfig) bool {
 		entry.unavailable = true
 		return false
 	}
-	// Initial objects arrive as ADDED events. A served resource configured
-	// without them would load and write nothing, so it cannot be snapshotted.
-	entry.failed = !slices.Contains(cfg.Events, string(broker.Add))
-	return !entry.failed
+	return true
 }
 
 func (s *Snapshot) entryLocked(name string) *snapshotEntry {
