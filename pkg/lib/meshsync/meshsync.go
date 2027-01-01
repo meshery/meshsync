@@ -269,6 +269,9 @@ func runWithPlatformRegistry(
 	if err != nil {
 		return err
 	}
+	if sp, ok := discoverer.(interface{ StatusSnapshot() StatusSnapshot }); ok {
+		health.setStatusProvider(sp.StatusSnapshot)
+	}
 
 	// Start the main meshsync run
 	stopCh := chPool[channels.Stop].(channels.StopChannel)

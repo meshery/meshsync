@@ -225,10 +225,12 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 	// previous informer factory may already be stopped, so drain the queue and
 	// leave discovery paused rather than restarting on a dead factory.
 	if err := h.updateInformer(); err != nil {
+		h.setLastDiscoveryError(discoveryErrInformerUpdate)
 		h.logError(ErrNewInformer(err))
 		h.drainCurrentQueue()
 		return false
 	}
+	h.setLastDiscoveryError("")
 	// Drain the previous discovery run's output queue now that its informers
 	// have been shut down, then clear any resettable output cache (such as
 	// ContentDeduplicatorWriter) before starting a fresh discovery run so a
@@ -244,6 +246,10 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 		return true
 	}
 	h.logDebugf("Starting new discovery process...")
+	// Record lastResyncAt only when a resync actually starts (after stop checks
+	// and UpdateInformer succeed). Initial startup discovery intentionally does
+	// not stamp lastResyncAt.
+	h.recordResyncStart()
 	h.startAndTrackDiscoveryLocked()
 	h.lifecycleMu.Unlock()
 	return false
