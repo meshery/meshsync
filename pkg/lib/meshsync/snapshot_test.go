@@ -359,6 +359,12 @@ func TestIncompleteSyncError(t *testing.T) {
 	require.ErrorAs(t, err, &structured)
 	assert.Equal(t, pipeline.ErrIncompleteSnapshotCode, structured.Code)
 
+	canceled := snapshotError(nil, pipeline.SnapshotResult{
+		Err: context.Canceled, Missing: []string{podsEntry},
+	})
+	requireIncomplete(t, canceled, podsEntry)
+	require.ErrorIs(t, canceled, context.Canceled)
+
 	unreachable := errors.New("unreachable")
 	assert.Equal(t, unreachable, snapshotError(nil, pipeline.SnapshotResult{Err: unreachable}))
 	assert.NoError(t, snapshotError(nil, pipeline.SnapshotResult{Complete: true}))

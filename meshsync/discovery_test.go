@@ -11,6 +11,7 @@ import (
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/infra"
+	"github.com/meshery/meshsync/internal/pipeline"
 	"github.com/meshery/meshsync/pkg/model"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -257,6 +258,81 @@ func TestStartDiscovery_CanceledDuringSyncPreservesStores(t *testing.T) {
 	if drainedQueue != nil {
 		t.Fatal("expected currentQueue to be nil after informer shutdown and drain")
 	}
+}
+
+func TestApplyDiscoveryResult_CancelUnderLifecycleMuSkipsStoresAndTier3(t *testing.T) {
+	t.Run("non-empty stores", func(t *testing.T) {
+		h := newWatchListTestHandler(t, &config.MeshsyncConfig{
+			Pipelines: map[string]config.PipelineConfigs{
+				config.GlobalResourceKey: {
+					{
+						Name:      testPodsPipeline,
+						PublishTo: config.DefaultPublishingSubject,
+						Events:    config.DefaultEvents,
+					},
+				},
+			},
+			Discovery: &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered},
+		})
+		var tier3Started atomic.Bool
+		h.tier3Starter = func(string, map[string]config.PipelineConfigs, chan struct{}) {
+			tier3Started.Store(true)
+		}
+		existing := cache.NewStore(cache.MetaNamespaceKeyFunc)
+		replacement := cache.NewStore(cache.MetaNamespaceKeyFunc)
+		h.setStores(map[string]cache.Store{testPodsPipeline: existing})
+		h.tier3Delegated = map[string]infra.DetectedInfra{
+			infra.InfraIstio: {Name: infra.InfraIstio},
+		}
+
+		pipelineCh := make(chan struct{})
+		h.lifecycleMu.Lock()
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			h.applyDiscoveryResult(pipelineCh, &pipeline.Result{
+				Data: map[string]cache.Store{testPodsPipeline: replacement},
+			})
+		}()
+
+		select {
+		case <-done:
+			h.lifecycleMu.Unlock()
+			t.Fatal("applyDiscoveryResult must wait for lifecycleMu before checking cancellation and applying stores")
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		// Close pipelineCh while still holding lifecycleMu, mirroring restartDiscovery.
+		close(pipelineCh)
+		h.lifecycleMu.Unlock()
+
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for applyDiscoveryResult to return")
+		}
+
+		assertCanceledDiscoverySideEffectsUnchanged(t, h, existing, &tier3Started)
+	})
+
+	t.Run("empty result", func(t *testing.T) {
+		h := newWatchListTestHandler(t, &config.MeshsyncConfig{})
+		var tier3Started atomic.Bool
+		h.tier3Starter = func(string, map[string]config.PipelineConfigs, chan struct{}) {
+			tier3Started.Store(true)
+		}
+		existing := cache.NewStore(cache.MetaNamespaceKeyFunc)
+		h.setStores(map[string]cache.Store{testPodsPipeline: existing})
+		h.tier3Delegated = map[string]infra.DetectedInfra{
+			infra.InfraIstio: {Name: infra.InfraIstio},
+		}
+
+		pipelineCh := make(chan struct{})
+		close(pipelineCh)
+		h.applyDiscoveryResult(pipelineCh, &pipeline.Result{Data: nil})
+
+		assertCanceledDiscoverySideEffectsUnchanged(t, h, existing, &tier3Started)
+	})
 }
 
 func TestEmitFuncWriterNilGuards(t *testing.T) {

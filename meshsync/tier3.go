@@ -263,13 +263,10 @@ func (h *Handler) infraSignatures() []infra.InfraSignature {
 // enabled infrastructure, and stops/removes pipelines for infrastructure that
 // disappeared or was disabled. When discoveryCfg is nil or not in tiered mode,
 // it tears down any active Tier-3 pipelines and acts as a no-op otherwise.
-func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig, stores map[string]cache.Store) {
-	if discoveryCfg == nil || discoveryCfg.Mode != config.DiscoveryModeTiered {
-		h.reconcileDelegatedInfra(nil)
-		h.ShutdownTier3Pipelines()
-		return
-	}
-
+func (h *Handler) detectTieredInfra(
+	discoveryCfg *config.DiscoveryConfig,
+	stores map[string]cache.Store,
+) ([]infra.DetectedInfra, map[string]infra.DetectedInfra, map[string]infra.DetectedInfra) {
 	detected := infra.Detect(stores, h.infraSignatures())
 	desired := make(map[string]infra.DetectedInfra, len(detected))
 	delegated := make(map[string]infra.DetectedInfra)
@@ -283,6 +280,17 @@ func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig
 		}
 		desired[d.Name] = d
 	}
+	return detected, desired, delegated
+}
+
+func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig, stores map[string]cache.Store) {
+	if discoveryCfg == nil || discoveryCfg.Mode != config.DiscoveryModeTiered {
+		h.reconcileDelegatedInfra(nil)
+		h.ShutdownTier3Pipelines()
+		return
+	}
+
+	detected, desired, delegated := h.detectTieredInfra(discoveryCfg, stores)
 
 	h.reconcileDelegatedInfra(delegated)
 
