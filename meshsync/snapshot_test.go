@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/meshery/meshkit/broker"
+	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/internal/pipeline"
@@ -105,6 +106,7 @@ func TestOneShotRunWaitsForTier3(t *testing.T) {
 	recorder := &emitRecorder{}
 	h, _, _ := newQueueWiringTestHandler(t, client, recorder.emit)
 	h.informer = dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, metav1.NamespaceAll, nil)
+	h.kubeClient = &mesherykube.Client{DynamicKubeClient: client}
 	h.DisableQueue = true
 	h.Snapshot = newTestSnapshot(queueTestResourceName, widgetPlural)
 	h.watchList = &internalconfig.MeshsyncConfig{
