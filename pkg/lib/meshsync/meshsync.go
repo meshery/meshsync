@@ -456,7 +456,9 @@ func connectivityTest(log logger.Handler, pingEndpoint string, brokerURL string,
 			return nil
 		}
 		logWarnf(log, "meshsync: broker connectivity test failed for %s: %v", failedURL, errPing)
-		time.Sleep(min(time.Second, time.Until(deadline)))
+		if remaining := time.Until(deadline); remaining > 0 {
+			time.Sleep(min(time.Second, remaining))
+		}
 		if !time.Now().Before(deadline) {
 			return fmt.Errorf("broker connectivity test did not succeed within %s: %s: %w", timeout, failedURL, errPing)
 		}
