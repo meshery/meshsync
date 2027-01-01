@@ -130,6 +130,15 @@ func (d *Discoverer) QueueMetricsSnapshot() (output.QueueMetricsSnapshot, bool) 
 	return d.handler.QueueMetricsSnapshot()
 }
 
+// InventorySummary returns the live, in-memory cached object counts per
+// resource from the underlying meshsync.Handler for /inventoryz and /metrics.
+func (d *Discoverer) InventorySummary() meshsync.InventorySummary {
+	if d == nil || d.handler == nil {
+		return meshsync.InventorySummary{Resources: map[string]int{}}
+	}
+	return d.handler.InventorySummary()
+}
+
 // Discover is not supported on its own: Kubernetes informers list every
 // resource before they start watching, so the initial inventory is emitted by
 // Watch as ADD events.

@@ -92,8 +92,12 @@ type StatusSnapshot = meshsyncpkg.StatusSnapshot
 // the library package.
 type QueueMetricsSnapshot = output.QueueMetricsSnapshot
 
-// healthServer exposes minimal liveness, readiness, discovery status, and
-// Prometheus metrics endpoints:
+// InventorySummary re-exports meshsync.InventorySummary for callers of the
+// library package.
+type InventorySummary = meshsyncpkg.InventorySummary
+
+// healthServer exposes minimal liveness, readiness, discovery status,
+// inventory counts, and Prometheus metrics endpoints:
 //
 //   - GET /healthz always returns 200 and only signals that the process
 //     is alive.
@@ -104,14 +108,17 @@ type QueueMetricsSnapshot = output.QueueMetricsSnapshot
 //     returns 503 again until the check recovers.
 //   - GET /statusz returns a read-only JSON snapshot of live discovery state
 //     (503 until setStatusProvider is registered).
+//   - GET /inventoryz returns read-only JSON cached object counts per resource
+//     (503 until setInventoryProvider is registered).
 //   - GET /metrics exposes lightweight Prometheus text-format metrics backed
-//     by QueueMetrics and the existing health/status callbacks.
+//     by QueueMetrics and the existing health/status/inventory callbacks.
 type healthServer struct {
 	ready atomic.Bool
 	// check is optional; nil means "ready as soon as markReady is called".
-	check     atomic.Pointer[func() bool]
-	statusFn  atomic.Pointer[func() StatusSnapshot]
-	metricsFn atomic.Pointer[func() (QueueMetricsSnapshot, bool)]
+	check       atomic.Pointer[func() bool]
+	statusFn    atomic.Pointer[func() StatusSnapshot]
+	metricsFn   atomic.Pointer[func() (QueueMetricsSnapshot, bool)]
+	inventoryFn atomic.Pointer[func() InventorySummary]
 }
 
 func newHealthServer() *healthServer {
@@ -136,6 +143,17 @@ func (h *healthServer) setMetricsProvider(fn func() (QueueMetricsSnapshot, bool)
 		h.metricsFn.Store(&fn)
 	} else {
 		h.metricsFn.Store(nil)
+	}
+}
+
+// setInventoryProvider registers the callback used by GET /inventoryz and the
+// cached-object gauges on GET /metrics. Passing nil clears any previously
+// registered provider.
+func (h *healthServer) setInventoryProvider(fn func() InventorySummary) {
+	if fn != nil {
+		h.inventoryFn.Store(&fn)
+	} else {
+		h.inventoryFn.Store(nil)
 	}
 }
 
@@ -190,6 +208,17 @@ func (h *healthServer) handler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(snap)
 	})
+	mux.HandleFunc("GET /inventoryz", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		fn := h.inventoryFn.Load()
+		if fn == nil {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_ = json.NewEncoder(w).Encode(map[string]string{"status": "starting"})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode((*fn)())
+	})
 	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
@@ -225,7 +254,20 @@ func (h *healthServer) formatPrometheusMetrics() string {
 			writeQueueMetrics(&b, snap)
 		}
 	}
+
+	if fn := h.inventoryFn.Load(); fn != nil {
+		writeInventoryMetrics(&b, (*fn)())
+	}
 	return b.String()
+}
+
+func writeInventoryMetrics(b *strings.Builder, inv InventorySummary) {
+	writeGauge(b, "meshsync_cached_objects_total", "Total number of objects currently cached in MeshSync informer stores.", float64(inv.TotalObjects))
+	fmt.Fprintf(b, "# HELP meshsync_cached_objects Number of objects currently cached per watched resource.\n")
+	fmt.Fprintf(b, "# TYPE meshsync_cached_objects gauge\n")
+	for _, resource := range slices.Sorted(maps.Keys(inv.Resources)) {
+		fmt.Fprintf(b, "meshsync_cached_objects{resource=\"%s\"} %d\n", escapePromLabel(resource), inv.Resources[resource])
+	}
 }
 
 func writeQueueMetrics(b *strings.Builder, m QueueMetricsSnapshot) {
