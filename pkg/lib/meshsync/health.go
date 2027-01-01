@@ -3,15 +3,20 @@ package meshsync
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/meshery/meshkit/logger"
+	"github.com/meshery/meshsync/internal/output"
 	meshsyncpkg "github.com/meshery/meshsync/meshsync"
 	"github.com/sirupsen/logrus"
 	gormlogger "gorm.io/gorm/logger"
@@ -83,7 +88,12 @@ func logError(log logger.Handler, err error) {
 // library package.
 type StatusSnapshot = meshsyncpkg.StatusSnapshot
 
-// healthServer exposes minimal liveness, readiness, and discovery status endpoints:
+// QueueMetricsSnapshot re-exports output.QueueMetricsSnapshot for callers of
+// the library package.
+type QueueMetricsSnapshot = output.QueueMetricsSnapshot
+
+// healthServer exposes minimal liveness, readiness, discovery status, and
+// Prometheus metrics endpoints:
 //
 //   - GET /healthz always returns 200 and only signals that the process
 //     is alive.
@@ -94,11 +104,14 @@ type StatusSnapshot = meshsyncpkg.StatusSnapshot
 //     returns 503 again until the check recovers.
 //   - GET /statusz returns a read-only JSON snapshot of live discovery state
 //     (503 until setStatusProvider is registered).
+//   - GET /metrics exposes lightweight Prometheus text-format metrics backed
+//     by QueueMetrics and the existing health/status callbacks.
 type healthServer struct {
 	ready atomic.Bool
 	// check is optional; nil means "ready as soon as markReady is called".
-	check    atomic.Pointer[func() bool]
-	statusFn atomic.Pointer[func() StatusSnapshot]
+	check     atomic.Pointer[func() bool]
+	statusFn  atomic.Pointer[func() StatusSnapshot]
+	metricsFn atomic.Pointer[func() QueueMetricsSnapshot]
 }
 
 func newHealthServer() *healthServer {
@@ -112,6 +125,16 @@ func (h *healthServer) setStatusProvider(fn func() StatusSnapshot) {
 		h.statusFn.Store(&fn)
 	} else {
 		h.statusFn.Store(nil)
+	}
+}
+
+// setMetricsProvider registers the callback used by GET /metrics. Passing nil
+// clears any previously registered provider.
+func (h *healthServer) setMetricsProvider(fn func() QueueMetricsSnapshot) {
+	if fn != nil {
+		h.metricsFn.Store(&fn)
+	} else {
+		h.metricsFn.Store(nil)
 	}
 }
 
@@ -166,7 +189,77 @@ func (h *healthServer) handler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(snap)
 	})
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, h.formatPrometheusMetrics())
+	})
 	return mux
+}
+
+func (h *healthServer) brokerConnectedValue() int {
+	connected := h.ready.Load()
+	if check := h.check.Load(); check != nil {
+		connected = (*check)()
+	}
+	if connected {
+		return 1
+	}
+	return 0
+}
+
+func (h *healthServer) formatPrometheusMetrics() string {
+	var b strings.Builder
+	writeGauge(&b, "meshsync_broker_connected", "Whether MeshSync is connected to its broker (1 = connected, 0 = disconnected).", float64(h.brokerConnectedValue()))
+
+	if fn := h.statusFn.Load(); fn != nil {
+		snap := (*fn)()
+		writeGauge(&b, "meshsync_watched_resources", "Number of resources currently tracked by MeshSync informers.", float64(len(snap.WatchedResources)))
+		writeGauge(&b, "meshsync_tier3_active", "Number of active Tier-3 discovery pipelines.", float64(len(snap.Tier3Active)))
+		writeGauge(&b, "meshsync_tier3_delegated", "Number of delegated Tier-3 infrastructure entries.", float64(len(snap.Tier3Delegated)))
+	}
+
+	if fn := h.metricsFn.Load(); fn != nil {
+		writeQueueMetrics(&b, (*fn)())
+	}
+	return b.String()
+}
+
+func writeQueueMetrics(b *strings.Builder, m QueueMetricsSnapshot) {
+	writeGauge(b, "meshsync_queue_depth", "Current depth of MeshSync's output workqueue.", float64(m.Depth))
+	writeCounter(b, "meshsync_queue_adds_total", "Total number of items added to MeshSync's output workqueue.", m.AddsTotal)
+	writeCounter(b, "meshsync_queue_retries_total", "Total number of item retries in MeshSync's output workqueue.", m.RetriesTotal)
+
+	if len(m.DropsByReason) > 0 {
+		fmt.Fprintf(b, "# HELP meshsync_queue_drops_total Total number of items dropped by MeshSync's output queue.\n")
+		fmt.Fprintf(b, "# TYPE meshsync_queue_drops_total counter\n")
+		for _, reason := range slices.Sorted(maps.Keys(m.DropsByReason)) {
+			fmt.Fprintf(b, "meshsync_queue_drops_total{reason=\"%s\"} %d\n", escapePromLabel(reason), m.DropsByReason[reason])
+		}
+	}
+
+	fmt.Fprintf(b, "# HELP meshsync_queue_latency_seconds Time items spent waiting in MeshSync's output queue.\n")
+	fmt.Fprintf(b, "# TYPE meshsync_queue_latency_seconds summary\n")
+	fmt.Fprintf(b, "meshsync_queue_latency_seconds_sum %g\n", m.LatencySecondsSum)
+	fmt.Fprintf(b, "meshsync_queue_latency_seconds_count %d\n", m.LatencyCount)
+
+	fmt.Fprintf(b, "# HELP meshsync_queue_work_duration_seconds Time spent processing items from MeshSync's output queue.\n")
+	fmt.Fprintf(b, "# TYPE meshsync_queue_work_duration_seconds summary\n")
+	fmt.Fprintf(b, "meshsync_queue_work_duration_seconds_sum %g\n", m.WorkDurationSeconds)
+	fmt.Fprintf(b, "meshsync_queue_work_duration_seconds_count %d\n", m.WorkDurationCount)
+}
+
+func writeGauge(b *strings.Builder, name, help string, value float64) {
+	fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s gauge\n%s %g\n", name, help, name, name, value)
+}
+
+func writeCounter(b *strings.Builder, name, help string, value int64) {
+	fmt.Fprintf(b, "# HELP %s %s\n# TYPE %s counter\n%s %d\n", name, help, name, name, value)
+}
+
+func escapePromLabel(v string) string {
+	r := strings.NewReplacer(`\`, `\\`, "\n", `\n`, `"`, `\"`)
+	return r.Replace(v)
 }
 
 // start binds addr synchronously, serves the health endpoints in a background

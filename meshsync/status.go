@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/output"
 )
 
 const (
@@ -89,6 +90,27 @@ func (h *Handler) setLastDiscoveryError(code string) {
 	h.statusMu.Lock()
 	h.lastDiscoveryError = code
 	h.statusMu.Unlock()
+}
+
+func (h *Handler) ensureQueueMetrics() *output.AtomicQueueMetrics {
+	if h == nil {
+		return nil
+	}
+	h.statusMu.Lock()
+	defer h.statusMu.Unlock()
+	if h.queueMetrics == nil {
+		h.queueMetrics = output.NewAtomicQueueMetrics()
+	}
+	return h.queueMetrics
+}
+
+// QueueMetricsSnapshot returns a point-in-time snapshot of the handler's
+// monotonic queue telemetry for GET /metrics.
+func (h *Handler) QueueMetricsSnapshot() output.QueueMetricsSnapshot {
+	if h == nil {
+		return output.QueueMetricsSnapshot{DropsByReason: map[string]int64{}}
+	}
+	return h.ensureQueueMetrics().Snapshot()
 }
 
 func nonNilSlice(s []string) []string {

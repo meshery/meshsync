@@ -56,6 +56,9 @@ func (h *Handler) prepareRunEmit() discovery.EmitFunc {
 	var nextQueue *output.QueuingWriter
 	nextEmit := baseEmit
 	if baseEmit != nil && !disableQueue {
+		if queueCfg.Metrics == nil {
+			queueCfg.Metrics = h.ensureQueueMetrics()
+		}
 		nextQueue = output.NewQueuingWriter(
 			&emitFuncWriter{emit: baseEmit, clusterID: clusterID},
 			h.Log,

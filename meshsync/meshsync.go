@@ -76,6 +76,7 @@ type Handler struct {
 	DiscoveryStarter   func(pipelineCh chan struct{})
 	QueueConfig        output.QueueConfig
 	DisableQueue       bool
+	queueMetrics       *output.AtomicQueueMetrics
 	lifecycleMu        sync.Mutex
 	currentPipelineCh  chan struct{}
 	currentQueue       *output.QueuingWriter
