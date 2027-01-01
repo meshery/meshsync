@@ -185,6 +185,7 @@ func (h *Handler) infraDetectionStores(runCh <-chan struct{}, discoveryCfg *conf
 	for {
 		crds, err := h.listCRDs(ctx)
 		if err == nil {
+			h.setLastDiscoveryError("") // of a read that failed before this one
 			detectionStores := map[string]cache.Store{infra.CRDDefinitionsStoreKey: crds}
 			maps.Copy(detectionStores, stores)
 			return detectionStores, true

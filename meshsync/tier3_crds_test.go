@@ -267,6 +267,7 @@ func TestTier3_ReadsCRDsAgainAfterAFailure(t *testing.T) {
 
 	assert.True(t, c.active(infra.InfraIstio))
 	assert.Equal(t, []string{ErrListCRDsCode, ErrListCRDsCode}, c.log.codes())
+	assert.Empty(t, c.handler.StatusSnapshot().LastDiscoveryError, "the read worked in the end")
 }
 
 // The blacklist holds for what tiered mode finds by itself, and only for that.
