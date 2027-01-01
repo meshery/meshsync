@@ -119,6 +119,11 @@ func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype b
 		return nil
 	}
 
+	// Any newer event replaces the running check, also one that is not sent.
+	if model.IsCoreService(obj) {
+		ri.urlRetries.stop(serviceKey(obj))
+	}
+
 	// if the event is not supported skip
 	if !slices.Contains(ri.config.Events, string(evtype)) {
 		return nil
@@ -140,6 +145,9 @@ func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype b
 		return err
 	}
 
+	if evtype != broker.Delete {
+		ri.retryServiceURLs(obj, model.ServiceURLs(k8sResource))
+	}
 	return nil
 }
 
