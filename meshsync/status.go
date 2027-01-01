@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/output"
 )
 
 const (
@@ -89,6 +90,48 @@ func (h *Handler) setLastDiscoveryError(code string) {
 	h.statusMu.Lock()
 	h.lastDiscoveryError = code
 	h.statusMu.Unlock()
+}
+
+func (h *Handler) ensureQueueMetrics() *output.AtomicQueueMetrics {
+	if h == nil {
+		return nil
+	}
+	h.statusMu.Lock()
+	defer h.statusMu.Unlock()
+	if h.queueMetrics == nil {
+		h.queueMetrics = output.NewAtomicQueueMetrics()
+	}
+	return h.queueMetrics
+}
+
+// QueueMetricsSnapshot returns a point-in-time snapshot of the handler's
+// monotonic queue telemetry for GET /metrics. It returns ok=false when no
+// built-in recorder is active or when a caller supplied a custom QueueMetrics
+// implementation that does not expose Snapshot(), so /metrics omits queue
+// series rather than publishing misleading zeros.
+func (h *Handler) QueueMetricsSnapshot() (output.QueueMetricsSnapshot, bool) {
+	if h == nil {
+		return output.QueueMetricsSnapshot{DropsByReason: map[string]int64{}}, false
+	}
+	h.lifecycleMu.Lock()
+	custom := h.QueueConfig.Metrics
+	h.lifecycleMu.Unlock()
+	if custom != nil {
+		if snapper, ok := custom.(interface {
+			Snapshot() output.QueueMetricsSnapshot
+		}); ok {
+			return snapper.Snapshot(), true
+		}
+		return output.QueueMetricsSnapshot{DropsByReason: map[string]int64{}}, false
+	}
+
+	h.statusMu.Lock()
+	m := h.queueMetrics
+	h.statusMu.Unlock()
+	if m == nil {
+		return output.QueueMetricsSnapshot{DropsByReason: map[string]int64{}}, false
+	}
+	return m.Snapshot(), true
 }
 
 func nonNilSlice(s []string) []string {

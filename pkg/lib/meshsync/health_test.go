@@ -3,12 +3,14 @@ package meshsync
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"os"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -179,6 +181,117 @@ func TestHealthServerStatusz(t *testing.T) {
 	// Clearing the provider returns /statusz to 503.
 	h.setStatusProvider(nil)
 	assertStatuszUnavailable(t, srv.URL)
+}
+
+func fetchMetrics(t *testing.T, url string) string {
+	t.Helper()
+	resp, err := http.Get(url + "/metrics")
+	if err != nil {
+		t.Fatalf("GET /metrics: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /metrics status = %d, want 200", resp.StatusCode)
+	}
+	if ct := resp.Header.Get("Content-Type"); ct != "text/plain; version=0.0.4; charset=utf-8" {
+		t.Fatalf("Content-Type = %q, want Prometheus text/plain", ct)
+	}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read /metrics body: %v", err)
+	}
+	return string(body)
+}
+
+func TestHealthServerMetrics(t *testing.T) {
+	h := newHealthServer()
+	srv := httptest.NewServer(h.handler())
+	defer srv.Close()
+
+	// Without providers, /metrics still reports broker connectivity cleanly.
+	initial := fetchMetrics(t, srv.URL)
+	if !strings.Contains(initial, "meshsync_broker_connected 0\n") {
+		t.Fatalf("expected meshsync_broker_connected 0, got:\n%s", initial)
+	}
+
+	var connected atomic.Bool
+	connected.Store(true)
+	h.markReady(connected.Load)
+	h.setStatusProvider(func() StatusSnapshot {
+		return StatusSnapshot{
+			WatchedResources: []string{"deployments.v1.apps", "pods.v1."},
+			Tier3Active:      []string{"prometheus"},
+			Tier3Delegated:   []string{"istio"},
+		}
+	})
+	h.setMetricsProvider(func() (QueueMetricsSnapshot, bool) {
+		return QueueMetricsSnapshot{
+			Depth:               3,
+			AddsTotal:           12,
+			RetriesTotal:        2,
+			DropsByReason:       map[string]int64{"queue_full": 5, "a\"b\\c\nd": 1},
+			LatencyCount:        10,
+			LatencySecondsSum:   0.25,
+			WorkDurationCount:   8,
+			WorkDurationSeconds: 1.5,
+		}, true
+	})
+
+	body := fetchMetrics(t, srv.URL)
+	for _, want := range []string{
+		"meshsync_broker_connected 1\n",
+		"meshsync_watched_resources 2\n",
+		"meshsync_tier3_active 1\n",
+		"meshsync_tier3_delegated 1\n",
+		"meshsync_queue_depth 3\n",
+		"meshsync_queue_adds_total 12\n",
+		"meshsync_queue_retries_total 2\n",
+		"# HELP meshsync_queue_drops_total ",
+		"# TYPE meshsync_queue_drops_total counter\n",
+		`meshsync_queue_drops_total{reason="a\"b\\c\nd"} 1` + "\n",
+		`meshsync_queue_drops_total{reason="queue_full"} 5` + "\n",
+		`meshsync_queue_drops_total{reason="too_large"} 0` + "\n",
+		"meshsync_queue_latency_seconds_sum 0.25\n",
+		"meshsync_queue_latency_seconds_count 10\n",
+		"meshsync_queue_work_duration_seconds_sum 1.5\n",
+		"meshsync_queue_work_duration_seconds_count 8\n",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("missing %q in /metrics output:\n%s", want, body)
+		}
+	}
+
+	// Zero drops still emit HELP/TYPE and zero series for known drop reasons.
+	h.setMetricsProvider(func() (QueueMetricsSnapshot, bool) {
+		return QueueMetricsSnapshot{}, true
+	})
+	noDrops := fetchMetrics(t, srv.URL)
+	for _, want := range []string{
+		"# HELP meshsync_queue_drops_total ",
+		"# TYPE meshsync_queue_drops_total counter\n",
+		`meshsync_queue_drops_total{reason="queue_full"} 0` + "\n",
+		`meshsync_queue_drops_total{reason="too_large"} 0` + "\n",
+	} {
+		if !strings.Contains(noDrops, want) {
+			t.Fatalf("missing %q in no-drops /metrics output:\n%s", want, noDrops)
+		}
+	}
+
+	// Returning ok=false omits queue series entirely instead of reporting zeros.
+	h.setMetricsProvider(func() (QueueMetricsSnapshot, bool) {
+		return QueueMetricsSnapshot{}, false
+	})
+	unavailable := fetchMetrics(t, srv.URL)
+	if strings.Contains(unavailable, "meshsync_queue_depth") {
+		t.Fatalf("expected queue series to be omitted when ok=false, got:\n%s", unavailable)
+	}
+
+	connected.Store(false)
+	h.setMetricsProvider(nil)
+	after := fetchMetrics(t, srv.URL)
+	if !strings.Contains(after, "meshsync_broker_connected 0\n") || strings.Contains(after, "meshsync_queue_depth") {
+		t.Fatalf("unexpected /metrics after disconnect and clear:\n%s", after)
+	}
 }
 
 func TestHealthServerStartRapidSequentialBindDoesNotLeak(t *testing.T) {

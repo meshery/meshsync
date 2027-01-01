@@ -119,6 +119,17 @@ func (d *Discoverer) StatusSnapshot() meshsync.StatusSnapshot {
 	return d.handler.StatusSnapshot()
 }
 
+// QueueMetricsSnapshot returns the live queue telemetry snapshot from the
+// underlying meshsync.Handler for the /metrics endpoint. The boolean is false
+// when queue metrics are unavailable (for example, a custom recorder without
+// Snapshot support).
+func (d *Discoverer) QueueMetricsSnapshot() (output.QueueMetricsSnapshot, bool) {
+	if d == nil || d.handler == nil {
+		return output.QueueMetricsSnapshot{DropsByReason: map[string]int64{}}, false
+	}
+	return d.handler.QueueMetricsSnapshot()
+}
+
 // Discover is not supported on its own: Kubernetes informers list every
 // resource before they start watching, so the initial inventory is emitted by
 // Watch as ADD events.
