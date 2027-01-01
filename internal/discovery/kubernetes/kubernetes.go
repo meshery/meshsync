@@ -6,6 +6,7 @@ package kubernetes
 
 import (
 	"context"
+	"errors"
 	"sync"
 
 	"github.com/meshery/meshkit/broker"
@@ -22,8 +23,9 @@ import (
 )
 
 // Options holds what the Kubernetes Discoverer needs. The first group mirrors
-// the arguments of meshsync.New.
+// the arguments of meshsync.NewWithClusterID.
 type Options struct {
+	ClusterID        string
 	Config           config.Handler
 	KubeClient       *mesherykube.Client
 	Log              logger.Handler
@@ -69,7 +71,8 @@ var _ discovery.Discoverer = (*Discoverer)(nil)
 // New builds a Kubernetes Discoverer. It constructs the meshsync.Handler the
 // same way pkg/lib/meshsync.Run did before the Discoverer existed.
 func New(opts Options) (*Discoverer, error) {
-	h, err := meshsync.New(
+	h, err := meshsync.NewWithClusterID(
+		opts.ClusterID,
 		opts.Config,
 		opts.KubeClient,
 		opts.Log,
@@ -98,11 +101,22 @@ func (d *Discoverer) Platform() string {
 	return model.PlatformKubernetes
 }
 
-// ScopeID returns the cluster ID (the kube-system namespace UID). A failed
-// lookup is logged by meshsync.New and leaves it empty; an absent typed client
-// also leaves it empty.
+// ScopeID returns the cluster ID (the kube-system namespace UID) from
+// Options.ClusterID. It is empty when the ID is not known.
 func (d *Discoverer) ScopeID(_ context.Context) (string, error) {
+	if d == nil || d.handler == nil {
+		return "", nil
+	}
 	return d.handler.ClusterID(), nil
+}
+
+// StatusSnapshot returns the live, in-memory discovery status snapshot from
+// the underlying meshsync.Handler for the /statusz endpoint.
+func (d *Discoverer) StatusSnapshot() meshsync.StatusSnapshot {
+	if d == nil || d.handler == nil {
+		return meshsync.StatusSnapshot{}
+	}
+	return d.handler.StatusSnapshot()
 }
 
 // Discover is not supported on its own: Kubernetes informers list every
@@ -122,6 +136,9 @@ func (d *Discoverer) Discover(_ context.Context, _ discovery.EmitFunc) error {
 // first. Watch never closes the pool's Stop channel, so its owner can still
 // close it without a double close. ctx is not used.
 func (d *Discoverer) Watch(_ context.Context, stopCh <-chan struct{}, emit discovery.EmitFunc) error {
+	if d == nil || d.handler == nil {
+		return discovery.ErrBuildDiscoverer(model.PlatformKubernetes, errors.New("kubernetes discoverer handler is nil"))
+	}
 	d.handler.SetEmitFunc(emit)
 	// Register stopCh before any Handler goroutine starts, so every loop sees
 	// the combined stop signal.
@@ -163,6 +180,9 @@ func (d *Discoverer) Watch(_ context.Context, stopCh <-chan struct{}, emit disco
 // Informer teardown remains driven by closing stopCh in Handler.Run so Shutdown
 // never contends on the Handler's lifecycle lock. Safe to call repeatedly.
 func (d *Discoverer) Shutdown() {
+	if d == nil {
+		return
+	}
 	d.listenerMu.Lock()
 	d.shutdownCalled = true
 	done := d.listenerDone

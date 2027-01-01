@@ -2,13 +2,21 @@ package meshsync
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
+	"reflect"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/meshery/meshkit/broker/channel"
+	configprovider "github.com/meshery/meshkit/config/provider"
 	"github.com/meshery/meshkit/logger"
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/config"
@@ -149,24 +157,23 @@ func TestWaitForShutdownStopsAfterDuration(t *testing.T) {
 	}
 }
 
-// TestDetermineUseCRDFlagAndFallbackOnNotFound verifies that a NotFound CR
-// disables CRD-backed config mode and falls back to GetMeshsyncCRDConfigsLocal.
-func TestDetermineUseCRDFlagAndFallbackOnNotFound(t *testing.T) {
-	log := newLibTestLogger(t)
+// TestNoCRUsesDefaultWatchList verifies that a NotFound CR selects the
+// default watch-list.
+func TestNoCRUsesDefaultWatchList(t *testing.T) {
 	dynamicClient := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
 	dynamicClient.PrependReactor("get", "meshsyncs", func(_ k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, apierrors.NewNotFound(schema.GroupResource{Group: "meshery.io", Resource: "meshsyncs"}, "meshery-meshsync")
 	})
 
-	kubeClient := &mesherykube.Client{DynamicKubeClient: dynamicClient}
-	useCRD := determineUseCRDFlag(Options{OutputMode: config.OutputModeBroker}, log, kubeClient)
-	assert.False(t, useCRD, "determineUseCRDFlag must return false when MeshSync CR is not found")
+	cr, err := readMeshsyncCR(context.Background(), context.Background(), newLibTestLogger(t), &mesherykube.Client{DynamicKubeClient: dynamicClient})
+	require.NoError(t, err)
+	assert.Nil(t, cr)
 
-	crdCfg, err := getMeshsyncCRDConfigs(useCRD, kubeClient)
+	got, err := watchListFromCR(cr)
 	require.NoError(t, err)
-	localCfg, err := config.GetMeshsyncCRDConfigsLocal()
+	want, err := config.GetMeshsyncCRDConfigsLocal()
 	require.NoError(t, err)
-	assert.Equal(t, localCfg, crdCfg)
+	assert.Equal(t, want, got)
 }
 
 type stubDiscoverer struct {
@@ -317,4 +324,175 @@ func TestRunAndWaitForShutdownNilContext(t *testing.T) {
 		assert.False(t, gotNilCtx, "expected Run to normalize nil options.Context to context.Background()")
 		<-disc.shutdownCh
 	})
+}
+
+func TestStartupReadsWithoutClients(t *testing.T) {
+	for _, client := range []*mesherykube.Client{nil, {}} {
+		cr, err := readMeshsyncCR(context.Background(), context.Background(), nil, client)
+		require.NoError(t, err)
+		assert.Nil(t, cr)
+		id, err := waitForClusterID(context.Background(), context.Background(), nil, client)
+		require.NoError(t, err)
+		assert.Empty(t, id)
+	}
+}
+
+func newCRDWatchListKubeConfig(t *testing.T, crdWatchListJSON string, onCRDGet func()) []byte {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/apis/meshery.io/v1alpha1/namespaces/meshery/meshsyncs/meshery-meshsync" {
+			if onCRDGet != nil {
+				onCRDGet()
+			}
+			if crdWatchListJSON == "" {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`))
+				return
+			}
+			body, err := json.Marshal(map[string]any{
+				"apiVersion": "meshery.io/v1alpha1",
+				"kind":       "MeshSync",
+				"metadata": map[string]any{
+					"name":      "meshery-meshsync",
+					"namespace": "meshery",
+				},
+				"spec": map[string]any{
+					"watch-list": map[string]any{
+						"data": map[string]string{
+							"whitelist": crdWatchListJSON,
+						},
+					},
+				},
+			})
+			require.NoError(t, err)
+			_, _ = w.Write(body)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"kind":"Status","apiVersion":"v1","status":"Failure","reason":"NotFound","code":404}`))
+	}))
+	t.Cleanup(srv.Close)
+	return fmt.Appendf(nil, `apiVersion: v1
+kind: Config
+clusters:
+- name: fake
+  cluster:
+    server: %s
+contexts:
+- name: fake
+  context:
+    cluster: fake
+    user: fake
+current-context: fake
+users:
+- name: fake
+  user:
+    token: fake
+`, srv.URL)
+}
+
+type startupConfigSnapshot struct {
+	server    map[string]string
+	pipelines map[string]config.PipelineConfigs
+	listeners map[string]config.ListenerConfig
+}
+
+func snapshotStartupGlobals() startupConfigSnapshot {
+	server := make(map[string]string, len(config.Server))
+	for k, v := range config.Server {
+		server[k] = v
+	}
+	pipelines := make(map[string]config.PipelineConfigs, len(config.Pipelines))
+	for k, v := range config.Pipelines {
+		pipelines[k] = slices.Clone(v)
+	}
+	listeners := make(map[string]config.ListenerConfig, len(config.Listeners))
+	for k, v := range config.Listeners {
+		listeners[k] = v
+	}
+	return startupConfigSnapshot{
+		server:    server,
+		pipelines: pipelines,
+		listeners: listeners,
+	}
+}
+
+func awaitN[T any](t *testing.T, ch <-chan T, count int, timeout time.Duration, msg string) []T {
+	t.Helper()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	items := make([]T, 0, count)
+	for range count {
+		select {
+		case item := <-ch:
+			items = append(items, item)
+		case <-timer.C:
+			t.Fatal(msg)
+		}
+	}
+	return items
+}
+
+func TestConcurrentEmbeddedRunsDoNotRaceOnStartupConfig(t *testing.T) {
+	const workers = 8
+	const unregistered = "unregistered-startup-test-platform"
+
+	savedPlatforms := AllowedPlatforms
+	AllowedPlatforms = append(slices.Clone(savedPlatforms), unregistered)
+	t.Cleanup(func() { AllowedPlatforms = savedPlatforms })
+
+	orig := snapshotStartupGlobals()
+
+	arrived := make(chan struct{}, workers)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	closeRelease := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(closeRelease)
+
+	errsCh := make(chan error, workers)
+
+	for i := range workers {
+		var crdHits atomic.Int32
+		kubeCfg := newCRDWatchListKubeConfig(t, `[{"Resource":"pods.v1.","Events":["ADDED"]}]`, func() {
+			// Run reads the CR once, before it enters startup config setup.
+			if crdHits.Add(1) == 1 {
+				arrived <- struct{}{}
+				timer := time.NewTimer(5 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-release:
+				case <-timer.C:
+				}
+			}
+		})
+		br := channel.NewChannelBrokerHandler()
+		t.Cleanup(br.CloseConnection)
+		log := newLibTestLogger(t)
+		version := fmt.Sprintf("v0.0.%d", i+1)
+
+		go func() {
+			errsCh <- Run(
+				log,
+				WithPlatform(unregistered),
+				WithOutputMode(config.OutputModeBroker),
+				WithMeshkitConfigProvider(configprovider.InMemKey),
+				WithBrokerHandler(br),
+				WithKubeConfig(kubeCfg),
+				WithVersion(version),
+			)
+		}()
+	}
+
+	awaitN(t, arrived, workers, 5*time.Second, "timed out waiting for concurrent Run calls to reach CRD lookup")
+	closeRelease()
+	errs := awaitN(t, errsCh, workers, 10*time.Second, "timed out waiting for concurrent Run calls to finish")
+
+	require.Len(t, errs, workers)
+	for _, err := range errs {
+		require.Error(t, err)
+	}
+	require.Equal(t, orig.server, config.Server, "Run must not mutate package global config.Server")
+	require.True(t, reflect.DeepEqual(orig.pipelines, config.Pipelines), "Run must not mutate package global config.Pipelines")
+	require.True(t, reflect.DeepEqual(orig.listeners, config.Listeners), "Run must not mutate package global config.Listeners")
 }

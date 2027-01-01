@@ -3,11 +3,14 @@ package model
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/meshery/meshkit/broker"
@@ -21,6 +24,9 @@ import (
 const (
 	defaultServiceProbeTimeout = 300 * time.Millisecond
 	pendingIngressSentinel     = "<pending>"
+
+	schemeHTTP  = "http"
+	schemeHTTPS = "https"
 )
 
 type K8SService struct {
@@ -29,6 +35,9 @@ type K8SService struct {
 }
 
 func (s *K8SService) Process(data []byte, k8sresource *KubernetesResource, evtype broker.EventType) error {
+	if s == nil {
+		return errors.New("nil K8SService processor")
+	}
 	if evtype == broker.Delete || k8sresource == nil {
 		return nil
 	}
@@ -44,32 +53,75 @@ func (s *K8SService) Process(data []byte, k8sresource *KubernetesResource, evtyp
 }
 
 func (s *K8SService) extractServiceURLs(ctx context.Context, svc *v1.Service) []string {
-	// Match MeshKit's GetEndpoint behavior with an empty PortSelector: iterate
-	// through all ports so the final port wins, while skipping non-positive
-	// entries so a trailing invalid port cannot drop an earlier valid one.
-	var clusterPort int32
-	for _, port := range svc.Spec.Ports {
-		if port.Port > 0 {
-			clusterPort = port.Port
-		}
+	if s == nil || svc == nil {
+		return []string{}
 	}
+	ports := tcpServicePorts(svc.Spec.Ports)
 
 	urls := []string{}
-	if extHost, ok := loadBalancerHost(svc); ok && clusterPort > 0 {
-		if validated, err := s.validateURL(extHost, clusterPort); err == nil {
-			if s.isEndpointReachable(ctx, extHost, clusterPort) {
-				urls = append(urls, validated)
-			}
-		}
+	if extHost, ok := loadBalancerHost(svc); ok {
+		urls = append(urls, s.reachableURLs(ctx, extHost, ports)...)
 	}
 
 	intHost := internalServiceHost(svc)
-	urls = s.appendValidatedURL(urls, intHost, clusterPort)
-	return urls
+	for _, port := range ports {
+		urls = s.appendValidatedURL(urls, intHost, port)
+	}
+	seen := make(map[string]bool, len(urls))
+	return slices.DeleteFunc(urls, func(u string) bool {
+		duplicate := seen[u]
+		seen[u] = true
+		return duplicate
+	})
+}
+
+// tcpServicePorts keeps the TCP ports in Service order. Kubernetes defaults an
+// empty protocol to TCP.
+func tcpServicePorts(ports []v1.ServicePort) []v1.ServicePort {
+	tcpPorts := make([]v1.ServicePort, 0, len(ports))
+	for _, port := range ports {
+		if port.Protocol == "" || port.Protocol == v1.ProtocolTCP {
+			tcpPorts = append(tcpPorts, port)
+		}
+	}
+	return tcpPorts
+}
+
+// reachableURLs returns the URLs of the ports that accept a connection on host,
+// in port order. Ports are probed concurrently so that several unreachable
+// ports cost one probe timeout, not one each.
+func (s *K8SService) reachableURLs(ctx context.Context, host string, ports []v1.ServicePort) []string {
+	// Different schemes on the same port share one TCP reachability check.
+	probeIndex := make(map[int32]int, len(ports))
+	urls := make([]string, len(ports))
+	reachable := make([]bool, len(ports))
+	var wg sync.WaitGroup
+	for i, port := range ports {
+		validated, err := s.validateURL(host, port)
+		if err != nil {
+			continue
+		}
+		urls[i] = validated
+		if _, seen := probeIndex[port.Port]; seen {
+			continue
+		}
+		probeIndex[port.Port] = i
+		wg.Go(func() {
+			reachable[i] = s.isEndpointReachable(ctx, host, port.Port)
+		})
+	}
+	wg.Wait()
+
+	for i, port := range ports {
+		if probe, ok := probeIndex[port.Port]; !ok || !reachable[probe] {
+			urls[i] = ""
+		}
+	}
+	return slices.DeleteFunc(urls, func(u string) bool { return u == "" })
 }
 
 func loadBalancerHost(svc *v1.Service) (string, bool) {
-	if len(svc.Status.LoadBalancer.Ingress) == 0 {
+	if svc == nil || len(svc.Status.LoadBalancer.Ingress) == 0 {
 		return "", false
 	}
 	ing := svc.Status.LoadBalancer.Ingress[0]
@@ -88,6 +140,9 @@ func loadBalancerHost(svc *v1.Service) (string, bool) {
 }
 
 func internalServiceHost(svc *v1.Service) string {
+	if svc == nil {
+		return ""
+	}
 	clusterIP := strings.TrimSpace(svc.Spec.ClusterIP)
 	if clusterIP == "" && svc.Spec.Type == v1.ServiceTypeExternalName {
 		return svc.Spec.ExternalName
@@ -96,6 +151,13 @@ func internalServiceHost(svc *v1.Service) string {
 }
 
 func (s *K8SService) isEndpointReachable(ctx context.Context, host string, port int32) bool {
+	if s == nil {
+		return false
+	}
+	// Defensive fallback for unexported callers/tests that pass nil; Process passes context.Background().
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	timeout := s.probeTimeout
 	if timeout <= 0 {
 		timeout = defaultServiceProbeTimeout
@@ -115,7 +177,7 @@ func (s *K8SService) isEndpointReachable(ctx context.Context, host string, port 
 	return true
 }
 
-func (s *K8SService) appendValidatedURL(urls []string, address string, port int32) []string {
+func (s *K8SService) appendValidatedURL(urls []string, address string, port v1.ServicePort) []string {
 	if validated, err := s.validateURL(address, port); err == nil {
 		return append(urls, validated)
 	}
@@ -132,23 +194,34 @@ func setServiceCapabilities(k8sresource *KubernetesResource, urls []string) {
 	}
 }
 
-func (s *K8SService) validateURL(address string, port int32) (serviceurl string, err error) {
+// serviceURLScheme picks the URL scheme: an explicit http/https appProtocol
+// wins, then an "https" or "https-*" port name, then port 443.
+func serviceURLScheme(port v1.ServicePort) string {
+	if port.AppProtocol != nil {
+		switch appProtocol := strings.ToLower(*port.AppProtocol); appProtocol {
+		case schemeHTTP, schemeHTTPS:
+			return appProtocol
+		}
+	}
+	if port.Name == schemeHTTPS || strings.HasPrefix(port.Name, schemeHTTPS+"-") || port.Port == 443 {
+		return schemeHTTPS
+	}
+	return schemeHTTP
+}
+
+// validateURL is nil-safe (does not access s) so appendValidatedURL and direct callers on nil *K8SService cannot panic.
+func (s *K8SService) validateURL(address string, port v1.ServicePort) (serviceurl string, err error) {
 	trimmed := strings.TrimSpace(address)
 	// Headless ClusterIP services set ClusterIP to "None", and ExternalName /
 	// portless services may omit an IP or port; reject all of them rather than
 	// publishing unroutable ":0" or hostless URLs.
-	if trimmed == "" || strings.EqualFold(trimmed, "none") || port <= 0 || port > 65535 {
+	if trimmed == "" || strings.EqualFold(trimmed, "none") || port.Port <= 0 || port.Port > 65535 {
 		return serviceurl, kubernetes.ErrEndpointNotFound
-	}
-
-	protocol := "http"
-	if port == 443 {
-		protocol = "https"
 	}
 
 	// JoinHostPort brackets IPv6 literals as RFC 3986 requires; without the
 	// brackets ParseRequestURI rejects the URL and the Service gets no URL.
-	serviceurl = fmt.Sprintf("%s://%s", protocol, net.JoinHostPort(trimmed, strconv.Itoa(int(port))))
+	serviceurl = fmt.Sprintf("%s://%s", serviceURLScheme(port), net.JoinHostPort(trimmed, strconv.Itoa(int(port.Port))))
 	_, err = url.ParseRequestURI(serviceurl)
 	return serviceurl, err
 }

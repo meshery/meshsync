@@ -18,6 +18,7 @@ import (
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/output"
 	"github.com/meshery/meshsync/pkg/model"
 	"go.uber.org/goleak"
 	corev1 "k8s.io/api/core/v1"
@@ -37,50 +38,6 @@ const (
 	k8sKeyKind       = "kind"
 	k8sKeyName       = "name"
 )
-
-// TestSplitIntoMultipleSlices tests the splitIntoMultipleSlices function
-// by providing different input test cases and comparing the output with the expected output.
-func TestSplitIntoMultipleSlices(t *testing.T) {
-	testCases := []struct {
-		name            string
-		input           []model.KubernetesResource
-		maxItmsPerSlice int
-		expectedOutput  [][]model.KubernetesResource
-	}{
-		{
-			name:            "test with 0 items",
-			input:           []model.KubernetesResource{},
-			maxItmsPerSlice: 10,
-			expectedOutput:  [][]model.KubernetesResource{},
-		},
-
-		{
-			name: "test with 1 item",
-			input: []model.KubernetesResource{
-				{
-					Kind: "test",
-				},
-			},
-			maxItmsPerSlice: 10,
-			expectedOutput: [][]model.KubernetesResource{
-				{
-					{
-						Kind: "test",
-					},
-				},
-			},
-		},
-	}
-
-	for _, tc := range testCases {
-		t.Run(tc.name, func(t *testing.T) {
-			output := splitIntoMultipleSlices(tc.input, tc.maxItmsPerSlice)
-			if !reflect.DeepEqual(output, tc.expectedOutput) {
-				t.Errorf("expected %v, but got %v", tc.expectedOutput, output)
-			}
-		})
-	}
-}
 
 func newConfigTestHandler(t *testing.T, seed config.PipelineConfigs) *Handler {
 	t.Helper()
@@ -1110,6 +1067,274 @@ func TestRestartDiscovery_AbortsWhenUpdateInformerFails(t *testing.T) {
 	}
 }
 
+type recordingOutputWriter struct {
+	mu      sync.Mutex
+	written int
+}
+
+func (w *recordingOutputWriter) Write(
+	_ model.KubernetesResource,
+	_ broker.EventType,
+	_ config.PipelineConfig,
+) error {
+	w.mu.Lock()
+	w.written++
+	w.mu.Unlock()
+	return nil
+}
+
+func (w *recordingOutputWriter) count() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.written
+}
+
+func mustWriteResource(t *testing.T, w output.Writer, res model.KubernetesResource, ev broker.EventType, cfg config.PipelineConfig) {
+	t.Helper()
+	if err := w.Write(res, ev, cfg); err != nil {
+		t.Fatalf("Write(%s) error = %v", ev, err)
+	}
+}
+
+func TestRestartDiscovery_ResetsContentDeduplicatorWriter(t *testing.T) {
+	sink := &recordingOutputWriter{}
+	dedup := output.NewContentDeduplicatorWriter(sink)
+	processor := output.NewProcessor()
+	processor.SetOutput(dedup)
+
+	h, err := New(nil, nil, testLogger(t), nil, processor, nil, config.OutputFiltrationContainer{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	res := model.KubernetesResource{
+		Kind:       testPodKind,
+		APIVersion: "v1",
+		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
+			Uid:             "uid-resync-1",
+			Name:            "pod-a",
+			Namespace:       testLogNamespace,
+			ResourceVersion: "1",
+		},
+	}
+	cfg := config.PipelineConfig{PublishTo: config.DefaultPublishingSubject}
+
+	mustWriteResource(t, processor, res, broker.Add, cfg)
+	mustWriteResource(t, processor, res, broker.Update, cfg)
+	if got := sink.count(); got != 1 {
+		t.Fatalf("sink count before resync = %d, want 1", got)
+	}
+
+	h.InformerUpdater = func() error { return nil }
+	restarted := make(chan struct{}, 1)
+	h.DiscoveryStarter = func(_ chan struct{}) {
+		defer func() { restarted <- struct{}{} }()
+		if err := processor.Write(res, broker.Add, cfg); err != nil {
+			t.Errorf("post-resync Write(Add) error = %v", err)
+		}
+		if err := processor.Write(res, broker.Update, cfg); err != nil {
+			t.Errorf("post-resync Write(Update) error = %v", err)
+		}
+	}
+
+	if stopped := h.restartDiscovery(nil); stopped {
+		t.Fatal("restartDiscovery() returned stopped=true")
+	}
+	select {
+	case <-restarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("DiscoveryStarter did not run after restartDiscovery")
+	}
+	h.discoveryWg.Wait()
+
+	if got := sink.count(); got != 2 {
+		t.Fatalf("sink count after resync = %d, want 2 (republished once, duplicate suppressed)", got)
+	}
+}
+
+func TestNew_SkipsTypedNilResettableWriter(t *testing.T) {
+	var typedNil *output.Processor
+	h, err := New(nil, nil, testLogger(t), nil, typedNil, nil, config.OutputFiltrationContainer{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if h.outputReset != nil {
+		t.Fatal("expected outputReset to be nil for typed-nil *output.Processor")
+	}
+}
+
+func TestRestartDiscovery_ResetsContentDeduplicatorBehindQueuingWriter(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	// Mirror the production chain:
+	// QueuingWriter -> emitFuncWriter -> output.Processor -> ContentDeduplicatorWriter -> sink
+	sink := &recordingOutputWriter{}
+	dedup := output.NewContentDeduplicatorWriter(sink)
+	processor := output.NewProcessor()
+	processor.SetOutput(dedup)
+
+	h, err := New(nil, nil, testLogger(t), nil, processor, nil, config.OutputFiltrationContainer{})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	res := model.KubernetesResource{
+		Kind:       testPodKind,
+		APIVersion: "v1",
+		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
+			Uid:             "uid-prod-chain-1",
+			Name:            "pod-chain",
+			Namespace:       testLogNamespace,
+			ResourceVersion: "1",
+		},
+	}
+	cfg := config.PipelineConfig{PublishTo: config.DefaultPublishingSubject}
+
+	emit := h.prepareRunEmit()
+	if err := emit(model.NewKubernetesDiscoveredResource(res, ""), broker.Add, cfg); err != nil {
+		t.Fatalf("initial emit error = %v", err)
+	}
+	h.drainCurrentQueue()
+	if got := sink.count(); got != 1 {
+		t.Fatalf("sink count before resync = %d, want 1", got)
+	}
+
+	h.InformerUpdater = func() error { return nil }
+	restarted := make(chan struct{}, 1)
+	h.DiscoveryStarter = func(_ chan struct{}) {
+		defer func() { restarted <- struct{}{} }()
+		nextEmit := h.prepareRunEmit()
+		if err := nextEmit(model.NewKubernetesDiscoveredResource(res, ""), broker.Add, cfg); err != nil {
+			t.Errorf("post-resync emit error = %v", err)
+		}
+		h.drainCurrentQueue()
+	}
+
+	if stopped := h.restartDiscovery(nil); stopped {
+		t.Fatal("restartDiscovery() returned stopped=true")
+	}
+	awaitSignal(t, restarted, "DiscoveryStarter did not run after restartDiscovery")
+	h.discoveryWg.Wait()
+
+	if got := sink.count(); got != 2 {
+		t.Fatalf("sink count after resync through QueuingWriter chain = %d, want 2", got)
+	}
+}
+
+type blockingOutputWriter struct {
+	started  chan struct{}
+	release  chan struct{}
+	finished atomic.Bool
+	onFinish func()
+	once     sync.Once
+}
+
+func (w *blockingOutputWriter) Write(
+	_ model.KubernetesResource,
+	_ broker.EventType,
+	_ config.PipelineConfig,
+) error {
+	w.once.Do(func() { close(w.started) })
+	<-w.release
+	if w.onFinish != nil {
+		w.onFinish()
+	}
+	w.finished.Store(true)
+	return nil
+}
+
+func awaitSignal(t *testing.T, ch <-chan struct{}, msg string) {
+	t.Helper()
+	select {
+	case <-ch:
+	case <-time.After(2 * time.Second):
+		t.Fatal(msg)
+	}
+}
+
+func TestRestartDiscovery_ResetsAfterDrainingQueue(t *testing.T) {
+	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
+
+	var (
+		mu                   sync.Mutex
+		order                []string
+		writeFinishedAtReset bool
+	)
+	record := func(step string) {
+		mu.Lock()
+		order = append(order, step)
+		mu.Unlock()
+	}
+
+	sink := &blockingOutputWriter{
+		started:  make(chan struct{}),
+		release:  make(chan struct{}),
+		onFinish: func() { record("write_finished") },
+	}
+	qw := output.NewQueuingWriter(sink, testLogger(t), output.QueueConfig{})
+
+	res := model.KubernetesResource{
+		Kind:       testPodKind,
+		APIVersion: "v1",
+		KubernetesResourceMeta: &model.KubernetesResourceObjectMeta{
+			Uid:             "uid-drain-order-1",
+			Name:            "pod-drain",
+			Namespace:       testLogNamespace,
+			ResourceVersion: "1",
+		},
+	}
+	cfg := config.PipelineConfig{PublishTo: config.DefaultPublishingSubject}
+	mustWriteResource(t, qw, res, broker.Add, cfg)
+	awaitSignal(t, sink.started, "timed out waiting for blocked queue write to start")
+
+	enteringDrain := make(chan struct{})
+	started := make(chan struct{}, 1)
+
+	h := &Handler{
+		Log:          testLogger(t),
+		currentQueue: qw,
+		channelPool: map[string]channels.GenericChannel{
+			channels.Stop: channels.NewStopChannel(),
+		},
+		InformerUpdater: func() error {
+			close(enteringDrain)
+			return nil
+		},
+		outputReset: func() {
+			writeFinishedAtReset = sink.finished.Load()
+			record("reset")
+		},
+		DiscoveryStarter: func(_ chan struct{}) {
+			record("start")
+			started <- struct{}{}
+		},
+	}
+
+	restartDone := make(chan bool, 1)
+	go func() {
+		restartDone <- h.restartDiscovery(nil)
+	}()
+
+	awaitSignal(t, enteringDrain, "restartDiscovery did not reach InformerUpdater/drain")
+	close(sink.release)
+
+	if stopped := <-restartDone; stopped {
+		t.Fatal("restartDiscovery() returned stopped=true")
+	}
+	awaitSignal(t, started, "DiscoveryStarter did not run after restartDiscovery")
+	h.discoveryWg.Wait()
+
+	if !writeFinishedAtReset {
+		t.Fatal("outputReset observed unfinished write; want drainCurrentQueue() before outputReset()")
+	}
+	mu.Lock()
+	gotOrder := append([]string(nil), order...)
+	mu.Unlock()
+	if !slices.Equal(gotOrder, []string{"write_finished", "reset", "start"}) {
+		t.Fatalf("call order = %v, want [write_finished reset start]", gotOrder)
+	}
+}
+
 func TestWatchIteration_StopsWhenStopChannelCloses(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 
@@ -1338,4 +1563,75 @@ type staticListStore struct {
 
 func (s *staticListStore) List() []interface{} {
 	return s.items
+}
+
+type metaCaptureBroker struct {
+	noopBroker
+	mu       sync.Mutex
+	subject  string
+	messages []*broker.Message
+}
+
+func (b *metaCaptureBroker) Publish(subject string, msg *broker.Message) error {
+	b.mu.Lock()
+	b.subject = subject
+	b.messages = append(b.messages, msg)
+	b.mu.Unlock()
+	return b.noopBroker.Publish(subject, msg)
+}
+
+func TestPublishMeshSyncMetaUsesConfigServerVersion(t *testing.T) {
+	log, err := logger.New("test", logger.Options{Format: logger.SyslogLogFormat})
+	if err != nil {
+		t.Fatalf("logger.New: %v", err)
+	}
+
+	makeHandler := func(seededVersion string, rawServerJSON string) (*Handler, *metaCaptureBroker) {
+		cfg, err := configprovider.NewInMem(configprovider.Options{})
+		if err != nil {
+			t.Fatalf("NewInMem: %v", err)
+		}
+		if rawServerJSON != "" {
+			cfg.SetKey(config.ServerKey, rawServerJSON)
+		} else if seededVersion != "" {
+			if err := cfg.SetObject(config.ServerKey, map[string]string{"version": seededVersion}); err != nil {
+				t.Fatalf("SetObject: %v", err)
+			}
+		}
+		br := &metaCaptureBroker{}
+		return &Handler{
+			Config: cfg,
+			Log:    log,
+			Broker: br,
+		}, br
+	}
+
+	h1, br1 := makeHandler("v1.2.3", "")
+	h2, br2 := makeHandler("v9.9.9", "")
+	hFallback, brFallback := makeHandler("", "")
+	hMalformed, brMalformed := makeHandler("", "{invalid")
+
+	h1.publishMeshSyncMeta()
+	h2.publishMeshSyncMeta()
+	hFallback.publishMeshSyncMeta()
+	hMalformed.publishMeshSyncMeta()
+
+	for name, tc := range map[string]struct {
+		br   *metaCaptureBroker
+		want string
+	}{
+		"first run config version":  {br: br1, want: "v1.2.3"},
+		"second run config version": {br: br2, want: "v9.9.9"},
+		"default fallback version":  {br: brFallback, want: config.Server["version"]},
+		"malformed config fallback": {br: brMalformed, want: config.Server["version"]},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if tc.br.subject != "meshsync-meta" {
+				t.Fatalf("subject = %q, want %q", tc.br.subject, "meshsync-meta")
+			}
+			if len(tc.br.messages) != 1 || tc.br.messages[0].Object != tc.want {
+				t.Fatalf("published = %#v, want version %q", tc.br.messages, tc.want)
+			}
+		})
+	}
 }
