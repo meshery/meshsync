@@ -448,16 +448,18 @@ func connectivityTest(log logger.Handler, pingEndpoint string, brokerURL string,
 	defer client.CloseIdleConnections()
 
 	deadline := time.Now().Add(timeout)
+	var failedURL string
+	var errPing error
 	for {
-		failedURL, errPing := probeAnyBrokerPingURLUntil(client, pingURLs, deadline)
+		failedURL, errPing = probeAnyBrokerPingURLUntil(client, pingURLs, deadline, failedURL, errPing)
 		if errPing == nil {
 			return nil
 		}
-		logWarnf(log, "meshsync: broker connectivity test failed for %s: %v, retrying...", failedURL, errPing)
+		logWarnf(log, "meshsync: broker connectivity test failed for %s: %v", failedURL, errPing)
+		time.Sleep(min(time.Second, time.Until(deadline)))
 		if !time.Now().Before(deadline) {
 			return fmt.Errorf("broker connectivity test did not succeed within %s: %s: %w", timeout, failedURL, errPing)
 		}
-		time.Sleep(1 * time.Second)
 	}
 }
 
@@ -477,22 +479,21 @@ func probeAnyBrokerPingURL(client *http.Client, pingURLs []string) (string, erro
 
 // probeAnyBrokerPingURLUntil probes seeds in order while bounding each request
 // to the smaller of brokerPingTimeout and the remaining deadline, stopping
-// between seeds once the deadline has elapsed. When deadline has already passed
-// before the first seed (for example timeout == 0), it still attempts the first
-// seed once so callers get a concrete probe error.
-func probeAnyBrokerPingURLUntil(client *http.Client, pingURLs []string, deadline time.Time) (string, error) {
-	var failedURL string
-	var lastErr error
-	for i, pingURL := range pingURLs {
-		remaining := time.Until(deadline)
-		if i > 0 && remaining <= 0 {
-			break
+// between seeds once the deadline has elapsed. Only the first attempt may
+// start with an expired deadline. On retries, retain the previous failure if
+// the deadline expires before the first seed.
+func probeAnyBrokerPingURLUntil(client *http.Client, pingURLs []string, deadline time.Time, failedURL string, lastErr error) (string, error) {
+	for _, pingURL := range pingURLs {
+		now := time.Now()
+		reqDeadline := now.Add(brokerPingTimeout)
+		if !now.Before(deadline) {
+			if lastErr != nil {
+				break
+			}
+		} else if deadline.Before(reqDeadline) {
+			reqDeadline = deadline
 		}
-		reqTimeout := brokerPingTimeout
-		if remaining > 0 && remaining < reqTimeout {
-			reqTimeout = remaining
-		}
-		reqCtx, cancel := context.WithTimeout(context.Background(), reqTimeout)
+		reqCtx, cancel := context.WithDeadline(context.Background(), reqDeadline)
 		err := pingBrokerWithContext(reqCtx, client, pingURL)
 		cancel()
 		if err == nil {
