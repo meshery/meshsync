@@ -103,7 +103,7 @@ func ExternalURLsMissing(obj *unstructured.Unstructured, urls []string) bool {
 	if !ok {
 		return false
 	}
-	var s *K8SService
+	s := &K8SService{}
 	return slices.ContainsFunc(tcpServicePorts(svc.Spec.Ports), func(port v1.ServicePort) bool {
 		external, err := s.validateURL(host, port)
 		return err == nil && !slices.Contains(urls, external)

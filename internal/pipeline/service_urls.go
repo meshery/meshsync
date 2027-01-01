@@ -69,8 +69,8 @@ func (r *serviceURLRetries) finish(key string, retry *serviceURLRetry) {
 }
 
 // retryServiceURLs checks the external address of a LoadBalancer Service again
-// when some of its URLs were left out of sent, and sends an update once more of
-// them answer. The informers have no resync period, so nothing else would.
+// when some of its URLs were left out of sent, and sends an update once one of
+// them answers. The informers have no resync period, so nothing else would.
 func (ri *RegisterInformer) retryServiceURLs(obj *unstructured.Unstructured, sent []string) {
 	if ri.snapshot != nil || !slices.Contains(ri.config.Events, string(broker.Update)) || !model.ExternalURLsMissing(obj, sent) {
 		return
@@ -92,12 +92,13 @@ func (ri *RegisterInformer) retryServiceURLs(obj *unstructured.Unstructured, sen
 	}()
 }
 
-// checkServiceURLs sends an update if more URLs answer than were sent, and
+// checkServiceURLs sends an update if a URL answers that was not in sent, and
 // returns the URLs sent last.
 func (ri *RegisterInformer) checkServiceURLs(retry *serviceURLRetry, obj *unstructured.Unstructured, sent []string) []string {
 	resource := model.ParseList(*obj, broker.Update, ri.clusterID)
 	urls := model.ServiceURLs(resource)
-	if len(urls) > len(sent) && ri.sendServiceURLs(retry, resource) {
+	isNew := func(u string) bool { return !slices.Contains(sent, u) }
+	if slices.ContainsFunc(urls, isNew) && ri.sendServiceURLs(retry, resource) {
 		return urls
 	}
 	return sent

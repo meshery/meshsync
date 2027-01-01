@@ -75,11 +75,12 @@ func closedPort(t *testing.T) int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
-func listenOn(t *testing.T, port int) {
+func listenOn(t *testing.T, port int) net.Listener {
 	t.Helper()
 	l, err := net.Listen("tcp", net.JoinHostPort(loopback, strconv.Itoa(port)))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = l.Close() })
+	return l
 }
 
 func urlFor(host string, port int) string {
@@ -135,6 +136,24 @@ func TestExternalURLIsSentOnceItAnswers(t *testing.T) {
 
 	require.Eventually(t, func() bool { return ri.pendingURLRetries() == 0 }, time.Second, 5*time.Millisecond)
 	assert.Len(t, rec.all(), 3)
+}
+
+// The number of URLs stays the same when one port starts to answer and another
+// one stops.
+func TestExternalURLIsSentWhenTheAnsweringPortChanges(t *testing.T) {
+	ri, rec := newServiceInformer(broker.Add, broker.Update)
+	first, second := closedPort(t), closedPort(t)
+	internal := []string{urlFor(clusterIP, first), urlFor(clusterIP, second)}
+	listener := listenOn(t, first)
+
+	ri.GetEventHandlers().AddFunc(loadBalancerService(t, first, second))
+	require.Equal(t, []sentService{{broker.Add, append([]string{urlFor(loopback, first)}, internal...)}}, rec.all())
+
+	require.NoError(t, listener.Close())
+	listenOn(t, second)
+	sent := rec.waitFor(t, 2)
+	assert.Equal(t, sentService{broker.Update, append([]string{urlFor(loopback, second)}, internal...)}, sent[1])
+	close(ri.stopChan)
 }
 
 func TestExternalURLRetryStops(t *testing.T) {
