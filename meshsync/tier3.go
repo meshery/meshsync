@@ -283,18 +283,7 @@ func (h *Handler) runInfraDetectionAndTier3WithStop(
 	}
 
 	detected := infra.Detect(stores, h.infraSignatures())
-	desired := make(map[string]infra.DetectedInfra, len(detected))
-	delegated := make(map[string]infra.DetectedInfra)
-	for _, d := range detected {
-		if !discoveryCfg.IsInfraEnabled(d.Name) {
-			continue
-		}
-		if d.DelegateToAdapter {
-			delegated[d.Name] = d
-			continue
-		}
-		desired[d.Name] = d
-	}
+	desired, delegated := classifyDetectedInfra(discoveryCfg, detected)
 
 	if stopChannelClosed(pipelineCh) {
 		h.finishInitialTier3Adds(pipelineCh, nil)
@@ -313,7 +302,33 @@ func (h *Handler) runInfraDetectionAndTier3WithStop(
 	}
 
 	h.reconcileTier3Managers(desired, pipelineConfigs)
+	if stopChannelClosed(pipelineCh) {
+		// Re-check after reconciling so managers started while pipelineCh
+		// closed are stopped before waitForSnapshotTier3 waits on tier3Wg (and
+		// for direct callers). Continuous Run's defer and restartDiscovery also
+		// call ShutdownTier3Pipelines after discoveryWg.Wait().
+		h.ShutdownTier3Pipelines()
+	}
 	h.finishInitialTier3Adds(pipelineCh, detected)
+}
+
+func classifyDetectedInfra(
+	discoveryCfg *config.DiscoveryConfig,
+	detected []infra.DetectedInfra,
+) (desired, delegated map[string]infra.DetectedInfra) {
+	desired = make(map[string]infra.DetectedInfra, len(detected))
+	delegated = make(map[string]infra.DetectedInfra)
+	for _, d := range detected {
+		if !discoveryCfg.IsInfraEnabled(d.Name) {
+			continue
+		}
+		if d.DelegateToAdapter {
+			delegated[d.Name] = d
+			continue
+		}
+		desired[d.Name] = d
+	}
+	return desired, delegated
 }
 
 // The CRD watch and initial discovery run concurrently. An ADDED event

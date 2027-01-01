@@ -1080,9 +1080,10 @@ func TestRunTier3DoesNotRestartTwiceWhenInitialPassIsInterrupted(t *testing.T) {
 	awaitSignal(t, pass2Done, "timed out waiting for pass 2 after restart")
 	rec.waitStarted(t, infra.InfraIstio)
 
-	// Wait past multiple debounce intervals to verify no second restart occurs.
-	time.Sleep(80 * time.Millisecond)
-	require.EqualValues(t, 2, starts.Load(), "expected exactly 1 restart after initial pass was stopped")
+	// Poll past multiple debounce intervals so any spurious second restart fails promptly.
+	require.Never(t, func() bool {
+		return starts.Load() != 2
+	}, 8*h.DebounceDuration, 5*time.Millisecond, "expected no second restart after initial pass was stopped")
 
 	// Runtime indicator adds after pass 2 still trigger reconciliation.
 	h.handleCRDEvent(crdEvent(watch.Added, testIstioGroup, testIstioGWPlural, testIstioVSVersion))
@@ -1090,4 +1091,84 @@ func TestRunTier3DoesNotRestartTwiceWhenInitialPassIsInterrupted(t *testing.T) {
 
 	stopRun()
 	awaitSignal(t, runDone, "timed out waiting for Handler.Run to exit")
+}
+
+type tier3StoppingHookLogger struct {
+	logger.Handler
+	onStopping func()
+}
+
+func (l *tier3StoppingHookLogger) Debugf(format string, args ...any) {
+	if strings.HasPrefix(format, "Stopping Tier-3 pipeline for") && l.onStopping != nil {
+		l.onStopping()
+	}
+	if l.Handler != nil {
+		l.Handler.Debugf(format, args...)
+	}
+}
+
+func TestTier3StopDuringReconcileShutsDownPipelines(t *testing.T) {
+	disc := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
+	seed := newTieredWatchTestHandler(t, disc, nil)
+	h, err := NewWithClusterID("", seed.Config, nil, seed.Log, nil, nil, seed.channelPool, config.OutputFiltrationContainer{})
+	require.NoError(t, err)
+	h.SetWatchList(&config.MeshsyncConfig{Discovery: disc})
+	h.Snapshot = newTestSnapshot()
+	h.tier3Signatures = []infra.InfraSignature{{
+		Name:          infra.InfraIstio,
+		IndicatorCRDs: []string{testIstioVSName, testIstioGWName},
+	}}
+	rec := newTier3TestRecorder()
+	h.tier3Starter = rec.start
+	t.Cleanup(h.ShutdownTier3Pipelines)
+
+	// Seed a stale manager so reconcileTier3Managers removes it after the
+	// pre-reconcile stopChannelClosed check has passed, giving a deterministic
+	// window to close pipelineCh before InfraIstio starts.
+	h.tier3Mu.Lock()
+	h.tier3Managers["stale"] = &tier3Pipeline{stopCh: make(chan struct{})}
+	h.tier3Mu.Unlock()
+
+	assertCRDResync(t, h, crdEvent(watch.Added, testIstioGroup, testIstioGWPlural, testIstioVSVersion), false, "Added before initial detection")
+
+	stores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t, struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion}),
+	}
+	pipelineCh := make(chan struct{})
+	var stopOnce sync.Once
+	stopPipeline := func() {
+		stopOnce.Do(func() { close(pipelineCh) })
+	}
+	h.Log = &tier3StoppingHookLogger{Handler: seed.Log, onStopping: stopPipeline}
+	h.DiscoveryStarter = func(ch chan struct{}) {
+		h.runInfraDetectionAndTier3WithStop(ch, disc, stores)
+		h.waitForSnapshotTier3()
+	}
+
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		stopPipeline()
+		h.ShutdownTier3Pipelines()
+		<-done
+	})
+	go func() {
+		defer close(done)
+		h.runDiscovery(pipelineCh)
+	}()
+
+	awaitSignal(t, done, "timed out waiting for discovery pass stopped during reconcile")
+	rec.waitStopped(t, infra.InfraIstio)
+
+	h.tier3Mu.Lock()
+	mgrCount := len(h.tier3Managers)
+	pendingAdds := h.initialTier3Adds
+	h.tier3Mu.Unlock()
+	require.Zero(t, mgrCount)
+	require.Nil(t, pendingAdds)
+
+	_, resync := h.getSystemChannels()
+	require.Empty(t, resync, "stopped pass must not queue an extra resync")
+
+	// Subsequent teardown (as in Run's defer and restartDiscovery) remains safe.
+	h.ShutdownTier3Pipelines()
 }
