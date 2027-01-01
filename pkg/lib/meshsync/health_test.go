@@ -351,6 +351,15 @@ func TestHealthServerInventoryz(t *testing.T) {
 		t.Fatalf("unexpected /inventoryz payload:\n got: %+v\nwant: %+v", got, want)
 	}
 
+	postResp, err := http.Post(srv.URL+"/inventoryz", testContentTypeJSON, nil)
+	if err != nil {
+		t.Fatalf("POST /inventoryz: %v", err)
+	}
+	_ = postResp.Body.Close()
+	if postResp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST /inventoryz status = %d, want 405", postResp.StatusCode)
+	}
+
 	metrics := fetchMetrics(t, srv.URL)
 	for _, m := range []string{
 		"meshsync_cached_objects_total 7\n",

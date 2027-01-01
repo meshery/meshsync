@@ -208,7 +208,7 @@ func (h *healthServer) handler() http.Handler {
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(snap)
 	})
-	mux.HandleFunc("/inventoryz", func(w http.ResponseWriter, _ *http.Request) {
+	mux.HandleFunc("GET /inventoryz", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		fn := h.inventoryFn.Load()
 		if fn == nil {

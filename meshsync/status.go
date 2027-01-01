@@ -146,9 +146,12 @@ type InventorySummary struct {
 }
 
 // InventorySummary counts cached objects across both h.stores and
-// h.tier3Stores without issuing any Kubernetes API calls. Duplicate resource
-// keys across store groups are counted once (preferring h.stores, then
-// h.tier3Stores in sorted pipeline order).
+// h.tier3Stores without issuing any Kubernetes API calls. Tier-3 pipelines
+// maintain separate store maps and are not guaranteed to share underlying
+// cache.Store instances; duplicate resource keys are counted once using a
+// deterministic first-wins precedence (h.stores first, then h.tier3Stores in
+// sorted pipeline-name order) so totalObjects always matches the sum of
+// resources.
 func (h *Handler) InventorySummary() InventorySummary {
 	resources := map[string]int{}
 	if h == nil {

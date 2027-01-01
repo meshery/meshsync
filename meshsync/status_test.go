@@ -3,6 +3,7 @@ package meshsync
 import (
 	"errors"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -196,8 +197,11 @@ func TestHandlerInventorySummary(t *testing.T) {
 	})
 	h.storesMu.Lock()
 	h.tier3Stores = map[string]map[string]cache.Store{
-		"prometheus": {
+		"beta": {
 			testPodsPipeline:            &staticKeysStore{keys: []string{testPodKey1, testPodKey2, "ns/p3"}},
+			testServiceMonitorsPipeline: &staticKeysStore{keys: []string{"ns/sm1", "ns/sm2", "ns/sm3"}},
+		},
+		"alpha": {
 			testServiceMonitorsPipeline: &staticKeysStore{keys: []string{"ns/sm1"}},
 		},
 	}
@@ -209,27 +213,32 @@ func TestHandlerInventorySummary(t *testing.T) {
 		testPodsPipeline:            2, // preferred from h.stores, not double-counted
 		testDeploymentsPipeline:     0,
 		"services.v1.":              0,
-		testServiceMonitorsPipeline: 1,
+		testServiceMonitorsPipeline: 1, // first Tier-3 pipeline alphabetically ("alpha" before "beta")
 	}, inv.Resources)
 }
 
 func TestHandlerInventorySummary_ConcurrentRace(t *testing.T) {
 	h, _ := newTier3TestHandler(t)
 	var wg sync.WaitGroup
+	started := make(chan struct{})
 	done := make(chan struct{})
+	var reads atomic.Int64
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		close(started)
 		for {
 			select {
 			case <-done:
 				return
 			default:
 				_ = h.InventorySummary()
+				reads.Add(1)
 			}
 		}
 	}()
 
+	<-started
 	for i := range 20 {
 		h.setStores(map[string]cache.Store{
 			testPodsPipeline: &staticKeysStore{keys: []string{testPodKey1, testPodKey2}},
@@ -239,7 +248,13 @@ func TestHandlerInventorySummary_ConcurrentRace(t *testing.T) {
 			"prom": {testServiceMonitorsPipeline: &staticKeysStore{keys: []string{string(rune('a' + i%10))}}},
 		}
 		h.storesMu.Unlock()
+		if i == 0 {
+			for reads.Load() == 0 {
+				time.Sleep(time.Microsecond)
+			}
+		}
 	}
 	close(done)
 	wg.Wait()
+	assert.Greater(t, reads.Load(), int64(0))
 }
