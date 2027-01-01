@@ -157,8 +157,7 @@ func (h *Handler) infraSignatures() []infra.InfraSignature {
 // It returns false if the CRDs could not be read. Then nothing is known about
 // the infrastructure, and what was detected before must stay as it is.
 func (h *Handler) infraDetectionStores(runCh <-chan struct{}, discoveryCfg *config.DiscoveryConfig, stores map[string]cache.Store) (map[string]cache.Store, bool) {
-	if discoveryCfg.Mode != config.DiscoveryModeTiered ||
-		stores[infra.CRDDefinitionsStoreKey] != nil || stores[infra.LegacyCRDDefinitionsStoreKey] != nil {
+	if discoveryCfg.Mode != config.DiscoveryModeTiered || watchesCRDs(stores) {
 		return stores, true
 	}
 	if h.kubeClient == nil || h.kubeClient.DynamicKubeClient == nil {
@@ -181,17 +180,32 @@ func (h *Handler) infraDetectionStores(runCh <-chan struct{}, discoveryCfg *conf
 			if h.Snapshot != nil {
 				return nil, false
 			}
-			select {
-			case <-ctx.Done():
-			case <-time.After(delay):
-				delay = min(2*delay, crdRetryMaxDelay)
-				continue
-			}
 		}
-		// The run ended, or the handler stopped. That is no failure of the list, but
-		// a one-shot run has not looked for the infrastructure then.
-		h.Snapshot.Interrupt()
-		return nil, false
+		if !sleepContext(ctx, delay) {
+			// The run ended, or the handler stopped. That is no failure of the list, but
+			// a one-shot run has not looked for the infrastructure then.
+			h.Snapshot.Interrupt()
+			return nil, false
+		}
+		delay = min(2*delay, crdRetryMaxDelay)
+	}
+}
+
+// watchesCRDs reports whether the discovery run keeps the installed CRDs in a store.
+func watchesCRDs(stores map[string]cache.Store) bool {
+	return stores[infra.CRDDefinitionsStoreKey] != nil || stores[infra.LegacyCRDDefinitionsStoreKey] != nil
+}
+
+// sleepContext waits for delay. It returns false if ctx ends first.
+func sleepContext(ctx context.Context, delay time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(delay):
+		return true
 	}
 }
 
@@ -624,24 +638,7 @@ func equalPipelineConfigs(a, b config.PipelineConfigs) bool {
 // event handlers to the same shared informer. A derived entry that the watch-list
 // blacklists is skipped too; the infrastructure's other entries stay.
 func scopedTier3Configs(d infra.DetectedInfra, all map[string]config.PipelineConfigs, blackList []string) map[string]config.PipelineConfigs {
-	var raw config.PipelineConfigs
-	if d.Tier3ResourceKey != "" && len(all) > 0 && len(all[d.Tier3ResourceKey]) > 0 {
-		raw = slices.Clone(all[d.Tier3ResourceKey])
-	} else if len(d.MatchedCRDs) > 0 {
-		raw = make(config.PipelineConfigs, 0, len(d.MatchedCRDs))
-		for _, crd := range d.MatchedCRDs {
-			if isBlacklisted(blackList, crd) {
-				continue
-			}
-			raw = append(raw, config.PipelineConfig{
-				Name:      crd,
-				PublishTo: config.DefaultPublishingSubject,
-				Events:    config.DefaultEvents,
-				Tier:      config.Tier3,
-			})
-		}
-	}
-
+	raw := tier3Entries(d, all, blackList)
 	global := all[config.GlobalResourceKey]
 	local := all[config.LocalResourceKey]
 	entries := make(config.PipelineConfigs, 0, len(raw))
@@ -657,6 +654,27 @@ func scopedTier3Configs(d infra.DetectedInfra, all map[string]config.PipelineCon
 	return map[string]config.PipelineConfigs{
 		config.LocalResourceKey: entries,
 	}
+}
+
+// tier3Entries returns the configured entries of a detected infrastructure or, if
+// there are none, entries derived from its CRDs without the blacklisted ones.
+func tier3Entries(d infra.DetectedInfra, all map[string]config.PipelineConfigs, blackList []string) config.PipelineConfigs {
+	if d.Tier3ResourceKey != "" && len(all[d.Tier3ResourceKey]) > 0 {
+		return slices.Clone(all[d.Tier3ResourceKey])
+	}
+	entries := make(config.PipelineConfigs, 0, len(d.MatchedCRDs))
+	for _, crd := range d.MatchedCRDs {
+		if isBlacklisted(blackList, crd) {
+			continue
+		}
+		entries = append(entries, config.PipelineConfig{
+			Name:      crd,
+			PublishTo: config.DefaultPublishingSubject,
+			Events:    config.DefaultEvents,
+			Tier:      config.Tier3,
+		})
+	}
+	return entries
 }
 
 func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]config.PipelineConfigs, stopCh chan struct{}) {

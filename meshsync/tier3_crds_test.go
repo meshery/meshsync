@@ -200,11 +200,14 @@ func (r *crdListerResource) List(ctx context.Context, options metav1.ListOptions
 	return r.list(ctx, options)
 }
 
+// secondPage is the continue token of a list with two pages.
+const secondPage = "page 2"
+
 func TestTier3_ReadsEveryPageOfCRDs(t *testing.T) {
 	c := newTier3CRDCluster(t, config.DiscoveryModeTiered, infra.NamespacesStoreKey)
-	pages := map[string]*unstructured.UnstructuredList{"": {}, "page 2": {}}
-	pages[""].SetContinue("page 2")
-	pages["page 2"].Items = []unstructured.Unstructured{*newTestIstioCRD(t)}
+	pages := map[string]*unstructured.UnstructuredList{"": {}, secondPage: {}}
+	pages[""].SetContinue(secondPage)
+	pages[secondPage].Items = []unstructured.Unstructured{*newTestIstioCRD(t)}
 	var asked []metav1.ListOptions
 	c.handler.kubeClient.DynamicKubeClient = &crdLister{c.client, func(_ context.Context, options metav1.ListOptions) (*unstructured.UnstructuredList, error) {
 		asked = append(asked, options)
@@ -212,7 +215,7 @@ func TestTier3_ReadsEveryPageOfCRDs(t *testing.T) {
 	}}
 	c.discover(t)
 
-	assert.Equal(t, []metav1.ListOptions{{Limit: crdPageSize}, {Limit: crdPageSize, Continue: "page 2"}}, asked)
+	assert.Equal(t, []metav1.ListOptions{{Limit: crdPageSize}, {Limit: crdPageSize, Continue: secondPage}}, asked)
 	assert.True(t, c.active(infra.InfraIstio))
 }
 
@@ -228,7 +231,7 @@ func TestTier3_StartsOverOnceWhenThePageExpires(t *testing.T) {
 			c.handler.crdRetryDelay = time.Hour
 			c.handler.Snapshot = newTestSnapshot()
 			first := &unstructured.UnstructuredList{}
-			first.SetContinue("page 2")
+			first.SetContinue(secondPage)
 			var asked []string
 			c.handler.kubeClient.DynamicKubeClient = &crdLister{c.client, func(_ context.Context, options metav1.ListOptions) (*unstructured.UnstructuredList, error) {
 				asked = append(asked, options.Continue)
@@ -242,7 +245,7 @@ func TestTier3_StartsOverOnceWhenThePageExpires(t *testing.T) {
 			}}
 			stores, ok := c.handler.infraDetectionStores(nil, c.handler.loadDiscoveryConfig(), nil)
 
-			assert.Equal(t, []string{"", "page 2", "", "page 2"}, asked)
+			assert.Equal(t, []string{"", secondPage, "", secondPage}, asked)
 			assert.Equal(t, tc.found, ok)
 			if tc.found {
 				assert.Len(t, stores[infra.CRDDefinitionsStoreKey].List(), 1)
