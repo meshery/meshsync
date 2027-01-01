@@ -23,6 +23,8 @@ type RegisterInformer struct {
 	clusterID        string
 	outputFiltration internalconfig.OutputFiltrationContainer
 	snapshot         *Snapshot // nil unless this is a one-shot run
+	stopChan         chan struct{}
+	urlRetries       serviceURLRetries
 }
 
 func newRegisterInformerStep(
@@ -46,6 +48,13 @@ func newRegisterInformerStep(
 // TODO: Find a way to respond when an informer has stopped for some reason unknown
 // Exec - step interface
 func (ri *RegisterInformer) Exec(request *Request) *Result {
+	if ri == nil {
+		return &Result{
+			Error: ErrNilInformerFactory(),
+			Data:  nil,
+		}
+	}
+
 	gvr, _ := schema.ParseResourceArg(ri.config.Name)
 	if gvr == nil {
 		return &Result{
@@ -127,7 +136,7 @@ func newStartInformersStep(stopChan chan struct{}, log logger.Handler, informer 
 // A one-shot run waits for the event handlers too, on the snapshot's deadline
 // instead of this step's timeout.
 func (si *StartInformers) Exec(request *Request) *Result {
-	if si.informer == nil {
+	if si == nil || si.informer == nil {
 		return &Result{
 			Error: ErrNilInformerFactory(),
 			Data:  nil,
@@ -154,6 +163,9 @@ func (si *StartInformers) Exec(request *Request) *Result {
 }
 
 func (si *StartInformers) waitForCaches() {
+	if si == nil || si.informer == nil {
+		return
+	}
 	ctx, cancel := context.WithTimeout(wait.ContextForChannel(si.stopChan), si.timeout)
 	defer cancel()
 

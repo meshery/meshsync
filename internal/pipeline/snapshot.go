@@ -17,15 +17,16 @@ import (
 	"k8s.io/client-go/tools/cache"
 )
 
-// ResourceLookup returns the names of the resources the API server serves for
-// gv. A group version it does not serve is an empty set, not an error.
-type ResourceLookup func(ctx context.Context, gv schema.GroupVersion) (map[string]bool, error)
+// ResourceLookup returns the resources the API server serves for gv, as a map
+// from resource name to kind. A group version it does not serve is an empty map,
+// not an error.
+type ResourceLookup func(ctx context.Context, gv schema.GroupVersion) (map[string]string, error)
 
 // NewResourceLookup returns a ResourceLookup backed by the API server's
 // discovery endpoints. It uses the REST client directly because client-go's
 // DiscoveryClient does not accept a context, so it could outlast the deadline.
 func NewResourceLookup(client rest.Interface) ResourceLookup {
-	return func(ctx context.Context, gv schema.GroupVersion) (map[string]bool, error) {
+	return func(ctx context.Context, gv schema.GroupVersion) (map[string]string, error) {
 		path := []string{"/apis", gv.Group, gv.Version}
 		if gv.Group == "" {
 			path = []string{"/api", gv.Version}
@@ -38,9 +39,9 @@ func NewResourceLookup(client rest.Interface) ResourceLookup {
 		if err != nil {
 			return nil, err
 		}
-		served := make(map[string]bool, len(list.APIResources))
+		served := make(map[string]string, len(list.APIResources))
 		for _, resource := range list.APIResources {
-			served[resource.Name] = true
+			served[resource.Name] = resource.Kind
 		}
 		return served, nil
 	}
@@ -87,7 +88,7 @@ type SnapshotResult struct {
 }
 
 type groupLookup struct {
-	served map[string]bool
+	served map[string]string
 	err    error
 }
 
@@ -191,7 +192,7 @@ func (s *Snapshot) admitLocked(cfg internalconfig.PipelineConfig) bool {
 		entry.failed = true
 		return false
 	}
-	if !group.served[gvr.Resource] {
+	if _, ok := group.served[gvr.Resource]; !ok {
 		entry.unavailable = true
 		return false
 	}

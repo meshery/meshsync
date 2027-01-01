@@ -54,8 +54,14 @@ func (h *Handler) prepareRunEmit() discovery.EmitFunc {
 	h.lifecycleMu.Unlock()
 
 	var nextQueue *output.QueuingWriter
+	var deactivateDepth func()
 	nextEmit := baseEmit
 	if baseEmit != nil && !disableQueue {
+		if queueCfg.Metrics == nil {
+			base := h.ensureQueueMetrics()
+			base.SetDepth(0)
+			queueCfg.Metrics, deactivateDepth = base.ScopedQueueMetrics()
+		}
 		nextQueue = output.NewQueuingWriter(
 			&emitFuncWriter{emit: baseEmit, clusterID: clusterID},
 			h.Log,
@@ -66,10 +72,15 @@ func (h *Handler) prepareRunEmit() discovery.EmitFunc {
 
 	h.lifecycleMu.Lock()
 	prev := h.currentQueue
+	prevDeactivate := h.currentQueueDeactivate
 	h.currentQueue = nextQueue
+	h.currentQueueDeactivate = deactivateDepth
 	h.currentEmit = nextEmit
 	h.lifecycleMu.Unlock()
 
+	if prevDeactivate != nil {
+		prevDeactivate()
+	}
 	if prev != nil {
 		prev.Shutdown(true)
 	}
@@ -161,6 +172,8 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	}
 
 	h.setStores(data)
+	h.setLastDiscoveryError("")
+	h.sendInventories(pipelineCh, data)
 	if discoveryCfg := h.loadDiscoveryConfig(); discoveryCfg != nil {
 		h.runInfraDetectionAndTier3(discoveryCfg, data)
 		h.waitForSnapshotTier3()
@@ -173,6 +186,7 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 // failDiscovery logs an error that ended a discovery run and reports it to the
 // one-shot run, if there is one.
 func (h *Handler) failDiscovery(err error) {
+	h.setLastDiscoveryError(discoveryErrPipelineFailed)
 	h.logError(err)
 	h.Snapshot.Fail(err)
 }

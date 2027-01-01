@@ -4,7 +4,12 @@ import (
 	"testing"
 
 	"github.com/meshery/meshkit/broker"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	v1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 // A Service in an IPv6 (or dual-stack, IPv6-primary) cluster has an IPv6
@@ -43,4 +48,23 @@ func TestParseListServiceIPv6ClusterIPURL(t *testing.T) {
 	if len(urls) != 1 || urls[0] != want {
 		t.Fatalf("capabilities.urls = %q, want [%q]", urls, want)
 	}
+}
+
+func TestExternalURLsMissing(t *testing.T) {
+	service := func(apiVersion, ip string) *unstructured.Unstructured {
+		obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(&v1.Service{
+			TypeMeta: metav1.TypeMeta{APIVersion: apiVersion, Kind: "Service"},
+			Spec:     v1.ServiceSpec{Ports: []v1.ServicePort{{Port: 80}, {Port: 53, Protocol: v1.ProtocolUDP}}},
+			Status:   v1.ServiceStatus{LoadBalancer: v1.LoadBalancerStatus{Ingress: []v1.LoadBalancerIngress{{IP: ip}}}},
+		})
+		require.NoError(t, err)
+		return &unstructured.Unstructured{Object: obj}
+	}
+	const external = "http://203.0.113.10:80"
+
+	assert.True(t, ExternalURLsMissing(service("v1", "203.0.113.10"), nil))
+	assert.False(t, ExternalURLsMissing(service("v1", "203.0.113.10"), []string{external}), "only TCP ports count")
+	assert.False(t, ExternalURLsMissing(service("v1", ""), nil), "no address yet")
+	assert.False(t, ExternalURLsMissing(service("serving.knative.dev/v1", "203.0.113.10"), nil), "not a core Service")
+	assert.False(t, ExternalURLsMissing(nil, nil))
 }

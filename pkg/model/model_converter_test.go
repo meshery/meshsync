@@ -30,6 +30,9 @@ const (
 	k8sKeyManager     = "manager"
 	k8sKeyOperation   = "operation"
 	k8sKeyApp         = "app"
+	testKeyReason     = "reason"
+	testKeyCount      = "count"
+	testPodKind       = "Pod"
 
 	testDefaultNamespace     = "default"
 	testConfigMapKind        = "ConfigMap"
@@ -120,16 +123,20 @@ func TestParseList_LabelAndAnnotationValuesUnescaped(t *testing.T) {
 	}
 
 	labels := map[string]string{}
-	for _, l := range result.KubernetesResourceMeta.Labels {
-		labels[l.Key] = l.Value
+	if result.KubernetesResourceMeta.Labels != nil {
+		for _, l := range *result.KubernetesResourceMeta.Labels {
+			labels[l.Key] = l.Value
+		}
 	}
 	if labels[k8sKeyApp] != testAppLabel {
 		t.Errorf("label app: got %q, want %q", labels[k8sKeyApp], testAppLabel)
 	}
 
 	annotations := map[string]string{}
-	for _, a := range result.KubernetesResourceMeta.Annotations {
-		annotations[a.Key] = a.Value
+	if result.KubernetesResourceMeta.Annotations != nil {
+		for _, a := range *result.KubernetesResourceMeta.Annotations {
+			annotations[a.Key] = a.Value
+		}
 	}
 	want := map[string]string{
 		lastAppliedKey: lastApplied,
@@ -269,8 +276,10 @@ func newSecretWithLastApplied(annotation string) unstructured.Unstructured {
 
 func annotationValues(result KubernetesResource) map[string]string {
 	values := map[string]string{}
-	for _, a := range result.KubernetesResourceMeta.Annotations {
-		values[a.Key] = a.Value
+	if result.KubernetesResourceMeta.Annotations != nil {
+		for _, a := range *result.KubernetesResourceMeta.Annotations {
+			values[a.Key] = a.Value
+		}
 	}
 	return values
 }
@@ -485,7 +494,7 @@ func TestParseList_NullOrMissingMetadataDoesNotPanic(t *testing.T) {
 func TestParseList_NonNullSpecAndStatusStillPopulated(t *testing.T) {
 	obj := newUnstructured(map[string]interface{}{
 		k8sKeyAPIVersion: "v1",
-		k8sKeyKind:       "Pod",
+		k8sKeyKind:       testPodKind,
 		k8sKeyMetadata: map[string]interface{}{
 			k8sKeyName:      "p",
 			k8sKeyNamespace: testDefaultNamespace,
@@ -613,8 +622,15 @@ func assertResourceIDs(t *testing.T, res KubernetesResource, wantID string) {
 	if res.Spec.ID != wantID || res.Status.ID != wantID {
 		t.Fatalf("got spec/status IDs (%q, %q), want %q", res.Spec.ID, res.Status.ID, wantID)
 	}
-	labelUID := assertSingleKeyValueID(t, "label", res.KubernetesResourceMeta.Labels, wantID)
-	annotationUID := assertSingleKeyValueID(t, "annotation", res.KubernetesResourceMeta.Annotations, wantID)
+	var labelSlice, annotationSlice []*KubernetesKeyValue
+	if res.KubernetesResourceMeta.Labels != nil {
+		labelSlice = *res.KubernetesResourceMeta.Labels
+	}
+	if res.KubernetesResourceMeta.Annotations != nil {
+		annotationSlice = *res.KubernetesResourceMeta.Annotations
+	}
+	labelUID := assertSingleKeyValueID(t, "label", labelSlice, wantID)
+	annotationUID := assertSingleKeyValueID(t, "annotation", annotationSlice, wantID)
 	if labelUID == annotationUID {
 		t.Fatal("label and annotation UniqueID must differ")
 	}
@@ -695,13 +711,13 @@ func TestParseList_KeyValueUniqueIDStableAcrossValueChange(t *testing.T) {
 	if before.ID != after.ID {
 		t.Fatalf("resource ID changed across value update: %q vs %q", before.ID, after.ID)
 	}
-	if before.KubernetesResourceMeta.Labels[0].UniqueID != after.KubernetesResourceMeta.Labels[0].UniqueID {
+	if (*before.KubernetesResourceMeta.Labels)[0].UniqueID != (*after.KubernetesResourceMeta.Labels)[0].UniqueID {
 		t.Fatalf("label UniqueID changed across value update: %q vs %q",
-			before.KubernetesResourceMeta.Labels[0].UniqueID, after.KubernetesResourceMeta.Labels[0].UniqueID)
+			(*before.KubernetesResourceMeta.Labels)[0].UniqueID, (*after.KubernetesResourceMeta.Labels)[0].UniqueID)
 	}
-	if before.KubernetesResourceMeta.Annotations[0].UniqueID != after.KubernetesResourceMeta.Annotations[0].UniqueID {
+	if (*before.KubernetesResourceMeta.Annotations)[0].UniqueID != (*after.KubernetesResourceMeta.Annotations)[0].UniqueID {
 		t.Fatalf("annotation UniqueID changed across value update: %q vs %q",
-			before.KubernetesResourceMeta.Annotations[0].UniqueID, after.KubernetesResourceMeta.Annotations[0].UniqueID)
+			(*before.KubernetesResourceMeta.Annotations)[0].UniqueID, (*after.KubernetesResourceMeta.Annotations)[0].UniqueID)
 	}
 
 	beforeJSON, err := json.Marshal(before)
@@ -823,15 +839,68 @@ func TestParseList_PreservesMetadataLifecycleFields(t *testing.T) {
 	}
 }
 
+func TestParseList_OwnerReferences(t *testing.T) {
+	const (
+		ownerReferencesKey = "ownerReferences"
+		noOwner            = `"ownerReferences":""`
+		notKnown           = `"ownerReferences":null`
+	)
+	owners := func(s string) *string { return &s }
+	tests := []struct {
+		name     string
+		metadata map[string]interface{}
+		want     *string // nil tells Meshery that ownership is not known
+		wantJSON string
+	}{
+		{"absent", map[string]interface{}{}, owners(""), noOwner},
+		{"null", map[string]interface{}{ownerReferencesKey: nil}, owners(""), noOwner},
+		{"empty list", map[string]interface{}{ownerReferencesKey: []interface{}{}}, owners(""), noOwner},
+		{"malformed string", map[string]interface{}{ownerReferencesKey: "rs"}, nil, notKnown},
+		{"malformed map", map[string]interface{}{ownerReferencesKey: map[string]interface{}{"uid": "rs-uid"}}, nil, notKnown},
+		{
+			"owned",
+			map[string]interface{}{ownerReferencesKey: []interface{}{
+				map[string]interface{}{k8sKeyKind: "ReplicaSet", "uid": "rs-uid", "controller": true},
+			}},
+			owners(`[{"controller":true,"kind":"ReplicaSet","uid":"rs-uid"}]`),
+			`"ownerReferences":"[{\"controller\":true,\"kind\":\"ReplicaSet\",\"uid\":\"rs-uid\"}]"`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.metadata[k8sKeyName] = "w"
+			got := ParseList(unstructured.Unstructured{Object: map[string]interface{}{
+				k8sKeyAPIVersion: testWidgetAPIVersion,
+				k8sKeyKind:       testWidgetKind,
+				k8sKeyMetadata:   tt.metadata,
+			}}, broker.Add, "cluster-1")
+
+			gotOwners := got.KubernetesResourceMeta.OwnerReferences
+			switch {
+			case (gotOwners == nil) != (tt.want == nil):
+				t.Errorf("OwnerReferences is nil = %t, want %t", gotOwners == nil, tt.want == nil)
+			case gotOwners != nil && *gotOwners != *tt.want:
+				t.Errorf("OwnerReferences = %q, want %q", *gotOwners, *tt.want)
+			}
+			wire, err := json.Marshal(got)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(wire), tt.wantJSON) {
+				t.Errorf("message does not contain %s: %s", tt.wantJSON, wire)
+			}
+		})
+	}
+}
+
 func TestParseList_PreservesNullAndTypedOpaqueFields(t *testing.T) {
 	nullObj := unstructured.Unstructured{
 		Object: map[string]interface{}{
 			k8sKeyAPIVersion: testWidgetAPIVersion,
 			k8sKeyKind:       testWidgetKind,
 			k8sKeyMetadata: map[string]interface{}{
-				k8sKeyName:        "w-null",
-				"finalizers":      nil,
-				"ownerReferences": nil,
+				k8sKeyName:   "w-null",
+				"finalizers": nil,
 			},
 			k8sKeyData:       nil,
 			k8sKeyBinaryData: nil,
@@ -843,9 +912,6 @@ func TestParseList_PreservesNullAndTypedOpaqueFields(t *testing.T) {
 	gotNull := ParseList(nullObj, broker.Update, "cluster-1")
 	if gotNull.KubernetesResourceMeta.Finalizers != wantJSONNull {
 		t.Errorf("Finalizers = %q, want %q", gotNull.KubernetesResourceMeta.Finalizers, wantJSONNull)
-	}
-	if gotNull.KubernetesResourceMeta.OwnerReferences != wantJSONNull {
-		t.Errorf("OwnerReferences = %q, want %q", gotNull.KubernetesResourceMeta.OwnerReferences, wantJSONNull)
 	}
 	for field, val := range map[string]string{
 		k8sKeyData:       gotNull.Data,
@@ -873,4 +939,285 @@ func TestParseList_PreservesNullAndTypedOpaqueFields(t *testing.T) {
 	if gotTyped.Type != "7" {
 		t.Errorf("Type = %q, want %q", gotTyped.Type, "7")
 	}
+}
+
+func assertEventSpec(t *testing.T, result KubernetesResource, wantReason, wantMsgKey, wantMsg, wantType, wantRefKey string) {
+	t.Helper()
+	if result.Spec == nil || result.Spec.Attribute == "" {
+		t.Fatalf("expected Spec.Attribute to be populated for Event")
+	}
+	if result.Spec.ID != result.ID {
+		t.Errorf("Spec.ID = %q, want %q", result.Spec.ID, result.ID)
+	}
+	var specMap map[string]interface{}
+	if err := json.Unmarshal([]byte(result.Spec.Attribute), &specMap); err != nil {
+		t.Fatalf("unmarshal Spec.Attribute: %v", err)
+	}
+	if specMap["reason"] != wantReason {
+		t.Errorf("reason = %v, want %q", specMap["reason"], wantReason)
+	}
+	if specMap[wantMsgKey] != wantMsg {
+		t.Errorf("%s = %v, want %q", wantMsgKey, specMap[wantMsgKey], wantMsg)
+	}
+	if specMap[k8sKeyType] != wantType {
+		t.Errorf("type = %v, want %q", specMap[k8sKeyType], wantType)
+	}
+	if _, ok := specMap[wantRefKey].(map[string]interface{}); !ok {
+		t.Errorf("expected %s object in Spec.Attribute, got %T", wantRefKey, specMap[wantRefKey])
+	}
+}
+
+func assertEventStatus(t *testing.T, result KubernetesResource, wantCount float64) {
+	t.Helper()
+	if result.Status == nil || result.Status.Attribute == "" {
+		t.Fatalf("expected Status.Attribute to carry Event count")
+	}
+	if result.Status.ID != result.ID {
+		t.Errorf("Status.ID = %q, want %q", result.Status.ID, result.ID)
+	}
+	var statusMap map[string]interface{}
+	if err := json.Unmarshal([]byte(result.Status.Attribute), &statusMap); err != nil {
+		t.Fatalf("unmarshal Status.Attribute: %v", err)
+	}
+	if statusMap["count"] != wantCount {
+		t.Errorf("Status count = %v, want %v", statusMap["count"], wantCount)
+	}
+}
+
+func TestParseList_PreservesEventsV1Fields(t *testing.T) {
+	const (
+		testEventReason = "Scheduled"
+		testEventNote   = "Successfully assigned default/web-0 to node-a"
+		testEventType   = "Normal"
+		testPodKind     = "Pod"
+	)
+
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "events.k8s.io/v1",
+		k8sKeyKind:       eventKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "web-0.17a",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		testKeyReason:         testEventReason,
+		"note":                testEventNote,
+		k8sKeyType:            testEventType,
+		"action":              "Binding",
+		"reportingController": "default-scheduler",
+		"regarding": map[string]interface{}{
+			k8sKeyKind:      testPodKind,
+			k8sKeyName:      "web-0",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		"series": map[string]interface{}{
+			testKeyCount:       int64(3),
+			"lastObservedTime": "2026-12-24T10:00:00Z",
+		},
+	})
+
+	result := ParseList(obj, broker.Add, "cluster-1")
+	assertEventSpec(t, result, testEventReason, "note", testEventNote, testEventType, "regarding")
+	assertEventStatus(t, result, 3)
+}
+
+func TestParseList_PreservesCoreV1EventFields(t *testing.T) {
+	const (
+		testEventReason = "BackOff"
+		testEventMsg    = "Back-off restarting failed container"
+		testEventType   = "Warning"
+		testPodKind     = "Pod"
+	)
+
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       eventKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "web-0.17b",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		testKeyReason: testEventReason,
+		"message":     testEventMsg,
+		k8sKeyType:    testEventType,
+		"involvedObject": map[string]interface{}{
+			k8sKeyKind:      testPodKind,
+			k8sKeyName:      "web-0",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		testKeyCount: int64(5),
+	})
+
+	result := ParseList(obj, broker.Add, "cluster-1")
+	assertEventSpec(t, result, testEventReason, "message", testEventMsg, testEventType, "involvedObject")
+	assertEventStatus(t, result, 5)
+}
+
+func TestParseList_MinimalEventLeavesNilSpecAndStatus(t *testing.T) {
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "events.k8s.io/v1",
+		k8sKeyKind:       eventKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "empty-event",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+	})
+
+	result := ParseList(obj, broker.Add, "cluster-1")
+	if result.Spec != nil {
+		t.Errorf("expected nil Spec for minimal Event, got %+v", result.Spec)
+	}
+	if result.Status != nil {
+		t.Errorf("expected nil Status for minimal Event, got %+v", result.Status)
+	}
+}
+
+func TestParseList_CustomEventCRDNotTreatedAsK8sEvent(t *testing.T) {
+	const testCustomEventType = "release"
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: testWidgetAPIVersion,
+		k8sKeyKind:       eventKind,
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "custom-release-event",
+			k8sKeyNamespace: testDefaultNamespace,
+		},
+		k8sKeyType:    testCustomEventType,
+		testKeyReason: "promoted",
+		testKeyCount:  int64(2),
+	})
+
+	result := ParseList(obj, broker.Add, "cluster-1")
+	if result.Spec != nil {
+		t.Errorf("expected nil Spec for custom CRD named Event, got %+v", result.Spec)
+	}
+	if result.Status != nil {
+		t.Errorf("expected nil Status for custom CRD named Event, got %+v", result.Status)
+	}
+	if result.Type != testCustomEventType {
+		t.Errorf("Type = %q, want %q", result.Type, testCustomEventType)
+	}
+}
+
+func TestParseList_ClusterRolePreservesRulesAndAggregationRule(t *testing.T) {
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "rbac.authorization.k8s.io/v1",
+		k8sKeyKind:       "ClusterRole",
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName: "view-pods",
+		},
+		"rules": []interface{}{
+			map[string]interface{}{
+				"apiGroups": []interface{}{""},
+				"resources": []interface{}{"pods"},
+				"verbs":     []interface{}{"get", "list"},
+			},
+		},
+		"aggregationRule": map[string]interface{}{
+			"clusterRoleSelectors": []interface{}{
+				map[string]interface{}{"matchLabels": map[string]interface{}{"rbac": "view"}},
+			},
+		},
+	})
+
+	got := unmarshalAdditionalFields(t, ParseList(obj, broker.Add, "cluster-1"))
+	if _, ok := got["rules"]; !ok {
+		t.Errorf("expected rules in AdditionalFields, got %v", got)
+	}
+	if _, ok := got["aggregationRule"]; !ok {
+		t.Errorf("expected aggregationRule in AdditionalFields, got %v", got)
+	}
+}
+
+func TestParseList_ClusterRoleBindingPreservesRoleRefAndSubjects(t *testing.T) {
+	obj := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "rbac.authorization.k8s.io/v1",
+		k8sKeyKind:       "ClusterRoleBinding",
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName: "bind-view",
+		},
+		"roleRef": map[string]interface{}{
+			"apiGroup": "rbac.authorization.k8s.io",
+			"kind":     "ClusterRole",
+			"name":     "view-pods",
+		},
+		"subjects": []interface{}{
+			map[string]interface{}{
+				"kind":      "ServiceAccount",
+				"name":      "meshsync",
+				"namespace": "meshery",
+			},
+		},
+	})
+
+	got := unmarshalAdditionalFields(t, ParseList(obj, broker.Add, "cluster-1"))
+	if _, ok := got["roleRef"]; !ok {
+		t.Errorf("expected roleRef in AdditionalFields, got %v", got)
+	}
+	if _, ok := got["subjects"]; !ok {
+		t.Errorf("expected subjects in AdditionalFields, got %v", got)
+	}
+}
+
+func TestParseList_StorageClassAndServiceAccountPreserveTopLevelFields(t *testing.T) {
+	sc := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "storage.k8s.io/v1",
+		k8sKeyKind:       "StorageClass",
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName: "fast",
+		},
+		"provisioner":       "kubernetes.io/no-provisioner",
+		"reclaimPolicy":     "Delete",
+		"volumeBindingMode": "WaitForFirstConsumer",
+	})
+	scGot := unmarshalAdditionalFields(t, ParseList(sc, broker.Add, "cluster-1"))
+	if scGot["provisioner"] != "kubernetes.io/no-provisioner" || scGot["reclaimPolicy"] != "Delete" {
+		t.Errorf("unexpected StorageClass AdditionalFields: %v", scGot)
+	}
+
+	sa := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       "ServiceAccount",
+		k8sKeyMetadata: map[string]interface{}{
+			k8sKeyName:      "meshsync",
+			k8sKeyNamespace: "meshery",
+		},
+		"automountServiceAccountToken": false,
+	})
+	saGot := unmarshalAdditionalFields(t, ParseList(sa, broker.Add, "cluster-1"))
+	if val, ok := saGot["automountServiceAccountToken"]; !ok || val != false {
+		t.Errorf("expected automountServiceAccountToken=false, got %v", saGot)
+	}
+}
+
+func TestParseList_StandardResourcesLeaveAdditionalFieldsEmpty(t *testing.T) {
+	cm := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       testConfigMapKind,
+		k8sKeyMetadata:   map[string]interface{}{k8sKeyName: "cm", k8sKeyNamespace: testDefaultNamespace},
+		k8sKeyData:       map[string]interface{}{"k": "v"},
+	})
+	if got := ParseList(cm, broker.Add, "cluster-1").AdditionalFields; got != "" {
+		t.Errorf("expected empty AdditionalFields for ConfigMap, got %q", got)
+	}
+
+	ev := newUnstructured(map[string]interface{}{
+		k8sKeyAPIVersion: "v1",
+		k8sKeyKind:       eventKind,
+		k8sKeyMetadata:   map[string]interface{}{k8sKeyName: "ev", k8sKeyNamespace: testDefaultNamespace},
+		testKeyReason:    "Started",
+		testKeyCount:     int64(1),
+	})
+	if got := ParseList(ev, broker.Add, "cluster-1").AdditionalFields; got != "" {
+		t.Errorf("expected empty AdditionalFields for Event, got %q", got)
+	}
+}
+
+func unmarshalAdditionalFields(t *testing.T, res KubernetesResource) map[string]interface{} {
+	t.Helper()
+	if res.AdditionalFields == "" {
+		t.Fatalf("expected AdditionalFields to be populated for %s", res.Kind)
+	}
+	var got map[string]interface{}
+	if err := json.Unmarshal([]byte(res.AdditionalFields), &got); err != nil {
+		t.Fatalf("unmarshal AdditionalFields: %v", err)
+	}
+	return got
 }
