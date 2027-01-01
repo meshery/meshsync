@@ -71,21 +71,22 @@ type Handler struct {
 	watchList *internalconfig.MeshsyncConfig
 
 	// Debounce and discovery lifecycle fields
-	DebounceDuration   time.Duration
-	InformerUpdater    func() error
-	DiscoveryStarter   func(pipelineCh chan struct{})
-	QueueConfig        output.QueueConfig
-	DisableQueue       bool
-	queueMetrics       *output.AtomicQueueMetrics
-	lifecycleMu        sync.Mutex
-	currentPipelineCh  chan struct{}
-	currentQueue       *output.QueuingWriter
-	currentEmit        discovery.EmitFunc
-	discoveryWg        sync.WaitGroup
-	stopped            bool
-	statusMu           sync.Mutex
-	lastResyncAt       time.Time
-	lastDiscoveryError string
+	DebounceDuration       time.Duration
+	InformerUpdater        func() error
+	DiscoveryStarter       func(pipelineCh chan struct{})
+	QueueConfig            output.QueueConfig
+	DisableQueue           bool
+	queueMetrics           *output.AtomicQueueMetrics
+	lifecycleMu            sync.Mutex
+	currentPipelineCh      chan struct{}
+	currentQueue           *output.QueuingWriter
+	currentQueueDeactivate func()
+	currentEmit            discovery.EmitFunc
+	discoveryWg            sync.WaitGroup
+	stopped                bool
+	statusMu               sync.Mutex
+	lastResyncAt           time.Time
+	lastDiscoveryError     string
 
 	// Snapshot makes Run a one-shot run that returns once discovery has loaded
 	// and written everything; nil means continuous discovery.

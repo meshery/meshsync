@@ -8,6 +8,7 @@ import (
 
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/infra"
+	"github.com/meshery/meshsync/internal/output"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/tools/cache"
@@ -137,4 +138,35 @@ func TestHandlerStatusSnapshot_ConcurrentRestartRace(t *testing.T) {
 	h.discoveryWg.Wait()
 	close(done)
 	wg.Wait()
+}
+
+type bareCustomQueueMetrics struct{}
+
+func (bareCustomQueueMetrics) SetDepth(int)                      {}
+func (bareCustomQueueMetrics) IncAdds()                          {}
+func (bareCustomQueueMetrics) ObserveLatency(time.Duration)      {}
+func (bareCustomQueueMetrics) ObserveWorkDuration(time.Duration) {}
+func (bareCustomQueueMetrics) IncRetries()                       {}
+func (bareCustomQueueMetrics) IncDrops(string)                   {}
+
+func TestHandlerQueueMetricsSnapshot_CustomAndUnavailable(t *testing.T) {
+	var nilHandler *Handler
+	_, ok := nilHandler.QueueMetricsSnapshot()
+	assert.False(t, ok)
+
+	h, _ := newTier3TestHandler(t)
+	_, ok = h.QueueMetricsSnapshot()
+	assert.False(t, ok, "should not allocate or report zeros before a queue starts")
+
+	h.QueueConfig.Metrics = bareCustomQueueMetrics{}
+	_, ok = h.QueueMetricsSnapshot()
+	assert.False(t, ok, "custom recorder without Snapshot() must report unavailable")
+	assert.Nil(t, h.queueMetrics, "reading snapshot must not allocate a built-in recorder")
+
+	custom := output.NewAtomicQueueMetrics()
+	custom.IncAdds()
+	h.QueueConfig.Metrics = custom
+	snap, ok := h.QueueMetricsSnapshot()
+	assert.True(t, ok)
+	assert.Equal(t, int64(1), snap.AddsTotal)
 }

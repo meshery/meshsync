@@ -115,6 +115,34 @@ func (m *AtomicQueueMetrics) Snapshot() QueueMetricsSnapshot {
 	}
 }
 
+// ScopedQueueMetrics returns a QueueMetrics view that forwards cumulative
+// counters and observations to m while scoping SetDepth updates to the returned
+// handle. Calling deactivate stops further SetDepth writes from this handle so
+// a retired queue whose drain timed out cannot overwrite a replacement queue's
+// depth gauge.
+func (m *AtomicQueueMetrics) ScopedQueueMetrics() (QueueMetrics, func()) {
+	s := &scopedDepthMetrics{base: m}
+	s.active.Store(true)
+	return s, func() { s.active.Store(false) }
+}
+
+type scopedDepthMetrics struct {
+	base   *AtomicQueueMetrics
+	active atomic.Bool
+}
+
+func (s *scopedDepthMetrics) SetDepth(depth int) {
+	if s.active.Load() {
+		s.base.SetDepth(depth)
+	}
+}
+
+func (s *scopedDepthMetrics) IncAdds()                            { s.base.IncAdds() }
+func (s *scopedDepthMetrics) ObserveLatency(d time.Duration)      { s.base.ObserveLatency(d) }
+func (s *scopedDepthMetrics) ObserveWorkDuration(d time.Duration) { s.base.ObserveWorkDuration(d) }
+func (s *scopedDepthMetrics) IncRetries()                         { s.base.IncRetries() }
+func (s *scopedDepthMetrics) IncDrops(reason string)              { s.base.IncDrops(reason) }
+
 // QueueMetrics receives operational signals from QueuingWriter without coupling
 // MeshSync's output layer to a specific metrics backend (such as Prometheus).
 // A future /metrics server can supply a concrete implementation while tests and

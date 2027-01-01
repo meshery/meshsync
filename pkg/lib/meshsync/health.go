@@ -111,7 +111,7 @@ type healthServer struct {
 	// check is optional; nil means "ready as soon as markReady is called".
 	check     atomic.Pointer[func() bool]
 	statusFn  atomic.Pointer[func() StatusSnapshot]
-	metricsFn atomic.Pointer[func() QueueMetricsSnapshot]
+	metricsFn atomic.Pointer[func() (QueueMetricsSnapshot, bool)]
 }
 
 func newHealthServer() *healthServer {
@@ -128,9 +128,10 @@ func (h *healthServer) setStatusProvider(fn func() StatusSnapshot) {
 	}
 }
 
-// setMetricsProvider registers the callback used by GET /metrics. Passing nil
-// clears any previously registered provider.
-func (h *healthServer) setMetricsProvider(fn func() QueueMetricsSnapshot) {
+// setMetricsProvider registers the callback used by GET /metrics. Returning
+// ok=false omits the queue metric series instead of publishing zeros. Passing
+// nil clears any previously registered provider.
+func (h *healthServer) setMetricsProvider(fn func() (QueueMetricsSnapshot, bool)) {
 	if fn != nil {
 		h.metricsFn.Store(&fn)
 	} else {
@@ -220,7 +221,9 @@ func (h *healthServer) formatPrometheusMetrics() string {
 	}
 
 	if fn := h.metricsFn.Load(); fn != nil {
-		writeQueueMetrics(&b, (*fn)())
+		if snap, ok := (*fn)(); ok {
+			writeQueueMetrics(&b, snap)
+		}
 	}
 	return b.String()
 }
@@ -230,12 +233,15 @@ func writeQueueMetrics(b *strings.Builder, m QueueMetricsSnapshot) {
 	writeCounter(b, "meshsync_queue_adds_total", "Total number of items added to MeshSync's output workqueue.", m.AddsTotal)
 	writeCounter(b, "meshsync_queue_retries_total", "Total number of item retries in MeshSync's output workqueue.", m.RetriesTotal)
 
-	if len(m.DropsByReason) > 0 {
-		fmt.Fprintf(b, "# HELP meshsync_queue_drops_total Total number of items dropped by MeshSync's output queue.\n")
-		fmt.Fprintf(b, "# TYPE meshsync_queue_drops_total counter\n")
-		for _, reason := range slices.Sorted(maps.Keys(m.DropsByReason)) {
-			fmt.Fprintf(b, "meshsync_queue_drops_total{reason=\"%s\"} %d\n", escapePromLabel(reason), m.DropsByReason[reason])
-		}
+	drops := map[string]int64{
+		output.DropReasonQueueFull: 0,
+		output.DropReasonTooLarge:  0,
+	}
+	maps.Copy(drops, m.DropsByReason)
+	fmt.Fprintf(b, "# HELP meshsync_queue_drops_total Total number of items dropped by MeshSync's output queue.\n")
+	fmt.Fprintf(b, "# TYPE meshsync_queue_drops_total counter\n")
+	for _, reason := range slices.Sorted(maps.Keys(drops)) {
+		fmt.Fprintf(b, "meshsync_queue_drops_total{reason=\"%s\"} %d\n", escapePromLabel(reason), drops[reason])
 	}
 
 	fmt.Fprintf(b, "# HELP meshsync_queue_latency_seconds Time items spent waiting in MeshSync's output queue.\n")

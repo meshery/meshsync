@@ -54,10 +54,13 @@ func (h *Handler) prepareRunEmit() discovery.EmitFunc {
 	h.lifecycleMu.Unlock()
 
 	var nextQueue *output.QueuingWriter
+	var deactivateDepth func()
 	nextEmit := baseEmit
 	if baseEmit != nil && !disableQueue {
 		if queueCfg.Metrics == nil {
-			queueCfg.Metrics = h.ensureQueueMetrics()
+			base := h.ensureQueueMetrics()
+			base.SetDepth(0)
+			queueCfg.Metrics, deactivateDepth = base.ScopedQueueMetrics()
 		}
 		nextQueue = output.NewQueuingWriter(
 			&emitFuncWriter{emit: baseEmit, clusterID: clusterID},
@@ -69,10 +72,15 @@ func (h *Handler) prepareRunEmit() discovery.EmitFunc {
 
 	h.lifecycleMu.Lock()
 	prev := h.currentQueue
+	prevDeactivate := h.currentQueueDeactivate
 	h.currentQueue = nextQueue
+	h.currentQueueDeactivate = deactivateDepth
 	h.currentEmit = nextEmit
 	h.lifecycleMu.Unlock()
 
+	if prevDeactivate != nil {
+		prevDeactivate()
+	}
 	if prev != nil {
 		prev.Shutdown(true)
 	}

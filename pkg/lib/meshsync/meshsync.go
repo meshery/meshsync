@@ -272,7 +272,9 @@ func runWithPlatformRegistry(
 	if sp, ok := discoverer.(interface{ StatusSnapshot() StatusSnapshot }); ok {
 		health.setStatusProvider(sp.StatusSnapshot)
 	}
-	if mp, ok := discoverer.(interface{ QueueMetricsSnapshot() QueueMetricsSnapshot }); ok {
+	if mp, ok := discoverer.(interface {
+		QueueMetricsSnapshot() (QueueMetricsSnapshot, bool)
+	}); ok {
 		health.setMetricsProvider(mp.QueueMetricsSnapshot)
 	}
 

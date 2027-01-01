@@ -224,7 +224,7 @@ func TestHealthServerMetrics(t *testing.T) {
 			Tier3Delegated:   []string{"istio"},
 		}
 	})
-	h.setMetricsProvider(func() QueueMetricsSnapshot {
+	h.setMetricsProvider(func() (QueueMetricsSnapshot, bool) {
 		return QueueMetricsSnapshot{
 			Depth:               3,
 			AddsTotal:           12,
@@ -234,7 +234,7 @@ func TestHealthServerMetrics(t *testing.T) {
 			LatencySecondsSum:   0.25,
 			WorkDurationCount:   8,
 			WorkDurationSeconds: 1.5,
-		}
+		}, true
 	})
 
 	body := fetchMetrics(t, srv.URL)
@@ -246,8 +246,11 @@ func TestHealthServerMetrics(t *testing.T) {
 		"meshsync_queue_depth 3\n",
 		"meshsync_queue_adds_total 12\n",
 		"meshsync_queue_retries_total 2\n",
+		"# HELP meshsync_queue_drops_total ",
+		"# TYPE meshsync_queue_drops_total counter\n",
 		`meshsync_queue_drops_total{reason="a\"b\\c\nd"} 1` + "\n",
 		`meshsync_queue_drops_total{reason="queue_full"} 5` + "\n",
+		`meshsync_queue_drops_total{reason="too_large"} 0` + "\n",
 		"meshsync_queue_latency_seconds_sum 0.25\n",
 		"meshsync_queue_latency_seconds_count 10\n",
 		"meshsync_queue_work_duration_seconds_sum 1.5\n",
@@ -256,6 +259,31 @@ func TestHealthServerMetrics(t *testing.T) {
 		if !strings.Contains(body, want) {
 			t.Fatalf("missing %q in /metrics output:\n%s", want, body)
 		}
+	}
+
+	// Zero drops still emit HELP/TYPE and zero series for known drop reasons.
+	h.setMetricsProvider(func() (QueueMetricsSnapshot, bool) {
+		return QueueMetricsSnapshot{}, true
+	})
+	noDrops := fetchMetrics(t, srv.URL)
+	for _, want := range []string{
+		"# HELP meshsync_queue_drops_total ",
+		"# TYPE meshsync_queue_drops_total counter\n",
+		`meshsync_queue_drops_total{reason="queue_full"} 0` + "\n",
+		`meshsync_queue_drops_total{reason="too_large"} 0` + "\n",
+	} {
+		if !strings.Contains(noDrops, want) {
+			t.Fatalf("missing %q in no-drops /metrics output:\n%s", want, noDrops)
+		}
+	}
+
+	// Returning ok=false omits queue series entirely instead of reporting zeros.
+	h.setMetricsProvider(func() (QueueMetricsSnapshot, bool) {
+		return QueueMetricsSnapshot{}, false
+	})
+	unavailable := fetchMetrics(t, srv.URL)
+	if strings.Contains(unavailable, "meshsync_queue_depth") {
+		t.Fatalf("expected queue series to be omitted when ok=false, got:\n%s", unavailable)
 	}
 
 	connected.Store(false)

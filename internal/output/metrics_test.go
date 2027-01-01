@@ -62,3 +62,26 @@ func TestAtomicQueueMetrics_ConcurrentRace(t *testing.T) {
 	assert.Equal(t, int64(400), snap.LatencyCount)
 	assert.Equal(t, int64(400), snap.WorkDurationCount)
 }
+
+func TestAtomicQueueMetrics_ScopedDepthDeactivation(t *testing.T) {
+	base := NewAtomicQueueMetrics()
+	oldScope, deactivateOld := base.ScopedQueueMetrics()
+	oldScope.SetDepth(7)
+	oldScope.IncAdds()
+	assert.Equal(t, int64(7), base.Snapshot().Depth)
+
+	// Simulate resync replacement: deactivate old queue, reset depth, attach new queue.
+	deactivateOld()
+	base.SetDepth(0)
+	newScope, deactivateNew := base.ScopedQueueMetrics()
+	defer deactivateNew()
+	newScope.SetDepth(2)
+
+	// A late depth update from the retired queue must be ignored, while counters stay monotonic.
+	oldScope.SetDepth(99)
+	oldScope.IncAdds()
+
+	snap := base.Snapshot()
+	assert.Equal(t, int64(2), snap.Depth)
+	assert.Equal(t, int64(2), snap.AddsTotal)
+}
