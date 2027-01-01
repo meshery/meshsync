@@ -684,3 +684,14 @@ func TestGetEventHandlers_InvalidAndNilObjectsDoNotPanic(t *testing.T) {
 		assert.Equal(t, broker.Delete, writer.events[0])
 	})
 }
+
+func TestFilteredDeleteSignalsCleanupWithoutPublishing(t *testing.T) {
+	ri, writer := newTestRegisterInformer(t)
+	ri.config.Events = []string{string(broker.Add)}
+	pod := newUnstructuredPod("web", metav1.NamespaceDefault)
+	var cleaned []*unstructured.Unstructured
+	ri.onFilteredDelete = func(obj *unstructured.Unstructured) { cleaned = append(cleaned, obj) }
+	ri.GetEventHandlers().DeleteFunc(cache.DeletedFinalStateUnknown{Key: "default/web", Obj: pod})
+	require.Equal(t, []*unstructured.Unstructured{pod}, cleaned)
+	require.Empty(t, writer.written)
+}

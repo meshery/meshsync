@@ -172,7 +172,7 @@ func TestRunDrainsAndClearsCurrentQueueOnShutdown(t *testing.T) {
 		return nil
 	})
 	h.DiscoveryStarter = func(ch chan struct{}) {
-		emit := h.prepareRunEmit()
+		emit, _ := h.prepareRunEmit()
 		_ = emit(model.NewKubernetesDiscoveredResource(model.KubernetesResource{
 			ID:        "id-1",
 			Kind:      "Pod",

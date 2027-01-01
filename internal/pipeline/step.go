@@ -9,6 +9,7 @@ import (
 	"github.com/meshery/meshkit/logger"
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/dynamic/dynamicinformer"
@@ -16,6 +17,7 @@ import (
 )
 
 type RegisterInformer struct {
+	onFilteredDelete func(*unstructured.Unstructured)
 	log              logger.Handler
 	informer         dynamicinformer.DynamicSharedInformerFactory
 	config           internalconfig.PipelineConfig

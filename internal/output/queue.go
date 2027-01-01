@@ -12,6 +12,7 @@ import (
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
 	"github.com/nats-io/nats.go"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/util/workqueue"
 )
 
@@ -107,6 +108,11 @@ func queuedKeyFor(obj model.KubernetesResource) queuedKey {
 	return key
 }
 
+type capacityDrop struct {
+	seq uint64
+	uid string
+}
+
 type queuedEvent struct {
 	obj    model.KubernetesResource
 	evtype broker.EventType
@@ -161,8 +167,8 @@ type QueuingWriter struct {
 	// Too large drops per resource, cleared once it is sent. Guarded by mu.
 	bigDrops map[queuedKey]uint64
 
-	// Sequence of the last capacity-dropped Add for each key. Guarded by mu.
-	capacityDrops map[queuedKey]uint64
+	// Sequence and UID of the last capacity-dropped Add for each key. Guarded by mu.
+	capacityDrops map[queuedKey]capacityDrop
 
 	workersWg    sync.WaitGroup
 	shutdownOnce sync.Once
@@ -200,7 +206,7 @@ func newQueuingWriter(real Writer, log logger.Handler, cfg QueueConfig, startWor
 		queue:         q,
 		pending:       make(map[queuedKey]*keyState),
 		bigDrops:      make(map[queuedKey]uint64),
-		capacityDrops: make(map[queuedKey]uint64),
+		capacityDrops: make(map[queuedKey]capacityDrop),
 		stateChanged:  make(chan struct{}),
 	}
 
@@ -254,7 +260,7 @@ func (w *QueuingWriter) Write(
 		return ErrQueueClosed()
 	}
 
-	if err, dropped := w.enforceCapacityLocked(key, evtype); err != nil || dropped {
+	if err, dropped := w.enforceCapacityLocked(key, evtype, obj); err != nil || dropped {
 		w.mu.Unlock()
 		if dropped {
 			w.metrics.IncDrops(DropReasonQueueFull)
@@ -267,20 +273,32 @@ func (w *QueuingWriter) Write(
 	return nil
 }
 
+func (w *QueuingWriter) recordCapacityDropLocked(key queuedKey, evtype broker.EventType, obj model.KubernetesResource) {
+	// A relist can report a replacement object as an Update. Preserve
+	// recovery only for keys whose Add was already dropped.
+	var uid string
+	if obj.KubernetesResourceMeta != nil {
+		uid = obj.KubernetesResourceMeta.Uid
+	}
+	previous, marked := w.capacityDrops[key]
+	replaced := marked && uid != "" && uid != previous.uid
+	if evtype == broker.Add || (evtype == broker.Update && replaced) {
+		w.seq++
+		w.capacityDrops[key] = capacityDrop{seq: w.seq, uid: uid}
+	}
+}
+
 // enforceCapacityLocked checks the QueueSize bound while w.mu is held. It
 // returns (nil, true) when an Add/Update was dropped, (ErrQueueClosed, false)
 // if Shutdown occurred while a Delete was waiting, or (nil, false) when the
 // caller should proceed to enqueue.
-func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.EventType) (error, bool) {
+func (w *QueuingWriter) enforceCapacityLocked(key queuedKey, evtype broker.EventType, obj model.KubernetesResource) (error, bool) {
 	if _, exists := w.pending[key]; exists || len(w.pending) < w.cfg.QueueSize {
 		return nil, false
 	}
 
 	if evtype != broker.Delete {
-		if evtype == broker.Add {
-			w.seq++
-			w.capacityDrops[key] = w.seq
-		}
+		w.recordCapacityDropLocked(key, evtype, obj)
 		w.dropCount++
 		if w.dropCount == 1 || w.dropCount%defaultDropLogInterval == 0 {
 			w.logWarnf(
@@ -503,9 +521,23 @@ func (w *QueuingWriter) recordBigDrop(key queuedKey, evtype broker.EventType) {
 	}
 }
 
+// ForgetFilteredDelete retires a dropped Add without sending a Delete.
+// A stale tombstone must not erase the marker for a replacement object.
+func (w *QueuingWriter) ForgetFilteredDelete(obj *unstructured.Unstructured) {
+	if w == nil || obj == nil || obj.GetUID() == "" {
+		return
+	}
+	key := queuedKey{apiVersion: obj.GetAPIVersion(), kind: obj.GetKind(), namespace: obj.GetNamespace(), name: obj.GetName()}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.capacityDrops[key].uid == string(obj.GetUID()) {
+		delete(w.capacityDrops, key)
+	}
+}
+
 func (w *QueuingWriter) hasEarlierCapacityDropLocked(key queuedKey, seq uint64) bool {
 	droppedAt, ok := w.capacityDrops[key]
-	return ok && droppedAt < seq
+	return ok && droppedAt.seq < seq
 }
 
 func (w *QueuingWriter) clearDropMarkers(key queuedKey, sentSeq uint64) {

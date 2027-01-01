@@ -6,6 +6,7 @@ import (
 	"github.com/meshery/meshkit/logger"
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 )
 
@@ -15,7 +16,13 @@ var Name = internalconfig.PipelineNameKey
 type Option func(*options)
 
 type options struct {
-	snapshot *Snapshot
+	onFilteredDelete func(*unstructured.Unstructured)
+	snapshot         *Snapshot
+}
+
+// WithFilteredDelete reports skipped deletes for queue cleanup only.
+func WithFilteredDelete(fn func(*unstructured.Unstructured)) Option {
+	return func(o *options) { o.onFilteredDelete = fn }
 }
 
 // WithSnapshot makes the pipeline report to snapshot and wait on its deadline,
@@ -45,8 +52,8 @@ func New(
 	// on each resync, so stages/steps never retain shut-down informer factories
 	// or closed stop channels across runs, and Run executes entirely per-instance
 	// without shared global state.
-	gdstage := newRegisterStage(internalconfig.GlobalResourceKey, log, informer, plConfigs[internalconfig.GlobalResourceKey], emit, clusterID, outputFiltration, o.snapshot)
-	ldstage := newRegisterStage(internalconfig.LocalResourceKey, log, informer, plConfigs[internalconfig.LocalResourceKey], emit, clusterID, outputFiltration, o.snapshot)
+	gdstage := newRegisterStage(internalconfig.GlobalResourceKey, log, informer, plConfigs[internalconfig.GlobalResourceKey], emit, clusterID, outputFiltration, o)
+	ldstage := newRegisterStage(internalconfig.LocalResourceKey, log, informer, plConfigs[internalconfig.LocalResourceKey], emit, clusterID, outputFiltration, o)
 
 	strtInfmrs := &Stage{
 		Name:  "StartInformers",
@@ -76,7 +83,7 @@ func newRegisterStage(
 	emit discovery.EmitFunc,
 	clusterID string,
 	outputFiltration internalconfig.OutputFiltrationContainer,
-	snapshot *Snapshot,
+	opts options,
 ) *Stage {
 	stage := &Stage{
 		Name:  stageName,
@@ -87,7 +94,8 @@ func newRegisterStage(
 			continue
 		}
 		step := newRegisterInformerStep(log, informer, cfg, emit, clusterID, outputFiltration)
-		step.snapshot = snapshot
+		step.snapshot = opts.snapshot
+		step.onFilteredDelete = opts.onFilteredDelete
 		stage.AddStep(step)
 	}
 	return stage

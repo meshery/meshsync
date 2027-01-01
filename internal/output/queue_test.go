@@ -21,6 +21,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/util/workqueue"
 )
 
@@ -1418,4 +1419,45 @@ func TestQueuingWriter_ThrottlesTooLargeLogPerResource(t *testing.T) {
 	send("a", "small")
 	send("a", "big")
 	assert.Equal(t, 3, warnings("a"), "a successful send starts the count again")
+}
+
+func TestFilteredDeleteRetiresOnlyMatchingCapacityDrop(t *testing.T) {
+	downstream := &fakeQueueDownstream{}
+	q := newQueuingWriter(downstream, nil, QueueConfig{WorkerCount: 1, QueueSize: 1}, false)
+	defer q.Shutdown(false)
+	cfg := testQueuePipelineConfig()
+	first := queueTestResource("v1", testQueueKindPod, "default", "first", "1")
+	require.NoError(t, q.Write(first, broker.Add, cfg))
+	live := queueTestResource("v1", testQueueKindPod, "default", "live", "1")
+	require.NoError(t, q.Write(live, broker.Add, cfg))
+	pod := queueTestResource("v1", testQueueKindPod, "default", "web", "1")
+	pod.KubernetesResourceMeta.Uid = "old"
+	require.NoError(t, q.Write(pod, broker.Add, cfg))
+	pod.KubernetesResourceMeta.Uid = "new"
+	require.NoError(t, q.Write(pod, broker.Update, cfg))
+	other := queueTestResource("v1", testQueueKindPod, "default", "other", "1")
+	other.KubernetesResourceMeta.Uid = "other"
+	require.NoError(t, q.Write(other, broker.Update, cfg))
+	require.NotContains(t, q.capacityDrops, queuedKeyFor(other))
+	deleted := &unstructured.Unstructured{}
+	deleted.SetAPIVersion("v1")
+	deleted.SetKind(testQueueKindPod)
+	deleted.SetNamespace("default")
+	deleted.SetName("web")
+	deleted.SetUID("old")
+	q.ForgetFilteredDelete(deleted)
+	require.Contains(t, q.capacityDrops, queuedKeyFor(pod))
+	deleted.SetUID("new")
+	q.ForgetFilteredDelete(deleted)
+	require.NotContains(t, q.capacityDrops, queuedKeyFor(pod))
+	key := queuedKeyFor(first)
+	q.popNextEvent(key)
+	q.finishSucceededEvent(key)
+	require.NoError(t, q.Write(live, broker.Update, cfg))
+	q.startWorkers()
+	q.Shutdown(true)
+	writes := downstream.snapshot()
+	require.Len(t, writes, 1)
+	assert.Equal(t, broker.Add, writes[0].evtype)
+	assert.Equal(t, queuedKeyFor(live), queuedKeyFor(writes[0].obj))
 }

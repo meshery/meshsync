@@ -1190,7 +1190,7 @@ func TestRestartDiscovery_ResetsContentDeduplicatorBehindQueuingWriter(t *testin
 	}
 	cfg := config.PipelineConfig{PublishTo: config.DefaultPublishingSubject}
 
-	emit := h.prepareRunEmit()
+	emit, _ := h.prepareRunEmit()
 	if err := emit(model.NewKubernetesDiscoveredResource(res, ""), broker.Add, cfg); err != nil {
 		t.Fatalf("initial emit error = %v", err)
 	}
@@ -1203,7 +1203,7 @@ func TestRestartDiscovery_ResetsContentDeduplicatorBehindQueuingWriter(t *testin
 	restarted := make(chan struct{}, 1)
 	h.DiscoveryStarter = func(_ chan struct{}) {
 		defer func() { restarted <- struct{}{} }()
-		nextEmit := h.prepareRunEmit()
+		nextEmit, _ := h.prepareRunEmit()
 		if err := nextEmit(model.NewKubernetesDiscoveredResource(res, ""), broker.Add, cfg); err != nil {
 			t.Errorf("post-resync emit error = %v", err)
 		}
