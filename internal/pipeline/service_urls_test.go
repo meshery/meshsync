@@ -1,0 +1,230 @@
+package pipeline
+
+import (
+	"net"
+	"strconv"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/meshery/meshkit/broker"
+	internalconfig "github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/discovery"
+	"github.com/meshery/meshsync/pkg/model"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/wait"
+)
+
+const (
+	loopback  = "127.0.0.1"
+	clusterIP = "10.96.0.10"
+)
+
+// sentService is one message sent for a Service.
+type sentService struct {
+	event broker.EventType
+	urls  []string
+}
+
+// serviceRecorder records what is sent. Retries send from their own goroutine.
+type serviceRecorder struct {
+	mu   sync.Mutex
+	sent []sentService
+}
+
+func (r *serviceRecorder) Write(obj model.KubernetesResource, evtype broker.EventType, _ internalconfig.PipelineConfig) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.sent = append(r.sent, sentService{evtype, model.ServiceURLs(obj)})
+	return nil
+}
+
+func (r *serviceRecorder) all() []sentService {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return append([]sentService(nil), r.sent...)
+}
+
+func newServiceInformer(events ...broker.EventType) (*RegisterInformer, *serviceRecorder) {
+	rec := &serviceRecorder{}
+	cfg := internalconfig.PipelineConfig{Name: "services.v1."}
+	for _, event := range events {
+		cfg.Events = append(cfg.Events, string(event))
+	}
+	return &RegisterInformer{
+		emit:     discovery.WriterEmitFunc(rec),
+		config:   cfg,
+		stopChan: make(chan struct{}),
+		urlRetries: serviceURLRetries{
+			backoff: wait.Backoff{Duration: 50 * time.Millisecond, Factor: 1, Steps: 40},
+		},
+	}, rec
+}
+
+// closedPort returns a local port that nothing listens on.
+func closedPort(t *testing.T) int {
+	t.Helper()
+	l, err := net.Listen("tcp", loopback+":0")
+	require.NoError(t, err)
+	defer func() { _ = l.Close() }()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+func listenOn(t *testing.T, port int) net.Listener {
+	t.Helper()
+	l, err := net.Listen("tcp", net.JoinHostPort(loopback, strconv.Itoa(port)))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = l.Close() })
+	return l
+}
+
+func urlFor(host string, port int) string {
+	return "http://" + net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// loadBalancerService returns a Service whose external address is loopback.
+func loadBalancerService(t *testing.T, ports ...int) *unstructured.Unstructured {
+	t.Helper()
+	svc := &corev1.Service{
+		TypeMeta:   metav1.TypeMeta{APIVersion: "v1", Kind: "Service"},
+		ObjectMeta: metav1.ObjectMeta{Name: "grafana", Namespace: "default", ResourceVersion: "1"},
+		Spec:       corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer, ClusterIP: clusterIP},
+		Status: corev1.ServiceStatus{LoadBalancer: corev1.LoadBalancerStatus{
+			Ingress: []corev1.LoadBalancerIngress{{IP: loopback}},
+		}},
+	}
+	for _, port := range ports {
+		svc.Spec.Ports = append(svc.Spec.Ports, corev1.ServicePort{Port: int32(port)}) //nolint:gosec // a local TCP port
+	}
+	obj, err := runtime.DefaultUnstructuredConverter.ToUnstructured(svc)
+	require.NoError(t, err)
+	return &unstructured.Unstructured{Object: obj}
+}
+
+func (r *serviceRecorder) waitFor(t *testing.T, count int) []sentService {
+	t.Helper()
+	require.Eventually(t, func() bool { return len(r.all()) >= count }, 5*time.Second, 5*time.Millisecond)
+	return r.all()
+}
+
+func (ri *RegisterInformer) pendingURLRetries() int {
+	ri.urlRetries.mu.Lock()
+	defer ri.urlRetries.mu.Unlock()
+	return len(ri.urlRetries.running)
+}
+
+func TestExternalURLIsSentOnceItAnswers(t *testing.T) {
+	ri, rec := newServiceInformer(broker.Add, broker.Update)
+	first, second := closedPort(t), closedPort(t)
+	internal := []string{urlFor(clusterIP, first), urlFor(clusterIP, second)}
+
+	ri.GetEventHandlers().AddFunc(loadBalancerService(t, first, second))
+	require.Equal(t, []sentService{{broker.Add, internal}}, rec.all())
+
+	listenOn(t, second)
+	sent := rec.waitFor(t, 2)
+	assert.Equal(t, sentService{broker.Update, append([]string{urlFor(loopback, second)}, internal...)}, sent[1])
+
+	listenOn(t, first)
+	sent = rec.waitFor(t, 3)
+	assert.Equal(t, sentService{broker.Update, append([]string{urlFor(loopback, first), urlFor(loopback, second)}, internal...)}, sent[2])
+
+	require.Eventually(t, func() bool { return ri.pendingURLRetries() == 0 }, time.Second, 5*time.Millisecond)
+	assert.Len(t, rec.all(), 3)
+}
+
+// The number of URLs stays the same when one port starts to answer and another
+// one stops.
+func TestExternalURLIsSentWhenTheAnsweringPortChanges(t *testing.T) {
+	ri, rec := newServiceInformer(broker.Add, broker.Update)
+	first, second := closedPort(t), closedPort(t)
+	internal := []string{urlFor(clusterIP, first), urlFor(clusterIP, second)}
+	listener := listenOn(t, first)
+
+	ri.GetEventHandlers().AddFunc(loadBalancerService(t, first, second))
+	require.Equal(t, []sentService{{broker.Add, append([]string{urlFor(loopback, first)}, internal...)}}, rec.all())
+
+	require.NoError(t, listener.Close())
+	listenOn(t, second)
+	sent := rec.waitFor(t, 2)
+	assert.Equal(t, broker.Update, sent[1].event)
+	// Another process may reuse the first port, so check only the second one.
+	assert.Contains(t, sent[1].urls, urlFor(loopback, second))
+	close(ri.stopChan)
+}
+
+func TestExternalURLRetryStops(t *testing.T) {
+	withoutAddress := loadBalancerService(t)
+	withoutAddress.SetResourceVersion("2")
+	unstructured.RemoveNestedField(withoutAddress.Object, "status")
+
+	tests := []struct {
+		name string
+		stop func(ri *RegisterInformer, svc *unstructured.Unstructured)
+		want []broker.EventType
+	}{
+		{"Service deleted", func(ri *RegisterInformer, svc *unstructured.Unstructured) {
+			ri.GetEventHandlers().DeleteFunc(svc)
+		}, []broker.EventType{broker.Add}}, // DELETED is not in the watch-list here
+		{"Service changed", func(ri *RegisterInformer, svc *unstructured.Unstructured) {
+			ri.GetEventHandlers().UpdateFunc(svc, withoutAddress)
+		}, []broker.EventType{broker.Add, broker.Update}},
+		{"discovery stopped", func(ri *RegisterInformer, _ *unstructured.Unstructured) {
+			close(ri.stopChan)
+		}, []broker.EventType{broker.Add}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ri, rec := newServiceInformer(broker.Add, broker.Update)
+			port := closedPort(t)
+			svc := loadBalancerService(t, port)
+			ri.GetEventHandlers().AddFunc(svc)
+			require.Equal(t, 1, ri.pendingURLRetries())
+
+			tt.stop(ri, svc)
+			listenOn(t, port)
+			require.Eventually(t, func() bool { return ri.pendingURLRetries() == 0 }, time.Second, 5*time.Millisecond)
+			time.Sleep(150 * time.Millisecond)
+
+			var events []broker.EventType
+			for _, s := range rec.all() {
+				events = append(events, s.event)
+			}
+			assert.Equal(t, tt.want, events)
+		})
+	}
+}
+
+func TestExternalURLRetryEndsAfterTheLastTry(t *testing.T) {
+	ri, rec := newServiceInformer(broker.Add, broker.Update)
+	ri.urlRetries.backoff = wait.Backoff{Duration: time.Millisecond, Factor: 1, Steps: 3}
+	ri.GetEventHandlers().AddFunc(loadBalancerService(t, closedPort(t)))
+	require.Eventually(t, func() bool { return ri.pendingURLRetries() == 0 }, 5*time.Second, 5*time.Millisecond)
+	assert.Len(t, rec.all(), 1)
+}
+
+func TestExternalURLIsNotRetried(t *testing.T) {
+	t.Run("updates are not in the watch-list", func(t *testing.T) {
+		ri, _ := newServiceInformer(broker.Add)
+		ri.GetEventHandlers().AddFunc(loadBalancerService(t, closedPort(t)))
+		assert.Zero(t, ri.pendingURLRetries())
+	})
+	t.Run("one-shot run", func(t *testing.T) {
+		ri, _ := newServiceInformer(broker.Add, broker.Update)
+		ri.snapshot = &Snapshot{}
+		ri.retryServiceURLs(loadBalancerService(t, closedPort(t)), nil)
+		assert.Zero(t, ri.pendingURLRetries())
+	})
+	t.Run("address answers", func(t *testing.T) {
+		ri, _ := newServiceInformer(broker.Add, broker.Update)
+		port := closedPort(t)
+		listenOn(t, port)
+		ri.GetEventHandlers().AddFunc(loadBalancerService(t, port))
+		assert.Zero(t, ri.pendingURLRetries())
+	})
+}

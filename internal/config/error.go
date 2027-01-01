@@ -2,6 +2,7 @@ package config
 
 import (
 	"github.com/meshery/meshkit/errors"
+	"github.com/meshery/meshsync/internal/errutil"
 )
 
 const (
@@ -20,7 +21,7 @@ func ErrInitConfig(err error) error {
 		ErrInitConfigCode,
 		errors.Alert,
 		[]string{"Error while initializing MeshSync configuration"},
-		[]string{err.Error()},
+		errutil.AppendError(nil, err),
 		[]string{"MeshSync custom resource is missing, uses an outdated schema, or has an invalid watch-list"},
 		[]string{"Confirm that the meshsyncs.meshery.io CRD and meshery-meshsync custom resource are up to date and have a valid spec.watch-list"},
 	)
@@ -74,8 +75,8 @@ func ErrInvalidTierConfig(err error) error {
 	return errors.New(
 		ErrInvalidTierConfigCode,
 		errors.Alert,
-		[]string{"Invalid MeshSync tier-config; ignoring it and falling back to legacy whitelist/blacklist mode"},
-		[]string{err.Error()},
+		[]string{"Invalid MeshSync tier-config"},
+		errutil.AppendError(nil, err),
 		[]string{"The tier-config key in spec.watch-list contains malformed JSON or unsupported values"},
 		[]string{"Fix tier-config in the meshery-meshsync custom resource or remove it to use legacy whitelist/blacklist mode"},
 	)

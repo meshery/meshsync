@@ -24,10 +24,10 @@ import (
 )
 
 func newTestSnapshot(resources ...string) *pipeline.Snapshot {
-	return pipeline.NewSnapshot(5*time.Second, nil, func(context.Context, schema.GroupVersion) (map[string]bool, error) {
-		served := make(map[string]bool)
+	return pipeline.NewSnapshot(5*time.Second, nil, func(context.Context, schema.GroupVersion) (map[string]string, error) {
+		served := make(map[string]string)
 		for _, resource := range resources {
-			served[resource] = true
+			served[resource] = "Kind"
 		}
 		return served, nil
 	}, nil)

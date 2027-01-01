@@ -81,12 +81,31 @@ func runWithPlatformRegistry(
 		return err
 	}
 
-	useCRDFlag := determineUseCRDFlag(options, log, kubeClient)
+	readCtx, retryCtx, cancelStartup := startupContexts(options)
+	defer cancelStartup()
+	meshsyncCR, err := readMeshsyncCR(readCtx, retryCtx, log, kubeClient)
+	if err != nil {
+		return startupError(options, err)
+	}
+	clusterID, err := waitForClusterID(readCtx, retryCtx, log, kubeClient)
+	if err != nil {
+		return startupError(options, err)
+	}
 
-	crdConfigs, errGetMeshsyncCRDConfigs := getMeshsyncCRDConfigs(useCRDFlag, kubeClient)
+	useCRDFlag := meshsyncCR != nil
+	if useCRDFlag {
+		logDebugf(log, "meshsync: running in %s output mode with the MeshSync custom resource", options.OutputMode)
+	} else {
+		logInfof(log, "meshsync: running in %s output mode with the default watch-list, no MeshSync custom resource found", options.OutputMode)
+	}
+
+	crdConfigs, errGetMeshsyncCRDConfigs := watchListFromCR(meshsyncCR)
 	if errGetMeshsyncCRDConfigs != nil {
 		// no configs found from meshsync CRD log warning
 		logWarnf(log, "meshsync: %v", errGetMeshsyncCRDConfigs)
+	}
+	for _, warning := range config.UnknownEventWarnings(crdConfigs) {
+		logWarnf(log, "meshsync: %s", warning)
 	}
 	// Config init and seed
 	cfg, err := config.New(options.MeshkitConfigProvider)
@@ -214,6 +233,7 @@ func runWithPlatformRegistry(
 	} else {
 		registry.Register(model.PlatformKubernetes, func() (discovery.Discoverer, error) {
 			return k8sdiscovery.New(k8sdiscovery.Options{
+				ClusterID:  clusterID,
 				Config:     cfg,
 				KubeClient: kubeClient,
 				Log:        normalizeLogger(log),
@@ -249,6 +269,17 @@ func runWithPlatformRegistry(
 	if err != nil {
 		return err
 	}
+	if sp, ok := discoverer.(interface{ StatusSnapshot() StatusSnapshot }); ok {
+		health.setStatusProvider(sp.StatusSnapshot)
+	}
+	if mp, ok := discoverer.(interface {
+		QueueMetricsSnapshot() (QueueMetricsSnapshot, bool)
+	}); ok {
+		health.setMetricsProvider(mp.QueueMetricsSnapshot)
+	}
+	if ip, ok := discoverer.(interface{ InventorySummary() InventorySummary }); ok {
+		health.setInventoryProvider(ip.InventorySummary)
+	}
 
 	// Start the main meshsync run
 	stopCh := chPool[channels.Stop].(channels.StopChannel)
@@ -256,6 +287,7 @@ func runWithPlatformRegistry(
 	// that arrives once discovery is running is never missed.
 	osCh := chPool[channels.OS].(channels.OSChannel)
 	signal.Notify(osCh, syscall.SIGTERM, os.Interrupt)
+	defer signal.Stop(osCh)
 
 	watchDone := make(chan struct{})
 	var errWatch error
@@ -274,7 +306,6 @@ func runWithPlatformRegistry(
 	logInfo(log, "meshsync: run started")
 
 	if snapshot != nil {
-		defer signal.Stop(osCh)
 		return finishSnapshot(log, options, snapshot, files, snapshotRun{
 			osCh: osCh, watchDone: watchDone, stopCh: stopCh, discoverer: discoverer, watchErr: &errWatch,
 		})
@@ -532,47 +563,4 @@ func natsBrokerOptions(brokerURL string) nats.Options {
 		ReconnectWait:  2 * time.Second,
 		MaxReconnect:   -1,
 	}
-}
-
-func determineUseCRDFlag(
-	options Options,
-	log logger.Handler,
-	kubeClient *mesherykube.Client,
-) bool {
-	// if output mode is not broker generally it is not expected to have CRD present in cluster.
-	// theoretically CRD could be present even in file output mode.
-	// hence check if CRD are present in the cluster,
-	// and only skip them if it is not present.
-	useCRDFlag := false
-	if kubeClient != nil {
-		crd, errGetMeshsyncCRD := config.GetMeshsyncCRD(kubeClient.DynamicKubeClient)
-		useCRDFlag = crd != nil && errGetMeshsyncCRD == nil
-	}
-	if useCRDFlag {
-		logDebugf(
-			log,
-			"meshsync: running in %s output mode and meshsync CRD is present in the cluster",
-			options.OutputMode,
-		)
-	} else {
-		logDebugf(
-			log,
-			"meshsync: running in %s mode and NO meshsync CRD is present in the cluster",
-			options.OutputMode,
-		)
-	}
-
-	return useCRDFlag
-}
-
-func getMeshsyncCRDConfigs(useCRDFlag bool, kubeClient *mesherykube.Client) (*config.MeshsyncConfig, error) {
-	if useCRDFlag {
-		// get configs from meshsync crd if available
-		if kubeClient == nil {
-			return config.GetMeshsyncCRDConfigs(nil)
-		}
-		return config.GetMeshsyncCRDConfigs(kubeClient.DynamicKubeClient)
-	}
-	// get configs from local variable
-	return config.GetMeshsyncCRDConfigsLocal()
 }
