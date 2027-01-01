@@ -91,8 +91,8 @@ func retryStartupRead(readCtx, retryCtx context.Context, log logger.Handler, wha
 }
 
 // readMeshsyncCR reads the MeshSync CR, or returns nil when the cluster has
-// none. Any other error is retried: using the default watch-list instead would
-// send resources the CR leaves out.
+// none. Any other error, or an invalid watch-list, is retried: using the default
+// watch-list instead would send resources the CR leaves out.
 func readMeshsyncCR(readCtx, retryCtx context.Context, log logger.Handler, kubeClient *mesherykube.Client) (*unstructured.Unstructured, error) {
 	if kubeClient == nil || kubeClient.DynamicKubeClient == nil {
 		return nil, nil
@@ -102,6 +102,10 @@ func readMeshsyncCR(readCtx, retryCtx context.Context, log logger.Handler, kubeC
 		got, err := config.GetMeshsyncCRD(ctx, kubeClient.DynamicKubeClient)
 		switch {
 		case err == nil:
+			// An empty list such as "[]" still selects the default watch-list.
+			if _, err := config.ParseMeshsyncCR(got); err != nil && !config.HasEmptyWatchList(got) {
+				return err
+			}
 			cr = got
 			return nil
 		case apierrors.IsNotFound(err), apierrors.IsForbidden(err) && !servesMeshsyncCRD(ctx, kubeClient):
