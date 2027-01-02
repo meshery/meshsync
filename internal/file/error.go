@@ -7,21 +7,33 @@ import (
 )
 
 const (
-	ErrNilYAMLWriterCode      = "1036"
-	ErrOutputFileNotEmptyCode = "meshsync-1043"
+	ErrNilYAMLWriterCode         = "1036"
+	ErrOutputFileNotEmptyCode    = "meshsync-1043"
+	ErrInvalidSnapshotFormatCode = "meshsync-1046"
 )
+
+func ErrInvalidSnapshotFormat(format string) error {
+	return errors.New(
+		ErrInvalidSnapshotFormatCode, errors.Alert,
+		[]string{"Invalid snapshot file format"},
+		[]string{fmt.Sprintf("Snapshot format %q must be non-empty and cannot contain path separators or whitespace", format)},
+		[]string{"GenerateUniqueFileNameForSnapshot received an empty, separator-containing, or whitespace-containing format"},
+		[]string{"Pass a valid file format extension such as yaml or json"},
+	)
+}
 
 func ErrNilYAMLWriter() error {
 	return errors.New(
 		ErrNilYAMLWriterCode,
 		errors.Alert,
 		[]string{"YAML writer is nil"},
-		[]string{"YAMLWriter was invoked with a nil receiver, nil writeCloser, or after Close"},
-		[]string{"YAMLWriter was not initialized via NewYAMLWriter or was already closed"},
-		[]string{"Construct YAMLWriter via NewYAMLWriter and avoid calling Write or Close after Close"},
+		[]string{"YAMLWriter was invoked with a nil receiver or nil underlying writeCloser"},
+		[]string{"The YAMLWriter was not initialized with NewYAMLWriter or was already closed"},
+		[]string{"Create a YAMLWriter via NewYAMLWriter before calling Write or Close"},
 	)
 }
 
+// ErrOutputFileNotEmpty reports that filename already has content.
 func ErrOutputFileNotEmpty(filename string) error {
 	return errors.New(
 		ErrOutputFileNotEmptyCode,
