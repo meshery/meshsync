@@ -43,6 +43,8 @@ var (
 	ErrInvalidRequest = errors.New(ErrInvalidRequestCode, errors.Alert, []string{"Request is invalid"}, []string{}, []string{"Stale request on the broker"}, []string{"Make sure the request format is correctly configured"})
 )
 
+const ErrUnexpectedSPDYUpgraderTypeCode = "meshsync-1046"
+
 func ErrGetObject(err error) error {
 	return errors.New(ErrGetObjectCode, errors.Alert, []string{"Error getting config object"}, errutil.AppendError([]string{}, err), []string{"Config does not exist"}, []string{"Check that the application config is configured correctly, or restart the server"})
 }
@@ -77,6 +79,17 @@ func ErrLogStream(err error) error {
 
 func ErrExecTerminal(err error) error {
 	return errors.New(ErrExecTerminalCode, errors.Alert, []string{"Error while opening a terminal session"}, errutil.AppendError([]string{}, err), []string{"requested Resource could be invalid"}, []string{"Make sure the requested resource is valid and existing"})
+}
+
+func ErrUnexpectedSPDYUpgraderType(upgraderType string) error {
+	return errors.New(
+		ErrUnexpectedSPDYUpgraderTypeCode,
+		errors.Alert,
+		[]string{"Error while opening a terminal session"},
+		[]string{"unexpected SPDY upgrader type " + upgraderType + "; cannot bind socket shutdown to the exec stream"},
+		[]string{"The Kubernetes client returned an unsupported SPDY upgrader implementation"},
+		[]string{"Check client-go transport compatibility with MeshSync"},
+	)
 }
 
 func ErrCopyBuffer(err error) error {
