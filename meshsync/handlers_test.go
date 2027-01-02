@@ -211,6 +211,52 @@ func TestUpdatePipelineConfigBlacklist(t *testing.T) {
 	}
 }
 
+func TestUpdatePipelineConfigRespectsLocalPipelines(t *testing.T) {
+	h := newConfigTestHandler(t, config.PipelineConfigs{})
+	if err := h.Config.SetObject(config.ResourcesKey, map[string]config.PipelineConfigs{
+		config.GlobalResourceKey: {},
+		config.LocalResourceKey: {
+			{
+				Name:      testCRDPipeline,
+				PublishTo: config.DefaultPublishingSubject,
+				Events:    []string{string(broker.Add)},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SetObject: %v", err)
+	}
+
+	changed, err := h.updatePipelineConfig(watch.Added, testCRDGVR())
+	if err != nil {
+		t.Fatalf("updatePipelineConfig(Added): %v", err)
+	}
+	if changed {
+		t.Fatalf("changed = true, want false when CRD is already present in local")
+	}
+	if got := globalPipelines(t, h); len(got) != 0 {
+		t.Fatalf("global pipelines = %v, want empty", got)
+	}
+
+	changed, err = h.updatePipelineConfig(watch.Deleted, testCRDGVR())
+	if err != nil {
+		t.Fatalf("updatePipelineConfig(Deleted): %v", err)
+	}
+	if !changed {
+		t.Fatalf("changed = false, want true when deleting a CRD present in local")
+	}
+
+	var stored map[string]config.PipelineConfigs
+	if err := h.Config.GetObject(config.ResourcesKey, &stored); err != nil {
+		t.Fatalf("GetObject: %v", err)
+	}
+	if stored[config.LocalResourceKey].Contains(testCRDPipeline) {
+		t.Fatalf("expected %s to be deleted from local pipelines, got %v", testCRDPipeline, stored[config.LocalResourceKey])
+	}
+	if len(stored[config.GlobalResourceKey]) != 0 {
+		t.Fatalf("global pipelines = %v, want empty", stored[config.GlobalResourceKey])
+	}
+}
+
 // logInfoLevel is MeshKit's info log level. logger.Options.LogLevel is a plain
 // int mirroring logrus severity levels (info == 4); it is spelled out here so
 // the tests depend only on MeshKit for logging, not on logrus directly.
