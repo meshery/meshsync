@@ -249,3 +249,64 @@ func TestDetect_CRDDefinitionsWithoutInstances(t *testing.T) {
 	assert.Equal(t, InfraIstio, legacyGot[0].Name)
 	assert.Equal(t, []string{testIstioVSGVR}, legacyGot[0].MatchedCRDs)
 }
+
+type fakeTypedNilStore struct{ cache.Store }
+
+func TestDetect_SkipsTypedNilObjectsAndStores(t *testing.T) {
+	var typedNilUnstructured *unstructured.Unstructured
+	var typedNilStore *fakeTypedNilStore
+
+	crdStore := cache.NewStore(func(obj any) (string, error) {
+		if u, ok := obj.(*unstructured.Unstructured); ok && u != nil {
+			return u.GetName(), nil
+		}
+		return "typed-nil", nil
+	})
+	require.NoError(t, crdStore.Add(typedNilUnstructured))
+	require.NoError(t, crdStore.Add(newCRDDefinition(
+		"networking.istio.io",
+		"virtualservices",
+		map[string]any{testKeyName: "v1beta1", testKeyServed: true},
+	)))
+
+	nsStore := cache.NewStore(func(obj any) (string, error) {
+		if u, ok := obj.(*unstructured.Unstructured); ok && u != nil {
+			return u.GetName(), nil
+		}
+		return "typed-nil", nil
+	})
+	require.NoError(t, nsStore.Add(typedNilUnstructured))
+	ns := newUnstructured("v1", "Namespace", "", testNamespaceKey, map[string]string{testIstioLabelK: testIstioLabelV})
+	require.NoError(t, nsStore.Add(ns))
+
+	stores := map[string]cache.Store{
+		CRDDefinitionsStoreKey: crdStore,
+		NamespacesStoreKey:     nsStore,
+		testPromGVR:            typedNilStore,
+	}
+
+	sigs := []InfraSignature{
+		{
+			Name:            InfraIstio,
+			IndicatorCRDs:   []string{testIstioVSGVR, testPromGVR},
+			IndicatorLabels: map[string]string{testIstioLabelK: testIstioLabelV},
+		},
+	}
+
+	require.NotPanics(t, func() {
+		got := Detect(stores, sigs)
+		require.Len(t, got, 1)
+		assert.Equal(t, InfraIstio, got[0].Name)
+		assert.Equal(t, []string{testIstioVSGVR}, got[0].MatchedCRDs)
+		assert.True(t, got[0].MatchedLabels)
+	})
+
+	// Typed-nil CRD and Namespace stores must not panic either.
+	assert.NotPanics(t, func() {
+		got := Detect(map[string]cache.Store{
+			CRDDefinitionsStoreKey: typedNilStore,
+			NamespacesStoreKey:     typedNilStore,
+		}, DefaultSignatures())
+		assert.Empty(t, got)
+	})
+}
