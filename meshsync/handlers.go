@@ -991,12 +991,9 @@ func (h *Handler) updatePipelineConfig(
 	_, wasKnown := h.knownCRDs[name]
 	alreadyInTier1 := pipelines.Contains(name) || local.Contains(name)
 
-	pipelines, local, changed = h.applyCRDToPipelinesLocked(eventType, name, pipelines, local)
+	pipelines, changed = h.applyCRDToPipelinesLocked(eventType, name, pipelines, local)
 	if changed {
 		existing[config.GlobalResourceKey] = pipelines
-		if _, hadLocal := existing[config.LocalResourceKey]; hadLocal {
-			existing[config.LocalResourceKey] = local
-		}
 		if err := h.Config.SetObject(config.ResourcesKey, existing); err != nil {
 			h.configMu.Unlock()
 			return false, err
@@ -1014,7 +1011,7 @@ func (h *Handler) applyCRDToPipelinesLocked(
 	name string,
 	pipelines config.PipelineConfigs,
 	local config.PipelineConfigs,
-) (config.PipelineConfigs, config.PipelineConfigs, bool) {
+) (config.PipelineConfigs, bool) {
 	switch eventType {
 	case watch.Added:
 		// Remember every CRD, blacklisted or not, so a watch-list reload can
@@ -1028,25 +1025,22 @@ func (h *Handler) applyCRDToPipelinesLocked(
 		// A CRD named in the watch-list blacklist or managed by Tier-3 in tiered
 		// mode is not registered in Tier-1 global pipelines.
 		if pipelines.Contains(name) || local.Contains(name) || isBlacklisted(h.BlackList, name) || h.isTier3ManagedCRD(h.loadDiscoveryConfigLocked(), name) {
-			return pipelines, local, false
+			return pipelines, false
 		}
-		return pipelines.Add(crdPipelineConfigFor(h.watchList, name)), local, true
+		return pipelines.Add(crdPipelineConfigFor(h.watchList, name)), true
 	case watch.Deleted:
 		delete(h.knownCRDs, name)
-		changed := false
-		if pipelines.Contains(name) {
-			pipelines = pipelines.Delete(config.PipelineConfig{Name: name})
-			changed = true
+		// Leave local entries intact: they may carry user-configured PublishTo
+		// or Events that would be lost and replaced with global defaults if the
+		// CRD is reinstalled later.
+		if !pipelines.Contains(name) {
+			return pipelines, false
 		}
-		if local.Contains(name) {
-			local = local.Delete(config.PipelineConfig{Name: name})
-			changed = true
-		}
-		return pipelines, local, changed
+		return pipelines.Delete(config.PipelineConfig{Name: name}), true
 	default:
 		// MODIFIED, BOOKMARK, ERROR: the watched-resource set is unchanged, so
 		// there is nothing to persist and no reason to resync.
-		return pipelines, local, false
+		return pipelines, false
 	}
 }
 

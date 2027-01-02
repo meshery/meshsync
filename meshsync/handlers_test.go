@@ -211,49 +211,54 @@ func TestUpdatePipelineConfigBlacklist(t *testing.T) {
 	}
 }
 
+func assertLocalPipelinePreserved(t *testing.T, h *Handler, step, subject string, events []string) {
+	t.Helper()
+	var stored map[string]config.PipelineConfigs
+	if err := h.Config.GetObject(config.ResourcesKey, &stored); err != nil {
+		t.Fatalf("%s: GetObject: %v", step, err)
+	}
+	if len(stored[config.GlobalResourceKey]) != 0 {
+		t.Fatalf("%s: global pipelines = %v, want empty", step, stored[config.GlobalResourceKey])
+	}
+	local := stored[config.LocalResourceKey]
+	if len(local) != 1 || local[0].Name != testCRDPipeline || local[0].PublishTo != subject || !reflect.DeepEqual(local[0].Events, events) {
+		t.Fatalf("%s: local pipelines = %+v, want single %s with PublishTo=%q Events=%v", step, local, testCRDPipeline, subject, events)
+	}
+}
+
 func TestUpdatePipelineConfigRespectsLocalPipelines(t *testing.T) {
+	const customSubject = "meshery.meshsync.custom"
+	customEvents := []string{string(broker.Add)}
 	h := newConfigTestHandler(t, config.PipelineConfigs{})
 	if err := h.Config.SetObject(config.ResourcesKey, map[string]config.PipelineConfigs{
 		config.GlobalResourceKey: {},
 		config.LocalResourceKey: {
 			{
 				Name:      testCRDPipeline,
-				PublishTo: config.DefaultPublishingSubject,
-				Events:    []string{string(broker.Add)},
+				PublishTo: customSubject,
+				Events:    customEvents,
 			},
 		},
 	}); err != nil {
 		t.Fatalf("SetObject: %v", err)
 	}
 
-	changed, err := h.updatePipelineConfig(watch.Added, testCRDGVR())
-	if err != nil {
-		t.Fatalf("updatePipelineConfig(Added): %v", err)
-	}
-	if changed {
-		t.Fatalf("changed = true, want false when CRD is already present in local")
-	}
-	if got := globalPipelines(t, h); len(got) != 0 {
-		t.Fatalf("global pipelines = %v, want empty", got)
-	}
-
-	changed, err = h.updatePipelineConfig(watch.Deleted, testCRDGVR())
-	if err != nil {
-		t.Fatalf("updatePipelineConfig(Deleted): %v", err)
-	}
-	if !changed {
-		t.Fatalf("changed = false, want true when deleting a CRD present in local")
-	}
-
-	var stored map[string]config.PipelineConfigs
-	if err := h.Config.GetObject(config.ResourcesKey, &stored); err != nil {
-		t.Fatalf("GetObject: %v", err)
-	}
-	if stored[config.LocalResourceKey].Contains(testCRDPipeline) {
-		t.Fatalf("expected %s to be deleted from local pipelines, got %v", testCRDPipeline, stored[config.LocalResourceKey])
-	}
-	if len(stored[config.GlobalResourceKey]) != 0 {
-		t.Fatalf("global pipelines = %v, want empty", stored[config.GlobalResourceKey])
+	for _, tc := range []struct {
+		step  string
+		event watch.EventType
+	}{
+		{"initial Added", watch.Added},
+		{"Deleted preserves local entry", watch.Deleted},
+		{"re-Added after delete keeps local config", watch.Added},
+	} {
+		changed, err := h.updatePipelineConfig(tc.event, testCRDGVR())
+		if err != nil {
+			t.Fatalf("%s: updatePipelineConfig(%s): %v", tc.step, tc.event, err)
+		}
+		if changed {
+			t.Fatalf("%s: changed = true, want false", tc.step)
+		}
+		assertLocalPipelinePreserved(t, h, tc.step, customSubject, customEvents)
 	}
 }
 
