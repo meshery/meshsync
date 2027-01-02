@@ -9,6 +9,11 @@ import (
 	"github.com/meshery/meshsync/pkg/model"
 )
 
+var (
+	errNilDeduplicatorWriter = errors.New("in-memory deduplicator writer: nil writer")
+	errNilUnderlyingWriter   = errors.New("in-memory deduplicator writer: nil underlying writer")
+)
+
 // instead of direct write to output destination
 // InMemoryDeduplicatorWriter collects data in memory identifying entity by metadata.uid
 // and write to output only on program exit
@@ -39,6 +44,10 @@ func (w *InMemoryDeduplicatorWriter) Write(
 	evtype broker.EventType,
 	config config.PipelineConfig,
 ) error {
+	if w == nil {
+		return errNilDeduplicatorWriter
+	}
+
 	uid := ""
 	if obj.KubernetesResourceMeta != nil {
 		uid = obj.KubernetesResourceMeta.Uid
@@ -54,6 +63,9 @@ func (w *InMemoryDeduplicatorWriter) Write(
 	defer w.mu.Unlock()
 
 	if uid != "" {
+		if w.storage == nil {
+			w.storage = make(map[string]*inMemoryDeduplicatorContainer)
+		}
 		w.storage[uid] = entity
 	} else {
 		w.storageIfNoMetaUID = append(w.storageIfNoMetaUID, entity)
@@ -63,8 +75,11 @@ func (w *InMemoryDeduplicatorWriter) Write(
 }
 
 func (w *InMemoryDeduplicatorWriter) Flush() error {
-	if w.realWritter == nil {
-		return errors.New("in-memory deduplicator writer: nil underlying writer")
+	if w == nil {
+		return errNilDeduplicatorWriter
+	}
+	if isNil(w.realWritter) {
+		return errNilUnderlyingWriter
 	}
 
 	// Serialize concurrent Flush calls without holding w.mu across I/O so Write
@@ -123,6 +138,9 @@ func (w *InMemoryDeduplicatorWriter) requeueFailed(
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if len(failedStorage) > 0 && w.storage == nil {
+		w.storage = make(map[string]*inMemoryDeduplicatorContainer)
+	}
 	for uid, v := range failedStorage {
 		// Preserve any newer Write for this UID that arrived while Flush was in flight.
 		if _, newerExists := w.storage[uid]; !newerExists {
