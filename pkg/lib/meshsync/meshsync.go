@@ -85,11 +85,11 @@ func runWithPlatformRegistry(
 	defer cancelStartup()
 	meshsyncCR, err := readMeshsyncCR(readCtx, retryCtx, log, kubeClient)
 	if err != nil {
-		return startupError(options, err)
+		return startupError(options, retryCtx, err)
 	}
 	clusterID, err := waitForClusterID(readCtx, retryCtx, log, kubeClient)
 	if err != nil {
-		return startupError(options, err)
+		return startupError(options, retryCtx, err)
 	}
 
 	useCRDFlag := meshsyncCR != nil
