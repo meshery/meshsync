@@ -475,7 +475,7 @@ func TestUpdatePipelineConfigPreservesWhitelistEvents(t *testing.T) {
 	}
 
 	assertGlobalPipelineEvents(t, globalPipelines(t, h), map[string][]string{
-		testCRDPipeline:          {string(broker.Update)},
+		testCRDPipeline:          {string(broker.Update), string(broker.Add), string(broker.Delete)},
 		testIssuerPipeline:       config.DefaultEvents,
 		"widgets.v1.example.com": config.DefaultEvents,
 	})
