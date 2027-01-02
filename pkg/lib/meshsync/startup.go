@@ -2,6 +2,8 @@ package meshsync
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"math"
 	"time"
 
@@ -9,6 +11,7 @@ import (
 	mesherykube "github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/config"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/wait"
 )
@@ -40,17 +43,21 @@ func startupContexts(options Options) (readCtx, retryCtx context.Context, cancel
 }
 
 // startupError turns a failed startup read into the error Run returns. As
-// later in the run, a caller that canceled a continuous run gets no error.
-func startupError(options Options, err error) error {
-	ctxErr := options.Context.Err()
-	switch {
-	case ctxErr == nil:
+// later in the run, a caller that canceled a continuous run gets no error, and
+// a one-shot run whose retry context ended returns IncompleteSyncError.
+func startupError(options Options, retryCtx context.Context, err error) error {
+	if options.exitAfterSync {
+		if retryCtx != nil {
+			if ctxErr := retryCtx.Err(); ctxErr != nil {
+				return &IncompleteSyncError{cause: errors.Join(ctxErr, err)}
+			}
+		}
 		return err
-	case options.exitAfterSync:
-		return &IncompleteSyncError{cause: ctxErr}
-	default:
+	}
+	if options.Context.Err() != nil {
 		return nil
 	}
+	return err
 }
 
 // startupReadTimeout limits one try, so a server that never answers cannot block
@@ -115,16 +122,30 @@ func readMeshsyncCR(readCtx, retryCtx context.Context, log logger.Handler, kubeC
 
 // servesMeshsyncCRD reports whether the MeshSync CRD may be installed. Without
 // permission, the API server answers Forbidden even when it is not. Only
-// NotFound means it is not installed. After any other error the CR may exist, so
-// startup keeps retrying instead of using the default watch-list.
+// NotFound — or a group discovery list that omits the MeshSync resource — means
+// it is not installed. After any other error (or an unreadable response) the CR
+// may exist, so startup keeps retrying instead of using the default watch-list.
 func servesMeshsyncCRD(ctx context.Context, kubeClient *mesherykube.Client) bool {
 	if kubeClient.KubeClient == nil {
 		return true
 	}
 	// ServerResourcesForGroupVersion takes no context.
-	err := kubeClient.KubeClient.Discovery().RESTClient().Get().
-		AbsPath("/apis", config.MeshsyncCRGroupVersion()).Do(ctx).Error()
-	return !apierrors.IsNotFound(err)
+	body, err := kubeClient.KubeClient.Discovery().RESTClient().Get().
+		AbsPath("/apis", config.MeshsyncCRGroupVersion()).DoRaw(ctx)
+	if err != nil {
+		return !apierrors.IsNotFound(err)
+	}
+	var list metav1.APIResourceList
+	if err := json.Unmarshal(body, &list); err != nil {
+		return true
+	}
+	target := config.MeshsyncCRResource()
+	for _, res := range list.APIResources {
+		if res.Name == target {
+			return true
+		}
+	}
+	return false
 }
 
 // waitForClusterID retries the cluster ID lookup, because every resource

@@ -208,6 +208,22 @@ func TestRunRetriesStartupReads(t *testing.T) {
 			assert.Equal(t, tt.want, runForResources(t, startupKubeAPI(t, tt.fails...)))
 		})
 	}
+	t.Run("no permission and shared API group omits meshsyncs", func(t *testing.T) {
+		kubeConfig := serveKubeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case crPath:
+				writeStatus(w, http.StatusForbidden, string(statusReasons[http.StatusForbidden]))
+			case crGroupPath:
+				_, _ = w.Write([]byte(`{"kind":"APIResourceList","apiVersion":"v1","groupVersion":"meshery.io/v1alpha1","resources":[{"name":"brokers","namespaced":true,"kind":"Broker","verbs":["get"]}]}`))
+			case kubeSystemPath:
+				_, _ = w.Write([]byte(startupObjects[kubeSystemPath]))
+			default:
+				serveOneObject(w, r)
+			}
+		})
+		assert.Equal(t, everything, runForResources(t, kubeConfig))
+	})
 }
 
 func TestRunStopsWhileRetrying(t *testing.T) {
@@ -253,7 +269,10 @@ func TestRunStopsWhileRetrying(t *testing.T) {
 		require.ErrorAs(t, run(ctx, WithExitAfterSync(time.Minute)), &incomplete)
 	})
 	t.Run("sync timeout", func(t *testing.T) {
-		require.Error(t, run(context.Background(), WithExitAfterSync(300*time.Millisecond)))
+		err := run(context.Background(), WithExitAfterSync(300*time.Millisecond))
+		var incomplete *IncompleteSyncError
+		require.ErrorAs(t, err, &incomplete)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
 	})
 	t.Run("stop after", func(t *testing.T) {
 		require.Error(t, run(context.Background(), WithStopAfterDuration(300*time.Millisecond)))

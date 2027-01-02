@@ -125,6 +125,11 @@ func MeshsyncCRGroupVersion() string {
 	return schema.GroupVersion{Group: group, Version: version}.String()
 }
 
+// MeshsyncCRResource returns the plural resource name of the MeshSync CR.
+func MeshsyncCRResource() string {
+	return resource
+}
+
 func GetMeshsyncCRD(ctx context.Context, dyClient dynamic.Interface) (*unstructured.Unstructured, error) {
 	if isNilDynamicClient(dyClient) {
 		return nil, ErrNilDynamicClient()
