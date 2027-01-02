@@ -83,6 +83,7 @@ type Handler struct {
 	currentQueueDeactivate func()
 	currentEmit            discovery.EmitFunc
 	discoveryWg            sync.WaitGroup
+	urlRetryWg             sync.WaitGroup
 	stopped                bool
 	statusMu               sync.Mutex
 	lastResyncAt           time.Time
@@ -102,6 +103,7 @@ type Handler struct {
 	tier3DelegatedPublishMu   sync.Mutex
 	tier3DelegatedRetryWg     sync.WaitGroup
 	tier3Wg                   sync.WaitGroup
+	tier3URLRetryWg           sync.WaitGroup
 	// Optional test/extension hooks; nil uses defaults in tier3.go.
 	tier3Signatures         []infra.InfraSignature
 	tier3Starter            func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})

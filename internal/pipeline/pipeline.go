@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"strings"
+	"sync"
 
 	"github.com/meshery/meshkit/logger"
 	internalconfig "github.com/meshery/meshsync/internal/config"
@@ -16,6 +17,7 @@ type Option func(*options)
 
 type options struct {
 	snapshot *Snapshot
+	retryWG  *sync.WaitGroup
 }
 
 // WithSnapshot makes the pipeline report to snapshot and wait on its deadline,
@@ -23,6 +25,15 @@ type options struct {
 func WithSnapshot(snapshot *Snapshot) Option {
 	return func(o *options) {
 		o.snapshot = snapshot
+	}
+}
+
+// WithServiceURLRetryWaitGroup tracks background LoadBalancer Service URL
+// retry goroutines in wg so callers can wait for them before draining or
+// shutting down the output queue.
+func WithServiceURLRetryWaitGroup(wg *sync.WaitGroup) Option {
+	return func(o *options) {
+		o.retryWG = wg
 	}
 }
 
@@ -45,8 +56,8 @@ func New(
 	// on each resync, so stages/steps never retain shut-down informer factories
 	// or closed stop channels across runs, and Run executes entirely per-instance
 	// without shared global state.
-	gdstage := newRegisterStage(internalconfig.GlobalResourceKey, log, informer, plConfigs[internalconfig.GlobalResourceKey], emit, clusterID, outputFiltration, o.snapshot, stopChan)
-	ldstage := newRegisterStage(internalconfig.LocalResourceKey, log, informer, plConfigs[internalconfig.LocalResourceKey], emit, clusterID, outputFiltration, o.snapshot, stopChan)
+	gdstage := newRegisterStage(internalconfig.GlobalResourceKey, log, informer, plConfigs[internalconfig.GlobalResourceKey], emit, clusterID, outputFiltration, o.snapshot, stopChan, o.retryWG)
+	ldstage := newRegisterStage(internalconfig.LocalResourceKey, log, informer, plConfigs[internalconfig.LocalResourceKey], emit, clusterID, outputFiltration, o.snapshot, stopChan, o.retryWG)
 
 	strtInfmrs := &Stage{
 		Name:  "StartInformers",
@@ -78,6 +89,7 @@ func newRegisterStage(
 	outputFiltration internalconfig.OutputFiltrationContainer,
 	snapshot *Snapshot,
 	stopChan chan struct{},
+	retryWG *sync.WaitGroup,
 ) *Stage {
 	stage := &Stage{
 		Name:  stageName,
@@ -90,6 +102,7 @@ func newRegisterStage(
 		step := newRegisterInformerStep(log, informer, cfg, emit, clusterID, outputFiltration)
 		step.snapshot = snapshot
 		step.stopChan = stopChan
+		step.urlRetries.wg = retryWG
 		stage.AddStep(step)
 	}
 	return stage

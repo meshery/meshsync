@@ -138,8 +138,9 @@ func (h *Handler) Run() {
 
 		h.ShutdownInformer()
 
-		// Drain and shut down the active QueuingWriter after all informers have
-		// stopped emitting, so workers flush pending events and exit before Run returns.
+		// Drain any remaining output queue items after informers and tracked
+		// Service URL retries have finished exiting (ShutdownInformer normally
+		// does this already; keeping it here covers mock/nil informer paths).
 		h.drainCurrentQueue()
 
 		h.logDebugf("Run: Waiting for active session goroutines to complete...")
@@ -226,19 +227,22 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 	}
 
 	// Update informer before starting new discovery. If replacement fails, the
-	// previous informer factory may already be stopped, so drain the queue and
-	// leave discovery paused rather than restarting on a dead factory.
+	// previous informer factory may already be stopped, so wait for exiting
+	// Service URL retries, drain the queue, and leave discovery paused rather
+	// than restarting on a dead factory.
 	if err := h.updateInformer(); err != nil {
 		h.setLastDiscoveryError(discoveryErrInformerUpdate)
 		h.logError(ErrNewInformer(err))
+		h.urlRetryWg.Wait()
 		h.drainCurrentQueue()
 		return false
 	}
 	h.setLastDiscoveryError("")
-	// Drain the previous discovery run's output queue now that its informers
-	// have been shut down, then clear any resettable output cache (such as
-	// ContentDeduplicatorWriter) before starting a fresh discovery run so a
-	// resync republishes unchanged resources.
+	// Wait for the previous run's Service URL retries and drain its output
+	// queue now that its informers have been shut down, then clear any
+	// resettable output cache (such as ContentDeduplicatorWriter) before
+	// starting a fresh discovery run so a resync republishes unchanged resources.
+	h.urlRetryWg.Wait()
 	h.drainCurrentQueue()
 	if h.outputReset != nil {
 		h.outputReset()
@@ -295,6 +299,10 @@ func (h *Handler) ShutdownInformer() {
 		inf.Shutdown()
 		h.logDebugf("Shutting down informer done.")
 	}
+	// Wait for tracked Tier-1 Service URL retries while the output queue is
+	// still open so an emit that passed its stop-channel check does not hit
+	// ErrQueueClosed.
+	h.urlRetryWg.Wait()
 	h.drainCurrentQueue()
 }
 
