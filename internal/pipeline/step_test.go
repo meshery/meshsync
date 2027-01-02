@@ -136,13 +136,15 @@ func execWithin(t *testing.T, step *StartInformers, stores map[string]cache.Stor
 	}
 }
 
+func forbiddenError() *apierrors.StatusError {
+	return apierrors.NewForbidden(schema.GroupResource{Group: testPipelineGroup, Resource: gadgets}, "", errors.New("not allowed by the ClusterRole"))
+}
+
 // TestStartInformersExec_UnlistableResource covers a resource the API server
 // refuses to list. It is served, so Exec waits for it, but only until the
 // timeout: the stores of the other resources must still be handed over.
 func TestStartInformersExec_UnlistableResource(t *testing.T) {
-	var listErr atomic.Pointer[apierrors.StatusError]
-	listErr.Store(apierrors.NewForbidden(widgetGVR.GroupVersion().WithResource(gadgets).GroupResource(), "", errors.New("not allowed by the ClusterRole")))
-	factory, stores := newGadgetsFactory(listErr.Load)
+	factory, stores := newGadgetsFactory(forbiddenError)
 	stopChan := make(chan struct{})
 	defer close(stopChan)
 
@@ -207,11 +209,10 @@ func TestStartInformersExec_WaitsOutAnAPIError(t *testing.T) {
 }
 
 // TestStartInformersExec_SharedFactory covers a Tier-3 pipeline, which runs on
-// the factory of the main one. It must wait for its own resources only.
+// the factory of the main one. It must wait for its own resources only. The other
+// resource answers 403, because a 404 would end the wait for it anyway.
 func TestStartInformersExec_SharedFactory(t *testing.T) {
-	var listErr atomic.Pointer[apierrors.StatusError]
-	listErr.Store(notServedError())
-	factory, stores := newGadgetsFactory(listErr.Load)
+	factory, stores := newGadgetsFactory(forbiddenError)
 	stopChan := make(chan struct{})
 	defer close(stopChan)
 	factory.Start(stopChan)
