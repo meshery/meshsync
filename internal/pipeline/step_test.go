@@ -2,6 +2,8 @@ package pipeline
 
 import (
 	"errors"
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,6 +37,16 @@ func newTestLogger(t *testing.T) logger.Handler {
 		t.Fatalf("failed to create logger: %v", err)
 	}
 	return log
+}
+
+// warnRecorder keeps the warnings a step logs.
+type warnRecorder struct {
+	logger.Handler
+	warnings []string
+}
+
+func (r *warnRecorder) Warnf(format string, args ...any) {
+	r.warnings = append(r.warnings, fmt.Sprintf(format, args...))
 }
 
 func newWidget(name string) *unstructured.Unstructured {
@@ -163,6 +175,51 @@ func TestStartInformersExec_ClosedStopChan(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("Exec blocked on a closed stopChan; WaitForCacheSync must unblock on stop")
+	}
+}
+
+// TestStartInformersExec_OnStartedData covers what Exec does with the data of
+// the earlier stages when it has to hand over the stores: a type it can't use
+// must leave a warning, and no data at all (no informer registered) must not.
+func TestStartInformersExec_OnStartedData(t *testing.T) {
+	stores := map[string]cache.Store{widgetGVR.Resource: cache.NewStore(cache.MetaNamespaceKeyFunc)}
+	for _, tc := range []struct {
+		name        string
+		req         *Request
+		wantCalls   int
+		wantWarning string // empty when nothing must be logged
+	}{
+		{"store map is handed over", &Request{Data: stores}, 1, ""},
+		{"unexpected type logs a warning", &Request{Data: []cache.Store{}}, 0, "[]cache.Store"},
+		{"no data logs nothing", &Request{}, 0, ""},
+		{"no request logs nothing", nil, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			factory, _ := newSeededFactory(t)
+			stopChan := make(chan struct{})
+			defer close(stopChan)
+
+			log := &warnRecorder{Handler: newTestLogger(t)}
+			calls := 0
+			step := newStartInformersStep(stopChan, log, factory)
+			step.onStarted = func(map[string]cache.Store) { calls++ }
+
+			if res := step.Exec(tc.req); res.Error != nil {
+				t.Fatalf("Exec returned error: %v", res.Error)
+			}
+			if calls != tc.wantCalls {
+				t.Errorf("onStarted calls = %d, want %d", calls, tc.wantCalls)
+			}
+			if tc.wantWarning == "" {
+				if len(log.warnings) != 0 {
+					t.Errorf("unexpected warnings: %q", log.warnings)
+				}
+				return
+			}
+			if len(log.warnings) != 1 || !strings.Contains(log.warnings[0], tc.wantWarning) {
+				t.Errorf("warnings = %q, want one that names the type %s", log.warnings, tc.wantWarning)
+			}
+		})
 	}
 }
 
