@@ -232,7 +232,8 @@ func (w *QueuingWriter) startWorkers() {
 //     new map entry).
 //   - New ADD/UPDATE keys when len(w.pending) >= QueueSize are dropped
 //     immediately with a metric increment and rate-limited warning so informer
-//     goroutines never stall under broker outage or rollout bursts.
+//     goroutines never stall under broker outage or rollout bursts. Write then
+//     returns ErrQueueFull, so the caller can send the event again.
 //   - DELETE events are NEVER dropped: a lost delete causes permanent state
 //     divergence in Meshery Server. At capacity, a new DELETE waits up to
 //     DeleteBlockTimeout for a slot to open and is accepted anyway if the
@@ -265,6 +266,7 @@ func (w *QueuingWriter) Write(
 		w.mu.Unlock()
 		if dropped {
 			w.metrics.IncDrops(DropReasonQueueFull)
+			return ErrQueueFull()
 		}
 		return err
 	}

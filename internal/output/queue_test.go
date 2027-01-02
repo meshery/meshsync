@@ -355,17 +355,18 @@ func TestQueuingWriter_OverflowDropsAddButPreservesDelete(t *testing.T) {
 	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p1", "1"), broker.Add, cfg))
 	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p2", "1"), broker.Add, cfg))
 
-	// A 3rd distinct Add at capacity must be dropped and counted in metrics.
-	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3-dropped", "1"), broker.Add, cfg))
-	assert.Equal(t, 1, metrics.dropCount(DropReasonQueueFull))
+	// A 3rd distinct key at capacity must be dropped, reported and counted in metrics.
+	assert.True(t, IsQueueFull(qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3-dropped", "1"), broker.Add, cfg)))
+	assert.True(t, IsQueueFull(qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3-dropped", "2"), broker.Update, cfg)))
+	assert.Equal(t, 2, metrics.dropCount(DropReasonQueueFull))
 
 	// An Update to an already-queued key must still coalesce (not dropped).
 	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p1", "2"), broker.Update, cfg))
-	assert.Equal(t, 1, metrics.dropCount(DropReasonQueueFull))
+	assert.Equal(t, 2, metrics.dropCount(DropReasonQueueFull))
 
 	// A Delete for a new key at capacity must NOT be dropped even when waiting times out.
 	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p4-deleted", "9"), broker.Delete, cfg))
-	assert.Equal(t, 1, metrics.dropCount(DropReasonQueueFull))
+	assert.Equal(t, 2, metrics.dropCount(DropReasonQueueFull))
 
 	qw.startWorkers()
 	qw.Shutdown(true)
@@ -400,7 +401,7 @@ func TestQueuingWriter_UpdateAfterCapacityDroppedAddIsSentAsAdd(t *testing.T) {
 	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p2", "1"), broker.Add, cfg))
 
 	// A new key's Add at capacity is dropped, so Meshery never receives it.
-	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "1"), broker.Add, cfg))
+	require.True(t, IsQueueFull(qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "1"), broker.Add, cfg)))
 	require.Equal(t, 1, metrics.dropCount(DropReasonQueueFull))
 
 	// Free a slot as a worker would, then update the dropped key.
@@ -456,7 +457,7 @@ func TestQueuingWriter_InFlightDeletePreservesNewerDroppedAdd(t *testing.T) {
 	downstream.writeFn = func(_ model.KubernetesResource, event broker.EventType, _ config.PipelineConfig) error {
 		if event == broker.Delete {
 			require.NoError(t, qw.Write(other, broker.Add, cfg))
-			require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "2"), broker.Add, cfg))
+			require.True(t, IsQueueFull(qw.Write(queueTestResource("v1", testQueueKindPod, "default", "web-0", "2"), broker.Add, cfg)))
 		}
 		return nil
 	}
@@ -488,7 +489,7 @@ func TestQueuingWriter_DeleteAfterCapacityDroppedAddStaysDelete(t *testing.T) {
 	first := queueTestResource("v1", testQueueKindPod, "default", "p1", "1")
 	require.NoError(t, qw.Write(first, broker.Add, cfg))
 	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p2", "1"), broker.Add, cfg))
-	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "1"), broker.Add, cfg))
+	require.True(t, IsQueueFull(qw.Write(queueTestResource("v1", testQueueKindPod, "default", "p3", "1"), broker.Add, cfg)))
 	require.Equal(t, 1, metrics.dropCount(DropReasonQueueFull))
 
 	key := queuedKeyFor(first)
@@ -1303,7 +1304,7 @@ func TestQueuingWriter_UpdateAfterAddDroppedBehindParkedDelete(t *testing.T) {
 	}()
 	<-parked
 	// The queue is full, so the recreated object's Add is dropped.
-	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "recreated", "2"), broker.Add, cfg))
+	require.True(t, IsQueueFull(qw.Write(queueTestResource("v1", testQueueKindPod, "default", "recreated", "2"), broker.Add, cfg)))
 	timerCh <- time.Now()
 	require.NoError(t, <-done)
 
