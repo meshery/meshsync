@@ -281,7 +281,6 @@ func (h *Handler) runInfraDetectionAndTier3WithStop(
 		h.ShutdownTier3Pipelines()
 		return
 	}
-
 	detected := infra.Detect(stores, h.infraSignatures())
 	desired, delegated := classifyDetectedInfra(discoveryCfg, detected)
 

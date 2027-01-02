@@ -15,11 +15,13 @@
 package meshsync
 
 import (
+	"context"
 	"fmt"
 
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
+	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/internal/output"
 	"github.com/meshery/meshsync/internal/pipeline"
 	"github.com/meshery/meshsync/pkg/model"
@@ -122,6 +124,28 @@ func (h *Handler) loadPipelineConfigs() (map[string]config.PipelineConfigs, erro
 	return pipelineConfigs, nil
 }
 
+// abortIfPipelineCanceledLocked reports whether pipelineCh is closed while
+// h.lifecycleMu is held. It marks any active one-shot snapshot failed with
+// context.Canceled so Finish() does not report Complete=true after skipping
+// store updates and Tier-3 discovery. It leaves currentQueue open so lifecycle
+// callers (Run and restartDiscovery) drain it only after shutting down the
+// informer, preventing an in-flight informer callback (such as DELETE) from
+// losing its event.
+func (h *Handler) abortIfPipelineCanceledLocked(pipelineCh <-chan struct{}) bool {
+	if !stopChannelClosed(pipelineCh) {
+		return false
+	}
+	h.Snapshot.Fail(context.Canceled)
+	h.logDebugf("startDiscovery: pipeline canceled before completing sync, keeping previous stores")
+	return true
+}
+
+func (h *Handler) abortIfPipelineCanceled(pipelineCh <-chan struct{}) bool {
+	h.lifecycleMu.Lock()
+	defer h.lifecycleMu.Unlock()
+	return h.abortIfPipelineCanceledLocked(pipelineCh)
+}
+
 func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	pipelineConfigs, err := h.loadPipelineConfigs()
 	if err != nil {
@@ -137,54 +161,116 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 		return
 	}
 
+	if h.abortIfPipelineCanceled(pipelineCh) {
+		return
+	}
+
 	emit := h.prepareRunEmit()
 	h.logDebugf("Pipeline started")
 	pipelineConfigs = h.Snapshot.Admit(pipelineConfigs, h.outputFiltration.ResourceSet)
 	pl := pipeline.New(h.Log, inf, emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot))
 	result := pl.Run()
+	h.applyDiscoveryResult(pipelineCh, result)
+}
+
+func (h *Handler) applyDiscoveryResult(pipelineCh chan struct{}, result *pipeline.Result) {
 	if result == nil {
+		if h.abortIfPipelineCanceled(pipelineCh) {
+			return
+		}
 		h.drainCurrentQueue()
 		h.failDiscovery(ErrNewPipeline(ErrNilPipelineResult()))
 		return
 	}
 	if result.Error != nil {
+		if h.abortIfPipelineCanceled(pipelineCh) {
+			return
+		}
 		h.drainCurrentQueue()
 		h.failDiscovery(ErrNewPipeline(result.Error))
 		return
 	}
-
-	if stopChannelClosed(pipelineCh) {
-		return
-	}
-
 	if result.Data == nil {
-		// No informer was registered: the watch-list (or the output resource
-		// filter) selects nothing. Replace the previous snapshot so stores of
-		// kinds no longer watched are not served to informer-store requests.
-		h.setStores(map[string]cache.Store{})
-		h.reconcileDelegatedInfra(nil)
-		h.ShutdownTier3Pipelines()
-		h.drainCurrentQueue()
+		h.applyEmptyDiscoveryResult(pipelineCh)
 		return
 	}
+
 	data, ok := result.Data.(map[string]cache.Store)
 	if !ok || data == nil {
+		if h.abortIfPipelineCanceled(pipelineCh) {
+			return
+		}
 		// handle error: type mismatch or nil
 		h.drainCurrentQueue()
 		h.failDiscovery(ErrNewPipeline(fmt.Errorf("unexpected type or nil data for result.Data")))
 		return
 	}
+	h.applyDiscoveryStores(pipelineCh, data)
+}
 
-	h.setStores(data)
-	h.setLastDiscoveryError("")
-	h.sendInventories(pipelineCh, data)
-	if discoveryCfg := h.loadDiscoveryConfig(); discoveryCfg != nil {
-		h.runInfraDetectionAndTier3WithStop(pipelineCh, discoveryCfg, data)
-		h.waitForSnapshotTier3()
+func (h *Handler) applyEmptyDiscoveryResult(pipelineCh chan struct{}) {
+	h.lifecycleMu.Lock()
+	if h.abortIfPipelineCanceledLocked(pipelineCh) {
+		h.lifecycleMu.Unlock()
+		h.finishInitialTier3Adds(pipelineCh, nil)
 		return
 	}
+	// No informer was registered: the watch-list (or the output resource
+	// filter) selects nothing. Replace the previous snapshot so stores of
+	// kinds no longer watched are not served to informer-store requests.
+	h.setStores(map[string]cache.Store{})
 	h.reconcileDelegatedInfra(nil)
+	h.lifecycleMu.Unlock()
+
 	h.ShutdownTier3Pipelines()
+	h.drainCurrentQueue()
+}
+
+func (h *Handler) applyDiscoveryStores(pipelineCh chan struct{}, data map[string]cache.Store) {
+	discoveryCfg := h.loadDiscoveryConfig()
+	tiered := discoveryCfg != nil && discoveryCfg.Mode == config.DiscoveryModeTiered
+	var (
+		detected        []infra.DetectedInfra
+		desired         map[string]infra.DetectedInfra
+		delegated       map[string]infra.DetectedInfra
+		pipelineConfigs map[string]config.PipelineConfigs
+		cfgErr          error
+	)
+	if tiered {
+		detected = infra.Detect(data, h.infraSignatures())
+		desired, delegated = classifyDetectedInfra(discoveryCfg, detected)
+		pipelineConfigs, cfgErr = h.loadPipelineConfigs()
+	}
+
+	h.lifecycleMu.Lock()
+	if h.abortIfPipelineCanceledLocked(pipelineCh) {
+		h.lifecycleMu.Unlock()
+		h.finishInitialTier3Adds(pipelineCh, nil)
+		return
+	}
+	h.setStores(data)
+	h.setLastDiscoveryError("")
+	if !tiered {
+		h.reconcileDelegatedInfra(nil)
+	} else {
+		h.reconcileDelegatedInfra(delegated)
+		if cfgErr == nil {
+			h.reconcileTier3Managers(desired, pipelineConfigs)
+			h.finishInitialTier3Adds(pipelineCh, detected)
+		}
+	}
+	h.lifecycleMu.Unlock()
+
+	h.sendInventories(pipelineCh, data)
+	if !tiered {
+		h.ShutdownTier3Pipelines()
+		return
+	}
+	if cfgErr != nil {
+		h.failDiscovery(cfgErr)
+		return
+	}
+	h.waitForSnapshotTier3()
 }
 
 // failDiscovery logs an error that ended a discovery run and reports it to the

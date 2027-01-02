@@ -1,6 +1,8 @@
 package meshsync
 
 import (
+	"context"
+	"errors"
 	"os"
 	"time"
 
@@ -128,13 +130,17 @@ func snapshotError(log logger.Handler, result pipeline.SnapshotResult) error {
 		logInfof(log, "meshsync: skipped, not available in this cluster: %q", result.Skipped)
 	}
 	switch {
-	case result.Err != nil:
+	case result.Err != nil && !errors.Is(result.Err, context.Canceled):
 		return result.Err
 	case !result.Complete:
+		cause := result.Cause
+		if errors.Is(result.Err, context.Canceled) && !errors.Is(cause, context.Canceled) {
+			cause = errors.Join(cause, result.Err)
+		}
 		return &IncompleteSyncError{
 			Missing:     result.Missing,
 			WriteFailed: result.WriteFailed,
-			cause:       result.Cause,
+			cause:       cause,
 		}
 	}
 	logInfof(log, "meshsync: snapshot complete, %d resource types loaded", result.Loaded)
