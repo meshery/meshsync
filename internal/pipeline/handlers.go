@@ -5,6 +5,7 @@ import (
 
 	"github.com/meshery/meshkit/broker"
 	internalconfig "github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/output"
 	"github.com/meshery/meshsync/pkg/model"
 	"golang.org/x/exp/slices"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -138,15 +139,22 @@ func (ri *RegisterInformer) publishItem(obj *unstructured.Unstructured, evtype b
 
 	k8sResource := model.ParseList(*obj, evtype, ri.clusterID)
 
-	if err := ri.snapshot.write(config.Name, func() error {
+	err := ri.snapshot.write(config.Name, func() error {
 		return ri.emit(model.NewKubernetesDiscoveredResource(k8sResource, ri.clusterID), evtype, config)
-	}); err != nil {
+	})
+	// The queue already counts and logs the events it drops.
+	dropped := output.IsQueueFull(err)
+	if err != nil && !dropped {
 		ri.logError(ErrWriteOutput(config.Name, err))
 		return err
 	}
 
 	if evtype != broker.Delete {
-		ri.retryServiceURLs(obj, model.ServiceURLs(k8sResource))
+		var sent []string
+		if !dropped {
+			sent = model.ServiceURLs(k8sResource)
+		}
+		ri.retryServiceURLs(obj, sent)
 	}
 	return nil
 }

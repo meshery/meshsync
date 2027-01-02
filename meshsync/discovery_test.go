@@ -67,6 +67,7 @@ const (
 	k8sKeyMetadata   = "metadata"
 	k8sKeyNamespace  = "namespace"
 	testPodsResource = "pods"
+	testPodListKind  = "PodList"
 )
 
 func TestStartDiscoveryNilLogWithNonEmptyPipelineAndPodEventDoesNotPanic(t *testing.T) {
@@ -96,7 +97,7 @@ func TestStartDiscoveryNilLogWithNonEmptyPipelineAndPodEventDoesNotPanic(t *test
 	podsGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: testPodsResource}
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
 		runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{podsGVR: "PodList"},
+		map[schema.GroupVersionResource]string{podsGVR: testPodListKind},
 		pod,
 	)
 	h.informer = GetDynamicInformer(h.Config, client, func(*metav1.ListOptions) {})
@@ -129,6 +130,7 @@ func assertCanceledDiscoverySideEffectsUnchanged(
 	h *Handler,
 	existing cache.Store,
 	tier3Started *atomic.Bool,
+	br *mockTier3Broker,
 ) {
 	t.Helper()
 	h.storesMu.RLock()
@@ -139,6 +141,9 @@ func assertCanceledDiscoverySideEffectsUnchanged(
 	}
 	if tier3Started.Load() {
 		t.Fatal("tier3Starter must not run for a canceled discovery pipeline")
+	}
+	if br != nil && br.attemptCount() != 0 {
+		t.Fatalf("broker publish attempts = %d, want 0 on canceled discovery pipeline", br.attemptCount())
 	}
 	h.tier3Mu.Lock()
 	managersCount := len(h.tier3Managers)
@@ -172,6 +177,8 @@ func TestStartDiscovery_ClosedPipelineChPreservesStoresAndSkipsTier3(t *testing.
 		tier3Started.Store(true)
 	}
 
+	br := &mockTier3Broker{}
+	h.Broker = br
 	existing := cache.NewStore(cache.MetaNamespaceKeyFunc)
 	h.setStores(map[string]cache.Store{testPodsPipeline: existing})
 	h.tier3Delegated = map[string]infra.DetectedInfra{
@@ -182,7 +189,7 @@ func TestStartDiscovery_ClosedPipelineChPreservesStoresAndSkipsTier3(t *testing.
 	close(pipelineCh)
 	h.startDiscovery(pipelineCh)
 
-	assertCanceledDiscoverySideEffectsUnchanged(t, h, existing, &tier3Started)
+	assertCanceledDiscoverySideEffectsUnchanged(t, h, existing, &tier3Started, br)
 }
 
 func TestStartDiscovery_CanceledDuringSyncPreservesStores(t *testing.T) {
@@ -201,7 +208,7 @@ func TestStartDiscovery_CanceledDuringSyncPreservesStores(t *testing.T) {
 	podsGVR := schema.GroupVersionResource{Group: "", Version: "v1", Resource: testPodsResource}
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
 		runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{podsGVR: "PodList"},
+		map[schema.GroupVersionResource]string{podsGVR: testPodListKind},
 	)
 
 	h.SetEmitFunc(func(model.DiscoveredResource, broker.EventType, config.PipelineConfig) error {
@@ -229,6 +236,8 @@ func TestStartDiscovery_CanceledDuringSyncPreservesStores(t *testing.T) {
 		tier3Started.Store(true)
 	}
 
+	br := &mockTier3Broker{}
+	h.Broker = br
 	existing := cache.NewStore(cache.MetaNamespaceKeyFunc)
 	h.setStores(map[string]cache.Store{testPodsPipeline: existing})
 	h.tier3Delegated = map[string]infra.DetectedInfra{
@@ -248,7 +257,7 @@ func TestStartDiscovery_CanceledDuringSyncPreservesStores(t *testing.T) {
 	if remainingQueue == nil {
 		t.Fatal("expected currentQueue to remain open until informer shutdown")
 	}
-	assertCanceledDiscoverySideEffectsUnchanged(t, h, existing, &tier3Started)
+	assertCanceledDiscoverySideEffectsUnchanged(t, h, existing, &tier3Started, br)
 
 	h.ShutdownInformer()
 	h.drainCurrentQueue()
@@ -278,6 +287,8 @@ func TestApplyDiscoveryResult_CancelUnderLifecycleMuSkipsStoresAndTier3(t *testi
 		h.tier3Starter = func(string, map[string]config.PipelineConfigs, chan struct{}) {
 			tier3Started.Store(true)
 		}
+		br := &mockTier3Broker{}
+		h.Broker = br
 		existing := cache.NewStore(cache.MetaNamespaceKeyFunc)
 		replacement := cache.NewStore(cache.MetaNamespaceKeyFunc)
 		h.setStores(map[string]cache.Store{testPodsPipeline: existing})
@@ -312,7 +323,7 @@ func TestApplyDiscoveryResult_CancelUnderLifecycleMuSkipsStoresAndTier3(t *testi
 			t.Fatal("timed out waiting for applyDiscoveryResult to return")
 		}
 
-		assertCanceledDiscoverySideEffectsUnchanged(t, h, existing, &tier3Started)
+		assertCanceledDiscoverySideEffectsUnchanged(t, h, existing, &tier3Started, br)
 	})
 
 	t.Run("empty result", func(t *testing.T) {
@@ -321,6 +332,8 @@ func TestApplyDiscoveryResult_CancelUnderLifecycleMuSkipsStoresAndTier3(t *testi
 		h.tier3Starter = func(string, map[string]config.PipelineConfigs, chan struct{}) {
 			tier3Started.Store(true)
 		}
+		br := &mockTier3Broker{}
+		h.Broker = br
 		existing := cache.NewStore(cache.MetaNamespaceKeyFunc)
 		h.setStores(map[string]cache.Store{testPodsPipeline: existing})
 		h.tier3Delegated = map[string]infra.DetectedInfra{
@@ -331,7 +344,7 @@ func TestApplyDiscoveryResult_CancelUnderLifecycleMuSkipsStoresAndTier3(t *testi
 		close(pipelineCh)
 		h.applyDiscoveryResult(pipelineCh, &pipeline.Result{Data: nil})
 
-		assertCanceledDiscoverySideEffectsUnchanged(t, h, existing, &tier3Started)
+		assertCanceledDiscoverySideEffectsUnchanged(t, h, existing, &tier3Started, br)
 	})
 }
 

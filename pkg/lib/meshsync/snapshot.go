@@ -134,8 +134,8 @@ func snapshotError(log logger.Handler, result pipeline.SnapshotResult) error {
 		return result.Err
 	case !result.Complete:
 		cause := result.Cause
-		if cause == nil {
-			cause = result.Err
+		if errors.Is(result.Err, context.Canceled) && !errors.Is(cause, context.Canceled) {
+			cause = errors.Join(cause, result.Err)
 		}
 		return &IncompleteSyncError{
 			Missing:     result.Missing,

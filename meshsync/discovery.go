@@ -212,6 +212,7 @@ func (h *Handler) applyEmptyDiscoveryResult(pipelineCh chan struct{}) {
 	h.lifecycleMu.Lock()
 	if h.abortIfPipelineCanceledLocked(pipelineCh) {
 		h.lifecycleMu.Unlock()
+		h.finishInitialTier3Adds(pipelineCh, nil)
 		return
 	}
 	// No informer was registered: the watch-list (or the output resource
@@ -236,13 +237,15 @@ func (h *Handler) applyDiscoveryStores(pipelineCh chan struct{}, data map[string
 		cfgErr          error
 	)
 	if tiered {
-		detected, desired, delegated = h.detectTieredInfra(discoveryCfg, data)
+		detected = infra.Detect(data, h.infraSignatures())
+		desired, delegated = classifyDetectedInfra(discoveryCfg, detected)
 		pipelineConfigs, cfgErr = h.loadPipelineConfigs()
 	}
 
 	h.lifecycleMu.Lock()
 	if h.abortIfPipelineCanceledLocked(pipelineCh) {
 		h.lifecycleMu.Unlock()
+		h.finishInitialTier3Adds(pipelineCh, nil)
 		return
 	}
 	h.setStores(data)
@@ -253,7 +256,7 @@ func (h *Handler) applyDiscoveryStores(pipelineCh chan struct{}, data map[string
 		h.reconcileDelegatedInfra(delegated)
 		if cfgErr == nil {
 			h.reconcileTier3Managers(desired, pipelineConfigs)
-			h.finishInitialTier3Adds(detected)
+			h.finishInitialTier3Adds(pipelineCh, detected)
 		}
 	}
 	h.lifecycleMu.Unlock()

@@ -381,6 +381,49 @@ func TestHealthServerInventoryz(t *testing.T) {
 	}
 }
 
+func TestHealthServerDedupMetrics(t *testing.T) {
+	h := newHealthServer()
+	srv := httptest.NewServer(h.handler())
+	defer srv.Close()
+
+	// When content deduplication is disabled, no dedup series are emitted.
+	if strings.Contains(fetchMetrics(t, srv.URL), "meshsync_dedup_") {
+		t.Fatalf("expected meshsync_dedup_* to be omitted when provider is unset")
+	}
+
+	h.setDedupProvider(func() DedupStats {
+		return DedupStats{
+			ForwardedTotal:  15,
+			SuppressedTotal: 42,
+			EvictionsTotal:  3,
+			ResetsTotal:     1,
+			HashErrorsTotal: 2,
+			CacheEntries:    100,
+			CacheMaxEntries: 10000,
+		}
+	})
+
+	metrics := fetchMetrics(t, srv.URL)
+	for _, want := range []string{
+		"meshsync_dedup_forwarded_total 15\n",
+		"meshsync_dedup_suppressed_total 42\n",
+		"meshsync_dedup_evictions_total 3\n",
+		"meshsync_dedup_resets_total 1\n",
+		"meshsync_dedup_hash_errors_total 2\n",
+		"meshsync_dedup_cache_entries 100\n",
+		"meshsync_dedup_cache_max_entries 10000\n",
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Fatalf("missing %q in /metrics output:\n%s", want, metrics)
+		}
+	}
+
+	h.setDedupProvider(nil)
+	if strings.Contains(fetchMetrics(t, srv.URL), "meshsync_dedup_") {
+		t.Fatalf("expected meshsync_dedup_* to be omitted after clearing provider")
+	}
+}
+
 func TestHealthServerStartRapidSequentialBindDoesNotLeak(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	log := newLibTestLogger(t)
