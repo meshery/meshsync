@@ -100,7 +100,7 @@ func receiveConnection(t *testing.T, accepted <-chan acceptResult) net.Conn {
 	select {
 	case result := <-accepted:
 		if result.err != nil {
-			t.Fatalf("accept dual-stack localhost connection: %v", result.err)
+			t.Fatalf("accept localhost connection: %v", result.err)
 		}
 		return result.conn
 	case <-time.After(5 * time.Second):
