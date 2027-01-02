@@ -16,6 +16,8 @@ package meshsync
 
 import (
 	"cmp"
+	"context"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -25,8 +27,20 @@ import (
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/internal/pipeline"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/cache"
+)
+
+const (
+	// crdPageSize is small because a CRD carries its schema and can be 1 MB.
+	crdPageSize = 50
+	// crdListTimeout is for an API server that stops answering.
+	crdListTimeout = 2 * time.Minute
+	// crdRetryDelay is the first wait after a failed list; it doubles up to crdRetryMaxDelay.
+	crdRetryDelay    = 5 * time.Second
+	crdRetryMaxDelay = 5 * time.Minute
 )
 
 type tier3Pipeline struct {
@@ -92,6 +106,13 @@ func (h *Handler) loadDiscoveryConfigLocked() *config.DiscoveryConfig {
 		return nil
 	}
 	return &stored
+}
+
+// currentBlackList returns a copy of the watch-list blacklist.
+func (h *Handler) currentBlackList() []string {
+	h.configMu.Lock()
+	defer h.configMu.Unlock()
+	return slices.Clone(h.BlackList)
 }
 
 func isBlacklisted(blackList []string, name string) bool {
@@ -258,6 +279,102 @@ func (h *Handler) infraSignatures() []infra.InfraSignature {
 	return infra.DefaultSignatures()
 }
 
+// infraDetectionStores returns the stores to detect infrastructure in: those of
+// the discovery run, and the installed CRDs if the run does not watch them. The
+// watch-list decides what MeshSync publishes, and tiered mode has to find the
+// infrastructure either way, so these CRDs are read for detection only.
+//
+// A failed read is tried again until the run ends, because a resync has stopped the
+// Tier-3 pipelines by then and nothing else would start them again. A one-shot run
+// fails instead: it has a deadline, and its caller sees the error.
+//
+// It returns false if the CRDs could not be read. Then nothing is known about
+// the infrastructure, and what was detected before must stay as it is.
+func (h *Handler) infraDetectionStores(runCh <-chan struct{}, discoveryCfg *config.DiscoveryConfig, stores map[string]cache.Store) (map[string]cache.Store, bool) {
+	if discoveryCfg.Mode != config.DiscoveryModeTiered || watchesCRDs(stores) {
+		return stores, true
+	}
+	if h.kubeClient == nil || h.kubeClient.DynamicKubeClient == nil {
+		h.failDiscovery(ErrNilClient())
+		return nil, false
+	}
+
+	ctx, cancel := h.sessionContext(runCh)
+	defer cancel()
+	delay := cmp.Or(h.crdRetryDelay, crdRetryDelay)
+	for {
+		crds, err := h.listCRDs(ctx)
+		if err == nil {
+			h.setLastDiscoveryError("") // of a read that failed before this one
+			detectionStores := map[string]cache.Store{infra.CRDDefinitionsStoreKey: crds}
+			maps.Copy(detectionStores, stores)
+			return detectionStores, true
+		}
+		if ctx.Err() == nil {
+			h.failDiscovery(ErrListCRDs(err))
+			if h.Snapshot != nil {
+				return nil, false
+			}
+		}
+		if !sleepContext(ctx, delay) {
+			// The run ended, or the handler stopped. That is no failure of the list, but
+			// a one-shot run has not looked for the infrastructure then.
+			h.Snapshot.Interrupt()
+			return nil, false
+		}
+		delay = min(2*delay, crdRetryMaxDelay)
+	}
+}
+
+// watchesCRDs reports whether the discovery run keeps the installed CRDs in a store.
+func watchesCRDs(stores map[string]cache.Store) bool {
+	return stores[infra.CRDDefinitionsStoreKey] != nil || stores[infra.LegacyCRDDefinitionsStoreKey] != nil
+}
+
+// sleepContext waits for delay. It returns false if ctx ends first.
+func sleepContext(ctx context.Context, delay time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(delay):
+		return true
+	}
+}
+
+// listCRDs reads all CRDs, a page at a time. The API server forgets where a list
+// was after some minutes; the list starts from the beginning then, once.
+func (h *Handler) listCRDs(ctx context.Context) (cache.Store, error) {
+	ctx, cancel := context.WithTimeout(ctx, crdListTimeout)
+	defer cancel()
+	crds, err := h.listCRDPages(ctx)
+	if apierrors.IsGone(err) || apierrors.IsResourceExpired(err) {
+		return h.listCRDPages(ctx)
+	}
+	return crds, err
+}
+
+func (h *Handler) listCRDPages(ctx context.Context) (cache.Store, error) {
+	crds := cache.NewStore(cache.MetaNamespaceKeyFunc)
+	options := metav1.ListOptions{Limit: crdPageSize}
+	for {
+		page, err := h.kubeClient.DynamicKubeClient.Resource(crdResource).List(ctx, options)
+		if err != nil {
+			return nil, err
+		}
+		for i := range page.Items {
+			if err := crds.Add(&page.Items[i]); err != nil {
+				return nil, err
+			}
+		}
+		if options.Continue = page.GetContinue(); options.Continue == "" {
+			return crds, nil
+		}
+	}
+}
+
 // runInfraDetectionAndTier3 detects installed infrastructure from already-synced
 // informer stores, starts scoped Tier-3 pipelines for newly detected and
 // enabled infrastructure, and stops/removes pipelines for infrastructure that
@@ -301,7 +418,7 @@ func (h *Handler) runInfraDetectionAndTier3WithStop(
 		return
 	}
 
-	h.reconcileTier3Managers(desired, pipelineConfigs)
+	h.reconcileTier3Managers(desired, pipelineConfigs, h.currentBlackList())
 	if stopChannelClosed(pipelineCh) {
 		// Re-check after reconciling so managers started while pipelineCh
 		// closed are stopped before waitForSnapshotTier3 waits on tier3Wg (and
@@ -625,7 +742,7 @@ func equalDetectedInfra(a, b infra.DetectedInfra) bool {
 		slices.Equal(a.MatchedLabelPairs, b.MatchedLabelPairs)
 }
 
-func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra, pipelineConfigs map[string]config.PipelineConfigs) {
+func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra, pipelineConfigs map[string]config.PipelineConfigs, blackList []string) {
 	h.tier3Mu.Lock()
 	if h.tier3Managers == nil {
 		h.tier3Managers = make(map[string]*tier3Pipeline)
@@ -641,7 +758,7 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 	}
 
 	for name, d := range desired {
-		scoped := scopedTier3Configs(d, pipelineConfigs)
+		scoped := scopedTier3Configs(d, pipelineConfigs, blackList)
 		nextEntries := normalizeScopedEntries(scoped)
 		if mgr, running := h.tier3Managers[name]; running {
 			if equalPipelineConfigs(mgr.entries, nextEntries) {
@@ -720,23 +837,10 @@ func equalPipelineConfigs(a, b config.PipelineConfigs) bool {
 // from d.MatchedCRDs so standard startup and reload paths (which populate only
 // "global" and "local") work out of the box. Any resource already registered in
 // the primary global or local pipeline is skipped to avoid attaching duplicate
-// event handlers to the same shared informer.
-func scopedTier3Configs(d infra.DetectedInfra, all map[string]config.PipelineConfigs) map[string]config.PipelineConfigs {
-	var raw config.PipelineConfigs
-	if d.Tier3ResourceKey != "" && len(all) > 0 && len(all[d.Tier3ResourceKey]) > 0 {
-		raw = slices.Clone(all[d.Tier3ResourceKey])
-	} else if len(d.MatchedCRDs) > 0 {
-		raw = make(config.PipelineConfigs, 0, len(d.MatchedCRDs))
-		for _, crd := range d.MatchedCRDs {
-			raw = append(raw, config.PipelineConfig{
-				Name:      crd,
-				PublishTo: config.DefaultPublishingSubject,
-				Events:    config.DefaultEvents,
-				Tier:      config.Tier3,
-			})
-		}
-	}
-
+// event handlers to the same shared informer. A derived entry that the watch-list
+// blacklists is skipped too; the infrastructure's other entries stay.
+func scopedTier3Configs(d infra.DetectedInfra, all map[string]config.PipelineConfigs, blackList []string) map[string]config.PipelineConfigs {
+	raw := tier3Entries(d, all, blackList)
 	global := all[config.GlobalResourceKey]
 	local := all[config.LocalResourceKey]
 	entries := make(config.PipelineConfigs, 0, len(raw))
@@ -752,6 +856,27 @@ func scopedTier3Configs(d infra.DetectedInfra, all map[string]config.PipelineCon
 	return map[string]config.PipelineConfigs{
 		config.LocalResourceKey: entries,
 	}
+}
+
+// tier3Entries returns the configured entries of a detected infrastructure or, if
+// there are none, entries derived from its CRDs without the blacklisted ones.
+func tier3Entries(d infra.DetectedInfra, all map[string]config.PipelineConfigs, blackList []string) config.PipelineConfigs {
+	if d.Tier3ResourceKey != "" && len(all[d.Tier3ResourceKey]) > 0 {
+		return slices.Clone(all[d.Tier3ResourceKey])
+	}
+	entries := make(config.PipelineConfigs, 0, len(d.MatchedCRDs))
+	for _, crd := range d.MatchedCRDs {
+		if isBlacklisted(blackList, crd) {
+			continue
+		}
+		entries = append(entries, config.PipelineConfig{
+			Name:      crd,
+			PublishTo: config.DefaultPublishingSubject,
+			Events:    config.DefaultEvents,
+			Tier:      config.Tier3,
+		})
+	}
+	return entries
 }
 
 func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]config.PipelineConfigs, stopCh chan struct{}) {

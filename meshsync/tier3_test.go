@@ -41,16 +41,17 @@ import (
 )
 
 const (
-	testWaitTimeout    = 2 * time.Second
-	testIstioGroup     = "networking.istio.io"
-	testIstioVSPlural  = "virtualservices"
-	testIstioGWPlural  = "gateways"
-	testIstioVSVersion = "v1beta1"
-	testPromGroup      = "monitoring.coreos.com"
-	testPromPlural     = "prometheuses"
-	testPromVersion    = "v1"
-	testIstioVSName    = "virtualservices.v1beta1.networking.istio.io"
-	testIstioGWName    = "gateways.v1beta1.networking.istio.io"
+	testWaitTimeout     = 2 * time.Second
+	testIstioGroup      = "networking.istio.io"
+	testIstioVSPlural   = "virtualservices"
+	testIstioVSListKind = "VirtualServiceList"
+	testIstioGWPlural   = "gateways"
+	testIstioVSVersion  = "v1beta1"
+	testPromGroup       = "monitoring.coreos.com"
+	testPromPlural      = "prometheuses"
+	testPromVersion     = "v1"
+	testIstioVSName     = "virtualservices.v1beta1.networking.istio.io"
+	testIstioGWName     = "gateways.v1beta1.networking.istio.io"
 )
 
 func newTestCRDStore(t *testing.T, crds ...struct {
@@ -411,7 +412,7 @@ func TestTier3_DerivesEntriesWhenOnlyGlobalLocalConfigured(t *testing.T) {
 		Tier3ResourceKey: infra.InfraIstio,
 	}, map[string]config.PipelineConfigs{
 		config.GlobalResourceKey: {{Name: testIstioVSName, PublishTo: config.DefaultPublishingSubject, Events: config.DefaultEvents}},
-	}))
+	}, nil))
 }
 
 func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {
@@ -422,7 +423,7 @@ func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {
 	}
 	scheme := runtime.NewScheme()
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
-		vsGVR: "VirtualServiceList",
+		vsGVR: testIstioVSListKind,
 	})
 	inf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynClient, 0, "", nil)
 
@@ -440,7 +441,7 @@ func TestTier3_RealPipelineRegistersScopedInformer(t *testing.T) {
 		Name:             infra.InfraIstio,
 		MatchedCRDs:      []string{testIstioVSName},
 		Tier3ResourceKey: infra.InfraIstio,
-	}, prodConfigs)
+	}, prodConfigs, nil)
 	require.Contains(t, scoped, config.LocalResourceKey)
 
 	stopCh := make(chan struct{})
@@ -1130,7 +1131,7 @@ func newTier3SnapshotTestHandler(t *testing.T, objects ...runtime.Object) (*Hand
 	}
 	scheme := runtime.NewScheme()
 	dynClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
-		vsGVR: "VirtualServiceList",
+		vsGVR: testIstioVSListKind,
 	}, objects...)
 	inf := dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynClient, 0, "", nil)
 

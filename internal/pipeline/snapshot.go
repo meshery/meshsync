@@ -64,6 +64,7 @@ type Snapshot struct {
 	groups   map[schema.GroupVersion]groupLookup
 	entries  map[string]*snapshotEntry
 	err      error
+	stopped  bool
 	finished bool
 	result   SnapshotResult
 }
@@ -341,6 +342,17 @@ func (s *Snapshot) Fail(err error) {
 	s.err = err
 }
 
+// Interrupt records that the run was stopped before discovery was done, although
+// every resource watched so far may be loaded. The run is not complete then.
+func (s *Snapshot) Interrupt() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.stopped = true
+}
+
 // Finish records what was loaded and closes Done, which tells the Handler to
 // shut down. Call it after the last wait; further calls do nothing.
 func (s *Snapshot) Finish() {
@@ -392,9 +404,12 @@ func (s *Snapshot) loadResultLocked() SnapshotResult {
 	s.sortEntriesLocked(&result)
 	slices.Sort(result.Missing)
 	slices.Sort(result.Skipped)
-	result.Complete = s.err == nil && result.Loaded > 0 && len(result.Missing) == 0
+	result.Complete = s.err == nil && !s.stopped && result.Loaded > 0 && len(result.Missing) == 0
 	if !result.Complete {
 		result.Cause = s.ctx.Err()
+		if result.Cause == nil && s.stopped {
+			result.Cause = context.Canceled
+		}
 	}
 	return result
 }
