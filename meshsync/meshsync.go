@@ -226,5 +226,5 @@ func isNilResettableWriter(r output.ResettableWriter) bool {
 }
 
 func GetDynamicInformer(config config.Handler, dynamicKubeClient dynamic.Interface, listOptionsFunc func(*v1.ListOptions)) dynamicinformer.DynamicSharedInformerFactory {
-	return dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynamicKubeClient, 0, v1.NamespaceAll, listOptionsFunc)
+	return pipeline.NewInformerFactory(dynamicKubeClient, v1.NamespaceAll, listOptionsFunc)
 }

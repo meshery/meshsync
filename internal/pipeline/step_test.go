@@ -1,7 +1,11 @@
 package pipeline
 
 import (
+	"bytes"
 	"errors"
+	"net/http"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,7 +18,6 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic/dynamicinformer"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -77,7 +80,7 @@ func TestStartInformersExec_PrimesCache(t *testing.T) {
 
 	step := newStartInformersStep(stopChan, newTestLogger(t), factory)
 
-	inData := map[string]cache.Store{widgetGVR.Resource: store}
+	inData := map[string]cache.Store{widgetsName: store}
 	res := step.Exec(&Request{Data: inData})
 
 	if res.Error != nil {
@@ -89,57 +92,176 @@ func TestStartInformersExec_PrimesCache(t *testing.T) {
 	// StartInformers is the final stage; it must pass the accumulated store map
 	// from earlier stages through untouched (discovery.go relies on this).
 	outData, ok := res.Data.(map[string]cache.Store)
-	if !ok || outData[widgetGVR.Resource] == nil {
+	if !ok || outData[widgetsName] == nil {
 		t.Fatalf("Exec dropped the accumulated store map: got %#v", res.Data)
 	}
 }
 
-// TestStartInformersExec_UnlistableResource covers a resource the API server
-// refuses to list. Its cache never syncs, which must not keep Exec from handing
-// over the stores of the other resources.
-func TestStartInformersExec_UnlistableResource(t *testing.T) {
-	gadgetGVR := widgetGVR.GroupVersion().WithResource("gadgets")
+// newGadgetsFactory builds a factory over one widget and one gadget. Each request
+// to list the gadgets fails with the error that listErr returns, if any.
+func newGadgetsFactory(listErr func() *apierrors.StatusError) (dynamicinformer.DynamicSharedInformerFactory, map[string]cache.Store) {
+	gadgetGVR := widgetGVR.GroupVersion().WithResource(gadgets)
+	gadget := newWidget("g1")
+	gadget.SetKind("Gadget")
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
 		runtime.NewScheme(),
 		map[schema.GroupVersionResource]string{widgetGVR: "WidgetList", gadgetGVR: "GadgetList"},
-		newWidget("w1"), newWidget("w2"),
+		newWidget("w1"), gadget,
 	)
-	forbidden := apierrors.NewForbidden(gadgetGVR.GroupResource(), "", errors.New("not allowed by the ClusterRole"))
-	client.PrependReactor("list", gadgetGVR.Resource, func(k8stesting.Action) (bool, runtime.Object, error) {
-		return true, nil, forbidden
+	client.PrependReactor("list", gadgets, func(k8stesting.Action) (bool, runtime.Object, error) {
+		if err := listErr(); err != nil {
+			return true, nil, err
+		}
+		return false, nil, nil
 	})
-	client.PrependWatchReactor(gadgetGVR.Resource, func(k8stesting.Action) (bool, watch.Interface, error) {
-		return true, nil, forbidden
-	})
-
-	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, metav1.NamespaceAll, nil)
-	stores := map[string]cache.Store{
-		widgetGVR.Resource: factory.ForResource(widgetGVR).Informer().GetStore(),
-		gadgetGVR.Resource: factory.ForResource(gadgetGVR).Informer().GetStore(),
+	factory := NewInformerFactory(client, metav1.NamespaceAll, nil)
+	return factory, map[string]cache.Store{
+		widgetsName: factory.ForResource(widgetGVR).Informer().GetStore(),
+		gadgetsName: factory.ForResource(gadgetGVR).Informer().GetStore(),
 	}
-	stopChan := make(chan struct{})
-	defer close(stopChan)
+}
 
-	step := newStartInformersStep(stopChan, newTestLogger(t), factory)
-	step.timeout = 2 * time.Second
-
+// execWithin runs step on stores and fails the test if it takes longer than limit.
+func execWithin(t *testing.T, step *StartInformers, stores map[string]cache.Store, limit time.Duration) {
+	t.Helper()
 	done := make(chan *Result, 1)
 	go func() { done <- step.Exec(&Request{Data: stores}) }()
-
 	select {
 	case res := <-done:
 		if res.Error != nil {
 			t.Fatalf("Exec returned error: %v", res.Error)
 		}
-		outData, ok := res.Data.(map[string]cache.Store)
-		if !ok {
-			t.Fatalf("Exec dropped the accumulated store map: got %#v", res.Data)
+	case <-time.After(limit):
+		t.Fatalf("Exec is still waiting after %s", limit)
+	}
+}
+
+func forbiddenError() *apierrors.StatusError {
+	return apierrors.NewForbidden(schema.GroupResource{Group: testPipelineGroup, Resource: gadgets}, "", errors.New("not allowed by the ClusterRole"))
+}
+
+// TestStartInformersExec_UnlistableResource covers a resource the API server
+// refuses to list. It is served, so Exec waits for it, but only until the
+// timeout: the stores of the other resources must still be handed over.
+func TestStartInformersExec_UnlistableResource(t *testing.T) {
+	factory, stores := newGadgetsFactory(forbiddenError)
+	stopChan := make(chan struct{})
+	defer close(stopChan)
+
+	step := newStartInformersStep(stopChan, newTestLogger(t), factory)
+	step.timeout = 2 * time.Second
+	start := time.Now()
+	execWithin(t, step, stores, 10*time.Second)
+	if waited := time.Since(start); waited < step.timeout {
+		t.Fatalf("Exec stopped waiting after %s, want the full timeout of %s", waited, step.timeout)
+	}
+	if got := len(stores[widgetsName].List()); got != 1 {
+		t.Fatalf("widgets store holds %d objects, want 1", got)
+	}
+}
+
+func notServedError() *apierrors.StatusError {
+	return apierrors.NewGenericServerResponse(http.StatusNotFound, "list", schema.GroupResource{Group: testPipelineGroup, Resource: gadgets}, "", "404 page not found", 0, true)
+}
+
+// TestStartInformersExec_UnservedResource covers a resource whose CRD is not
+// installed. Exec must not wait for it, and must still load it once the CRD is.
+func TestStartInformersExec_UnservedResource(t *testing.T) {
+	var listErr atomic.Pointer[apierrors.StatusError]
+	listErr.Store(notServedError())
+	factory, stores := newGadgetsFactory(listErr.Load)
+	stopChan := make(chan struct{})
+	defer close(stopChan)
+
+	execWithin(t, newStartInformersStep(stopChan, newTestLogger(t), factory), stores, 10*time.Second)
+	if got := len(stores[widgetsName].List()); got != 1 {
+		t.Fatalf("widgets store holds %d objects, want 1", got)
+	}
+
+	listErr.Store(nil)
+	deadline := time.Now().Add(10 * time.Second)
+	for len(stores[gadgetsName].List()) != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("the gadgets were never loaded after their CRD was installed")
 		}
-		if got := len(outData[widgetGVR.Resource].List()); got != 2 {
-			t.Fatalf("widgets store holds %d objects, want 2", got)
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestStartInformersExec_WaitsOutAnAPIError checks that only the 404 of a
+// resource that isn't served ends the wait for it, not any failed list. The first
+// list always fails, so the gadgets can only come from the informer's retry.
+func TestStartInformersExec_WaitsOutAnAPIError(t *testing.T) {
+	var lists atomic.Int32
+	factory, stores := newGadgetsFactory(func() *apierrors.StatusError {
+		if lists.Add(1) == 1 {
+			return apierrors.NewServiceUnavailable("etcd leader changed")
 		}
-	case <-time.After(10 * time.Second):
-		t.Fatal("Exec is still waiting for a cache that can't sync")
+		return nil
+	})
+	stopChan := make(chan struct{})
+	defer close(stopChan)
+
+	execWithin(t, newStartInformersStep(stopChan, newTestLogger(t), factory), stores, 10*time.Second)
+	if got := len(stores[gadgetsName].List()); got != 1 {
+		t.Fatalf("Exec returned with %d gadgets loaded after %d lists, want 1", got, lists.Load())
+	}
+}
+
+// TestStartInformersExec_SharedFactory covers a Tier-3 pipeline, which runs on
+// the factory of the main one. It must wait for its own resources only. The other
+// resource answers 403, because a 404 would end the wait for it anyway.
+func TestStartInformersExec_SharedFactory(t *testing.T) {
+	factory, stores := newGadgetsFactory(forbiddenError)
+	stopChan := make(chan struct{})
+	defer close(stopChan)
+	factory.Start(stopChan)
+
+	own := map[string]cache.Store{widgetsName: stores[widgetsName]}
+	execWithin(t, newStartInformersStep(stopChan, newTestLogger(t), factory), own, 10*time.Second)
+	if got := len(own[widgetsName].List()); got != 1 {
+		t.Fatalf("widgets store holds %d objects, want 1", got)
+	}
+}
+
+// TestStartInformersExec_RunningInformer covers pipelines whose informers were
+// started by another pipeline on the same factory. None of them may wait for a
+// resource that isn't served.
+func TestStartInformersExec_RunningInformer(t *testing.T) {
+	var listErr atomic.Pointer[apierrors.StatusError]
+	listErr.Store(notServedError())
+	factory, stores := newGadgetsFactory(listErr.Load)
+	stopChan := make(chan struct{})
+	defer close(stopChan)
+	factory.Start(stopChan)
+
+	for range 2 {
+		execWithin(t, newStartInformersStep(stopChan, newTestLogger(t), factory), stores, 10*time.Second)
+	}
+}
+
+// TestStartInformersExec_ReportsWhatItCannotWaitFor checks that neither an
+// informer without 404 tracking nor a skipped name goes unnoticed.
+func TestStartInformersExec_ReportsWhatItCannotWaitFor(t *testing.T) {
+	var logs bytes.Buffer
+	log, err := logger.New("meshsync-test", logger.Options{LogLevel: int(logrus.WarnLevel), Output: &logs})
+	if err != nil {
+		t.Fatalf("failed to create logger: %v", err)
+	}
+	stopChan := make(chan struct{})
+	defer close(stopChan)
+	// Start the informer without the wrapper noticing, so that it accepts no handler.
+	inner, store := newSeededFactory(t, newWidget("w1"))
+	inner.Start(stopChan)
+	inner.WaitForCacheSync(stopChan)
+	factory := &informerFactory{DynamicSharedInformerFactory: inner, unserved: make(map[schema.GroupVersionResource]*atomic.Bool)}
+
+	stores := map[string]cache.Store{widgetsName: store, gadgets: nil}
+	execWithin(t, newStartInformersStep(stopChan, log, factory), stores, 10*time.Second)
+	for _, want := range []string{"404 answers are not tracked for " + widgetGVR.String(), `\"gadgets\": not a resource name`} {
+		if !strings.Contains(logs.String(), want) {
+			t.Errorf("logs do not contain %q:\n%s", want, logs.String())
+		}
 	}
 }
 
@@ -236,6 +358,16 @@ func TestStartInformersExec_NilGuards(t *testing.T) {
 		}
 		if got := meshkiterrors.GetCode(res.Error); got != ErrNilInformerFactoryCode {
 			t.Fatalf("error code = %q, want %q", got, ErrNilInformerFactoryCode)
+		}
+	})
+
+	t.Run("wrong data type returns ErrInvalidRequestData", func(t *testing.T) {
+		factory, _ := newSeededFactory(t, newWidget("w1"))
+		stopChan := make(chan struct{})
+		close(stopChan)
+		res := newStartInformersStep(stopChan, nil, factory).Exec(&Request{Data: []string{widgetsName}})
+		if got := meshkiterrors.GetCode(res.Error); got != ErrInvalidRequestDataCode {
+			t.Fatalf("error code = %q, want %q", got, ErrInvalidRequestDataCode)
 		}
 	})
 

@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"sync/atomic"
 	"time"
 
 	"github.com/meshery/meshkit/logger"
@@ -103,10 +106,28 @@ func (ri *RegisterInformer) Cancel() error {
 // StartInformers Step
 
 // cacheSyncTimeout limits how long discovery waits for the informer caches. The
-// cache of a resource that can't be listed (no permission, a version that isn't
-// served, a missing conversion webhook) never syncs, and must not hold back the
-// others. The value is controller-runtime's default for the same wait.
+// cache of a resource that is served but can't be listed (no permission, a
+// missing conversion webhook) never syncs, and must not hold back the others.
+// The value is controller-runtime's default for the same wait.
 const cacheSyncTimeout = 2 * time.Minute
+
+// cacheWait is the wait for one informer cache.
+type cacheWait struct {
+	gvr      schema.GroupVersionResource
+	informer cache.SharedIndexInformer
+	unserved *atomic.Bool // the API server answered 404 to the informer; nil if not tracked
+}
+
+func (w cacheWait) isUnserved() bool {
+	return w.unserved != nil && w.unserved.Load()
+}
+
+// over reports whether there is nothing left to wait for. A resource that isn't
+// served (its CRD is not installed) has nothing to load. Its informer keeps
+// trying, so the resource is picked up if the CRD is installed later.
+func (w cacheWait) over() bool {
+	return w.informer.HasSynced() || w.isUnserved()
+}
 
 type StartInformers struct {
 	stopChan chan struct{}
@@ -126,12 +147,11 @@ func newStartInformersStep(stopChan chan struct{}, log logger.Handler, informer 
 }
 
 // Exec starts the registered informers, then blocks until their caches have
-// primed. The order is load-bearing: DynamicSharedInformerFactory.WaitForCacheSync
-// only waits on informers that have already been started, so Start must run
-// first. Calling WaitForCacheSync before Start makes it a no-op, so discovery
-// proceeds against unprimed caches and reports an empty or partial cluster
-// snapshot. WaitForCacheSync unblocks once every started informer has synced,
-// early if stopChan is closed (shutdown or resync), or once the timeout is over.
+// primed; otherwise discovery would proceed against unprimed caches and report an
+// empty or partial cluster snapshot. The order is load-bearing: an informer that
+// isn't started never syncs, so Start must run first. The wait ends once every
+// resource of this pipeline has synced or turned out not to be served, early if
+// stopChan is closed (shutdown or resync), or once the timeout is over.
 //
 // A one-shot run waits for the event handlers too, on the snapshot's deadline
 // instead of this step's timeout.
@@ -143,17 +163,24 @@ func (si *StartInformers) Exec(request *Request) *Result {
 		}
 	}
 
+	var data any
+	if request != nil {
+		data = request.Data
+	}
+	stores, ok := data.(map[string]cache.Store)
+	if !ok && data != nil {
+		return &Result{
+			Error: ErrInvalidRequestData(data),
+			Data:  nil,
+		}
+	}
+
 	si.informer.Start(si.stopChan)
 
 	if si.snapshot != nil {
 		si.snapshot.waitForHandlers()
 	} else {
-		si.waitForCaches()
-	}
-
-	var data any
-	if request != nil {
-		data = request.Data
+		si.waitForCaches(si.cacheWaits(stores))
 	}
 
 	return &Result{
@@ -162,18 +189,61 @@ func (si *StartInformers) Exec(request *Request) *Result {
 	}
 }
 
-func (si *StartInformers) waitForCaches() {
-	if si == nil || si.informer == nil {
-		return
+// cacheWaits returns a wait for each resource the earlier stages registered, which
+// are the keys of stores. Informers that another pipeline added to the shared
+// factory are left out.
+func (si *StartInformers) cacheWaits(stores map[string]cache.Store) []cacheWait {
+	waits := make([]cacheWait, 0, len(stores))
+	for _, name := range slices.Sorted(maps.Keys(stores)) {
+		gvr, _ := schema.ParseResourceArg(name)
+		if gvr == nil {
+			si.warnf("not waiting for the informer cache of %q: not a resource name", name)
+			continue
+		}
+		w := cacheWait{gvr: *gvr, informer: si.informer.ForResource(*gvr).Informer()}
+		w.unserved = unservedFlag(si.informer, *gvr)
+		if w.unserved == nil {
+			si.warnf("404 answers are not tracked for %s: if it isn't served, discovery waits %s for it", gvr, si.timeout)
+		}
+		waits = append(waits, w)
 	}
+	return waits
+}
+
+func (si *StartInformers) warnf(format string, args ...any) {
+	if si.log != nil {
+		si.log.Warnf(format, args...)
+	}
+}
+
+// unprimedCaches names the resources whose caches have not synced, those that
+// aren't served apart from the others.
+func unprimedCaches(waits []cacheWait) (unsynced, unserved []string) {
+	for _, w := range waits {
+		switch {
+		case w.informer.HasSynced():
+		case w.isUnserved():
+			unserved = append(unserved, w.gvr.String())
+		default:
+			unsynced = append(unsynced, w.gvr.String())
+		}
+	}
+	return unsynced, unserved
+}
+
+func (si *StartInformers) waitForCaches(waits []cacheWait) {
 	ctx, cancel := context.WithTimeout(wait.ContextForChannel(si.stopChan), si.timeout)
 	defer cancel()
 
-	var unsynced []string
-	for gvr, ok := range si.informer.WaitForCacheSync(ctx.Done()) {
-		if !ok {
-			unsynced = append(unsynced, gvr.String())
-		}
+	over := make([]cache.InformerSynced, 0, len(waits))
+	for _, w := range waits {
+		over = append(over, w.over)
+	}
+	cache.WaitForCacheSync(ctx.Done(), over...)
+
+	unsynced, unserved := unprimedCaches(waits)
+	if si.log != nil && len(unserved) > 0 {
+		si.log.Infof("not waiting for resources the API server doesn't serve: %v", unserved)
 	}
 	switch {
 	case si.log == nil:
