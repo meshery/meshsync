@@ -228,7 +228,7 @@ Using a Builder pattern.
 
 ## Tiered Discovery {#tiered-discovery}
 
-> **Implementation Status:** Core Tier-3 infrastructure detection (`internal/infra`), conditional in-process Tier-3 pipeline lifecycle (`meshsync/tier3.go`), and adapter-delegated `broker.InfraDetected` publishing on `meshery.meshsync.infra-detected` are implemented and gated on `DiscoveryConfig` (`tier-config` in the MeshSync CR). Per-kind shallow/metadata-only informers remain tracked in `#681`.
+> **Implementation Status:** Core Tier-3 infrastructure detection (`internal/infra`), conditional in-process Tier-3 pipeline lifecycle (`meshsync/tier3.go`), and adapter-delegated `broker.InfraDetected` publishing on `meshery.meshsync.infra-detected` are implemented and gated on `DiscoveryConfig` (`tier-config` in the MeshSync CR). Per-kind shallow (metadata-only) discovery is implemented for most built-in kinds through `depth` in `tier-config`.
 
 Kubernetes clusters may grow very large with thousands of objects on them. The process of identifying which objects are of  interest and which are not of interest can be intense.  Discovery tiers (for speed and scalability of MeshSync) successively refine the fingerprinting of infrasturcture and their changes.
 
@@ -936,7 +936,7 @@ Using a Builder pattern.
 
 ## Tiered Discovery {#tiered-discovery}
 
-> **Implementation Status:** Core Tier-3 infrastructure detection (`internal/infra`), conditional in-process Tier-3 pipeline lifecycle (`meshsync/tier3.go`), and adapter-delegated `broker.InfraDetected` publishing on `meshery.meshsync.infra-detected` are implemented and gated on `DiscoveryConfig` (`tier-config` in the MeshSync CR). Per-kind shallow/metadata-only informers remain tracked in `#681`.
+> **Implementation Status:** Core Tier-3 infrastructure detection (`internal/infra`), conditional in-process Tier-3 pipeline lifecycle (`meshsync/tier3.go`), and adapter-delegated `broker.InfraDetected` publishing on `meshery.meshsync.infra-detected` are implemented and gated on `DiscoveryConfig` (`tier-config` in the MeshSync CR). Per-kind shallow (metadata-only) discovery is implemented for most built-in kinds through `depth` in `tier-config`.
 
 Kubernetes clusters may grow very large with thousands of objects on them. The process of identifying which objects are of  interest and which are not of interest can be intense.  Discovery tiers (for speed and scalability of MeshSync) successively refine the fingerprinting of infrasturcture and their changes.
 
