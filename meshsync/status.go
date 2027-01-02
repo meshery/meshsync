@@ -8,6 +8,7 @@ import (
 
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/output"
+	"github.com/meshery/meshsync/internal/pipeline"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -92,6 +93,35 @@ func (h *Handler) setLastDiscoveryError(code string) {
 	h.statusMu.Lock()
 	h.lastDiscoveryError = code
 	h.statusMu.Unlock()
+}
+
+func (h *Handler) ensureEventStats() *pipeline.EventStats {
+	if h == nil {
+		return nil
+	}
+	h.statusMu.Lock()
+	defer h.statusMu.Unlock()
+	if h.eventStats == nil {
+		h.eventStats = pipeline.NewEventStats()
+	}
+	return h.eventStats
+}
+
+// EventStatsSnapshot returns a point-in-time snapshot of informer boundary
+// event counters for GET /metrics. It returns ok=false before discovery
+// allocates a recorder so /metrics omits the series rather than emitting
+// misleading zeros.
+func (h *Handler) EventStatsSnapshot() (pipeline.EventStatsSnapshot, bool) {
+	if h == nil {
+		return pipeline.EventStatsSnapshot{}, false
+	}
+	h.statusMu.Lock()
+	s := h.eventStats
+	h.statusMu.Unlock()
+	if s == nil {
+		return pipeline.EventStatsSnapshot{}, false
+	}
+	return s.Snapshot(), true
 }
 
 func (h *Handler) ensureQueueMetrics() *output.AtomicQueueMetrics {

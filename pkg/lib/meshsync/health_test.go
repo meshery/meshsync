@@ -424,6 +424,55 @@ func TestHealthServerDedupMetrics(t *testing.T) {
 	}
 }
 
+func TestHealthServerEventStatsMetrics(t *testing.T) {
+	h := newHealthServer()
+	srv := httptest.NewServer(h.handler())
+	defer srv.Close()
+
+	if strings.Contains(fetchMetrics(t, srv.URL), "meshsync_informer_events_total") {
+		t.Fatalf("expected meshsync_informer_events_total to be omitted when provider is unset")
+	}
+
+	h.setEventStatsProvider(func() (EventStatsSnapshot, bool) {
+		return EventStatsSnapshot{}, false
+	})
+	if strings.Contains(fetchMetrics(t, srv.URL), "meshsync_informer_events_total") {
+		t.Fatalf("expected meshsync_informer_events_total to be omitted when ok=false")
+	}
+
+	h.setEventStatsProvider(func() (EventStatsSnapshot, bool) {
+		return EventStatsSnapshot{
+			Added:               10,
+			Updated:             4,
+			Deleted:             2,
+			SuppressedUnchanged: 15,
+			InvalidObject:       1,
+			PublishErrors:       3,
+		}, true
+	})
+
+	metrics := fetchMetrics(t, srv.URL)
+	for _, want := range []string{
+		"# HELP meshsync_informer_events_total ",
+		"# TYPE meshsync_informer_events_total counter\n",
+		`meshsync_informer_events_total{event="added"} 10` + "\n",
+		`meshsync_informer_events_total{event="deleted"} 2` + "\n",
+		`meshsync_informer_events_total{event="invalid_object"} 1` + "\n",
+		`meshsync_informer_events_total{event="publish_errors"} 3` + "\n",
+		`meshsync_informer_events_total{event="suppressed_unchanged_rv"} 15` + "\n",
+		`meshsync_informer_events_total{event="updated"} 4` + "\n",
+	} {
+		if !strings.Contains(metrics, want) {
+			t.Fatalf("missing %q in /metrics output:\n%s", want, metrics)
+		}
+	}
+
+	h.setEventStatsProvider(nil)
+	if strings.Contains(fetchMetrics(t, srv.URL), "meshsync_informer_events_total") {
+		t.Fatalf("expected meshsync_informer_events_total to be omitted after clearing provider")
+	}
+}
+
 func TestHealthServerStartRapidSequentialBindDoesNotLeak(t *testing.T) {
 	defer goleak.VerifyNone(t, goleak.IgnoreCurrent())
 	log := newLibTestLogger(t)

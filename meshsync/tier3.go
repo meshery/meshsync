@@ -773,6 +773,7 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 	pl := pipeline.New(
 		h.Log, inf, h.activeEmit(), pipelineConfigs, stopCh, h.clusterID, h.outputFiltration,
 		pipeline.WithSnapshot(h.Snapshot),
+		pipeline.WithEventStats(h.ensureEventStats()),
 		pipeline.WithServiceURLRetryWaitGroup(&h.tier3URLRetryWg),
 	)
 	result := pl.Run()

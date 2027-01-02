@@ -81,6 +81,7 @@ type Handler struct {
 	QueueConfig            output.QueueConfig
 	DisableQueue           bool
 	queueMetrics           *output.AtomicQueueMetrics
+	eventStats             *pipeline.EventStats
 	lifecycleMu            sync.Mutex
 	currentPipelineCh      chan struct{}
 	currentQueue           *output.QueuingWriter

@@ -28,7 +28,8 @@ type RegisterInformer struct {
 	emit             discovery.EmitFunc
 	clusterID        string
 	outputFiltration internalconfig.OutputFiltrationContainer
-	snapshot         *Snapshot // nil unless this is a one-shot run
+	snapshot         *Snapshot   // nil unless this is a one-shot run
+	eventStats       *EventStats // nil when informer event metrics are not collected
 	stopChan         chan struct{}
 	urlRetries       serviceURLRetries
 }

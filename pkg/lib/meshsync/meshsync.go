@@ -282,6 +282,11 @@ func runWithPlatformRegistry(
 	if ip, ok := discoverer.(interface{ InventorySummary() InventorySummary }); ok {
 		health.setInventoryProvider(ip.InventorySummary)
 	}
+	if ep, ok := discoverer.(interface {
+		EventStatsSnapshot() (EventStatsSnapshot, bool)
+	}); ok {
+		health.setEventStatsProvider(ep.EventStatsSnapshot)
+	}
 
 	// Start the main meshsync run
 	stopCh := chPool[channels.Stop].(channels.StopChannel)

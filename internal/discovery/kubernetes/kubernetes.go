@@ -139,6 +139,16 @@ func (d *Discoverer) InventorySummary() meshsync.InventorySummary {
 	return d.handler.InventorySummary()
 }
 
+// EventStatsSnapshot returns the live informer boundary event counters from
+// the underlying meshsync.Handler for /metrics. The boolean is false before
+// discovery initializes a recorder.
+func (d *Discoverer) EventStatsSnapshot() (pipeline.EventStatsSnapshot, bool) {
+	if d == nil || d.handler == nil {
+		return pipeline.EventStatsSnapshot{}, false
+	}
+	return d.handler.EventStatsSnapshot()
+}
+
 // Discover is not supported on its own: Kubernetes informers list every
 // resource before they start watching, so the initial inventory is emitted by
 // Watch as ADD events.
