@@ -1127,23 +1127,68 @@ func TestQueuingWriter_FailedAddDoesNotBlockDeleteAcceptedDuringBackoff(t *testi
 		return inBackoff
 	}, time.Second, time.Millisecond)
 
-	// Enqueue Delete while the retry wake is still held; Add attempt #2 must not have started yet.
+	// Enqueue Delete while the retry wake is still held; the superseded Add
+	// must be dropped and Delete must drain promptly without waiting for the
+	// 10s backoff window (or triggering a second Add attempt).
 	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "backoff-doomed", "2"), broker.Delete, cfg))
-	assert.Equal(t, int32(1), addAttempts.Load())
-
-	// Release the retry gate deterministically so Add runs attempt #2, fails, sees Delete(seq > ev.seq), and drops.
-	qw.mu.Lock()
-	qw.pending[key].retryAfter = time.Now().Add(-time.Millisecond)
-	qw.queue.Add(key)
-	qw.mu.Unlock()
 
 	qw.Shutdown(true)
 
-	assert.Equal(t, int32(2), addAttempts.Load())
+	assert.Equal(t, int32(1), addAttempts.Load(), "superseded Add must not be retried after Delete arrives")
 	writes := downstream.snapshot()
 	require.Len(t, writes, 1)
 	assert.Equal(t, broker.Delete, writes[0].evtype)
 	assert.Equal(t, "backoff-doomed", writes[0].obj.KubernetesResourceMeta.Name)
+	assert.Equal(t, "2", writes[0].obj.KubernetesResourceMeta.ResourceVersion)
+}
+
+func TestQueuingWriter_DeleteDuringBackoffDoesNotResurrectOnRecovery(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	firstFailed := make(chan struct{})
+	var addAttempts atomic.Int32
+
+	// First Add fails; once recovered, downstream accepts both Add and Delete.
+	downstream := &fakeQueueDownstream{
+		writeFn: func(_ model.KubernetesResource, evtype broker.EventType, _ config.PipelineConfig) error {
+			if evtype == broker.Add && addAttempts.Add(1) == 1 {
+				close(firstFailed)
+				return errors.New("transient add failure")
+			}
+			return nil
+		},
+	}
+
+	qw := NewQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount:  1,
+		QueueSize:    10,
+		DrainTimeout: time.Second,
+		RateLimiter:  workqueue.NewTypedItemExponentialFailureRateLimiter[queuedKey](30*time.Second, 30*time.Second),
+	})
+	cfg := testQueuePipelineConfig()
+
+	addRes := queueTestResource("v1", testQueueKindPod, "default", "gone-pod", "1")
+	require.NoError(t, qw.Write(addRes, broker.Add, cfg))
+	<-firstFailed
+
+	key := queuedKeyFor(addRes)
+	require.Eventually(t, func() bool {
+		qw.mu.Lock()
+		st := qw.pending[key]
+		inBackoff := st != nil && !st.retryAfter.IsZero() && qw.inFlight == 0
+		qw.mu.Unlock()
+		return inBackoff
+	}, time.Second, time.Millisecond)
+
+	start := time.Now()
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "gone-pod", "2"), broker.Delete, cfg))
+	qw.Shutdown(true)
+
+	assert.Less(t, time.Since(start), 5*time.Second, "Delete must wake immediately instead of waiting for backoff")
+	assert.Equal(t, int32(1), addAttempts.Load(), "recovered broker must not receive superseded Add")
+	writes := downstream.snapshot()
+	require.Len(t, writes, 1)
+	assert.Equal(t, broker.Delete, writes[0].evtype)
 	assert.Equal(t, "2", writes[0].obj.KubernetesResourceMeta.ResourceVersion)
 }
 
