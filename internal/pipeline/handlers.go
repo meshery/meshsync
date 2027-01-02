@@ -33,79 +33,84 @@ func unwrapTombstone(obj interface{}) interface{} {
 
 func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 	return cache.ResourceEventHandlerFuncs{
-		AddFunc: func(obj interface{}) {
-			objCasted, ok := asUnstructured(obj)
-			if !ok {
-				ri.logErrorf("RegisterInformer::AddFunc: unexpected or nil object type %T in add event; skipping", obj)
-				ri.snapshot.recordWriteFailure(ri.config.Name)
-				return
-			}
-			err := ri.publishItem(objCasted, broker.Add, ri.config)
-			if err != nil {
-				ri.logError(err)
-			}
-			ri.logDebugf("Received ADD event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
-		},
-		UpdateFunc: func(oldObj, obj interface{}) {
-			objCasted, ok := asUnstructured(obj)
-			if !ok {
-				ri.logErrorf("RegisterInformer::UpdateFunc: unexpected or nil new object type %T in update event; skipping", obj)
-				return
-			}
-
-			// resourceVersion is an opaque string per the Kubernetes API contract
-			// and must not be parsed or ordered numerically. A pure resync delivers
-			// an UPDATE with an unchanged resourceVersion, so equal versions mean no
-			// change and the event is suppressed; any difference is a real update.
-			// If oldObj is missing or unexpected, treat the prior version as unknown
-			// so a valid new object is still published.
-			newRV := objCasted.GetResourceVersion()
-			oldObjCasted, oldOK := asUnstructured(oldObj)
-			if !oldOK {
-				ri.logDebugf("RegisterInformer::UpdateFunc: unexpected or nil old object type %T in update event; publishing new object", oldObj)
-			}
-
-			if !oldOK || oldObjCasted.GetResourceVersion() != newRV {
-				err := ri.publishItem(objCasted, broker.Update, ri.config)
-
-				if err != nil {
-					ri.logError(err)
-				}
-				ri.logDebugf("Received UPDATE event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
-			} else {
-				ri.logDebug(fmt.Sprintf(
-					"Skipping UPDATE event for: %s => [No changes detected]: resourceVersion %s",
-					objCasted.GetName(),
-					newRV,
-				))
-			}
-		},
-		DeleteFunc: func(obj interface{}) {
-			// obj is expected to be one of two types: *unstructured.Unstructured or
-			// cache.DeletedFinalStateUnknown. The latter is a tombstone the informer
-			// delivers after a watch gap/resync when it missed the final delete state,
-			// so its wrapped object may be `stale`. Anything else is handled
-			// defensively below rather than assumed away.
-
-			// refer 'https://pkg.go.dev/k8s.io/client-go/tools/cache#ResourceEventHandler.OnDelete'
-
-			// Unwrap the tombstone first (value or pointer form). Asserting *unstructured.Unstructured directly
-			// on a cache.DeletedFinalStateUnknown would panic and crash this goroutine.
-			obj = unwrapTombstone(obj)
-
-			objCasted, ok := asUnstructured(obj)
-			if !ok {
-				ri.logErrorf("RegisterInformer::DeleteFunc: unexpected or nil object type %T in delete event; skipping", obj)
-				return
-			}
-
-			err := ri.publishItem(objCasted, broker.Delete, ri.config)
-			if err != nil {
-				ri.logError(err)
-			}
-			ri.logDebugf("Received DELETE event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
-		},
+		AddFunc:    ri.handleAdd,
+		UpdateFunc: ri.handleUpdate,
+		DeleteFunc: ri.handleDelete,
 	}
+}
+
+func (ri *RegisterInformer) handleAdd(obj interface{}) {
+	objCasted, ok := asUnstructured(obj)
+	if !ok {
+		ri.logErrorf("RegisterInformer::AddFunc: unexpected or nil object type %T in add event; skipping", obj)
+		ri.snapshot.recordWriteFailure(ri.config.Name)
+		return
+	}
+	err := ri.publishItem(objCasted, broker.Add, ri.config)
+	if err != nil {
+		ri.logError(err)
+	}
+	ri.logDebugf("Received ADD event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
+}
+
+func (ri *RegisterInformer) handleUpdate(oldObj, obj interface{}) {
+	objCasted, ok := asUnstructured(obj)
+	if !ok {
+		ri.logErrorf("RegisterInformer::UpdateFunc: unexpected or nil new object type %T in update event; skipping", obj)
+		return
+	}
+
+	// resourceVersion is an opaque string per the Kubernetes API contract
+	// and must not be parsed or ordered numerically. A pure resync delivers
+	// an UPDATE with an unchanged resourceVersion, so equal versions mean no
+	// change and the event is suppressed; any difference is a real update.
+	// If oldObj is missing or unexpected, treat the prior version as unknown
+	// so a valid new object is still published.
+	newRV := objCasted.GetResourceVersion()
+	oldObjCasted, oldOK := asUnstructured(oldObj)
+	if !oldOK {
+		ri.logDebugf("RegisterInformer::UpdateFunc: unexpected or nil old object type %T in update event; publishing new object", oldObj)
+	}
+
+	if !oldOK || oldObjCasted.GetResourceVersion() != newRV {
+		err := ri.publishItem(objCasted, broker.Update, ri.config)
+		if err != nil {
+			ri.logError(err)
+		}
+		ri.logDebugf("Received UPDATE event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
+	} else {
+		ri.logDebug(fmt.Sprintf(
+			"Skipping UPDATE event for: %s => [No changes detected]: resourceVersion %s",
+			objCasted.GetName(),
+			newRV,
+		))
+	}
+}
+
+func (ri *RegisterInformer) handleDelete(obj interface{}) {
+	// obj is expected to be one of two types: *unstructured.Unstructured or
+	// cache.DeletedFinalStateUnknown. The latter is a tombstone the informer
+	// delivers after a watch gap/resync when it missed the final delete state,
+	// so its wrapped object may be `stale`. Anything else is handled
+	// defensively below rather than assumed away.
+	//
+	// refer 'https://pkg.go.dev/k8s.io/client-go/tools/cache#ResourceEventHandler.OnDelete'
+	//
+	// Unwrap the tombstone first (value or pointer form). Asserting *unstructured.Unstructured directly
+	// on a cache.DeletedFinalStateUnknown would panic and crash this goroutine.
+	obj = unwrapTombstone(obj)
+
+	objCasted, ok := asUnstructured(obj)
+	if !ok {
+		ri.logErrorf("RegisterInformer::DeleteFunc: unexpected or nil object type %T in delete event; skipping", obj)
+		return
+	}
+
+	err := ri.publishItem(objCasted, broker.Delete, ri.config)
+	if err != nil {
+		ri.logError(err)
+	}
+	ri.logDebugf("Received DELETE event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), objCasted.GroupVersionKind().Kind)
 }
 
 func (ri *RegisterInformer) registerHandlers(s cache.SharedIndexInformer) {
