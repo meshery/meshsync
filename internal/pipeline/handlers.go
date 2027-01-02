@@ -91,6 +91,8 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 			}
 
 			if !oldOK || oldObjCasted.GetResourceVersion() != newRV {
+				// Counts both genuine resourceVersion changes and updates whose
+				// prior object could not be cast (!oldOK) to compare versions.
 				ri.eventStats.recordUpdated()
 				err := ri.publishObject(objCasted, broker.Update, ri.config)
 

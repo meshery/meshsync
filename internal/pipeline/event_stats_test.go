@@ -55,7 +55,8 @@ func TestEventStats_Handlers(t *testing.T) {
 	handlers.UpdateFunc(testPodObj("p1", "1"), "not-an-object")
 	handlers.DeleteFunc(struct{}{})
 
-	// Successful add, changed update, suppressed unchanged-RV update, and delete.
+	// Successful add, changed update, suppressed unchanged-RV update, update
+	// with unreadable oldObj (!oldOK, still counted as updated), and delete.
 	handlers.AddFunc(testPodObj("p1", "1"))
 	handlers.UpdateFunc(testPodObj("p1", "1"), testPodObj("p1", "2"))
 	handlers.UpdateFunc(testPodObj("p1", "2"), testPodObj("p1", "2"))
