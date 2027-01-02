@@ -22,8 +22,9 @@ import (
 )
 
 const (
-	loopback  = "127.0.0.1"
-	clusterIP = "10.96.0.10"
+	loopback         = "127.0.0.1"
+	clusterIP        = "10.96.0.10"
+	servicesPipeline = "services.v1."
 )
 
 // sentService is one message sent for a Service.
@@ -63,7 +64,7 @@ func (r *serviceRecorder) all() []sentService {
 
 func newServiceInformer(events ...broker.EventType) (*RegisterInformer, *serviceRecorder) {
 	rec := &serviceRecorder{}
-	cfg := internalconfig.PipelineConfig{Name: "services.v1."}
+	cfg := internalconfig.PipelineConfig{Name: servicesPipeline}
 	for _, event := range events {
 		cfg.Events = append(cfg.Events, string(event))
 	}
@@ -269,4 +270,128 @@ func TestExternalURLIsNotRetried(t *testing.T) {
 		ri.GetEventHandlers().AddFunc(loadBalancerService(t, port))
 		assert.Zero(t, ri.pendingURLRetries())
 	})
+}
+
+func namedLoadBalancerService(t *testing.T, name string, port int) *unstructured.Unstructured {
+	t.Helper()
+	svc := loadBalancerService(t, port)
+	svc.SetName(name)
+	return svc
+}
+
+func TestServiceURLRetry_WaitGroupTracksRetriesAndSkipsClosedStopChan(t *testing.T) {
+	ri, _ := newServiceInformer(broker.Add, broker.Update)
+	var wg sync.WaitGroup
+	ri.urlRetries.wg = &wg
+
+	svc := loadBalancerService(t, closedPort(t))
+	ri.GetEventHandlers().AddFunc(svc)
+	require.Equal(t, 1, ri.pendingURLRetries())
+
+	close(ri.stopChan)
+	waitDone := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(waitDone)
+	}()
+	select {
+	case <-waitDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for Service URL retry WaitGroup after stopChan closed")
+	}
+	assert.Zero(t, ri.pendingURLRetries())
+
+	// After stopChan is closed, retryServiceURLs must not spawn or increment wg.
+	ri.retryServiceURLs(svc, nil)
+	assert.Zero(t, ri.pendingURLRetries())
+}
+
+func TestServiceURLRetry_SlowEmitDoesNotBlockOtherServiceStop(t *testing.T) {
+	portA, portB := closedPort(t), closedPort(t)
+	enteredA := make(chan struct{})
+	releaseA := make(chan struct{})
+	var blockOnce sync.Once
+	var wg sync.WaitGroup
+
+	rec := &blockingServiceEmit{
+		onWrite: func(name string) {
+			if name == "svc-a" {
+				blockOnce.Do(func() {
+					close(enteredA)
+					<-releaseA
+				})
+			}
+		},
+	}
+	ri := &RegisterInformer{
+		emit:     discovery.WriterEmitFunc(rec),
+		config:   internalconfig.PipelineConfig{Name: servicesPipeline, Events: []string{string(broker.Add), string(broker.Update)}},
+		stopChan: make(chan struct{}),
+		urlRetries: serviceURLRetries{
+			backoff: wait.Backoff{Duration: 20 * time.Millisecond, Factor: 1, Steps: 40},
+			wg:      &wg,
+		},
+	}
+
+	ri.GetEventHandlers().AddFunc(namedLoadBalancerService(t, "svc-a", portA))
+	ri.GetEventHandlers().AddFunc(namedLoadBalancerService(t, "svc-b", portB))
+	require.Equal(t, 2, ri.pendingURLRetries())
+
+	listenOn(t, portA)
+	select {
+	case <-enteredA:
+	case <-time.After(5 * time.Second):
+		close(releaseA)
+		close(ri.stopChan)
+		t.Fatal("timed out waiting for svc-a retry emit to block")
+	}
+
+	// Stopping svc-b must return promptly even while svc-a is blocked inside emit.
+	stopBDone := make(chan struct{})
+	go func() {
+		defer close(stopBDone)
+		ri.urlRetries.stop("default/svc-b")
+	}()
+	select {
+	case <-stopBDone:
+	case <-time.After(time.Second):
+		close(releaseA)
+		close(ri.stopChan)
+		t.Fatal("stop(svc-b) blocked behind svc-a's in-flight emit")
+	}
+
+	// Stopping svc-a must wait for svc-a's in-flight emit to finish.
+	stopADone := make(chan struct{})
+	go func() {
+		defer close(stopADone)
+		ri.urlRetries.stop("default/svc-a")
+	}()
+	select {
+	case <-stopADone:
+		close(releaseA)
+		close(ri.stopChan)
+		t.Fatal("stop(svc-a) returned before svc-a's in-flight emit finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(releaseA)
+	select {
+	case <-stopADone:
+	case <-time.After(3 * time.Second):
+		close(ri.stopChan)
+		t.Fatal("stop(svc-a) did not finish after releasing emit")
+	}
+	close(ri.stopChan)
+	wg.Wait()
+}
+
+type blockingServiceEmit struct {
+	onWrite func(name string)
+}
+
+func (b *blockingServiceEmit) Write(obj model.KubernetesResource, evtype broker.EventType, _ internalconfig.PipelineConfig) error {
+	if evtype == broker.Update && b.onWrite != nil {
+		b.onWrite(obj.KubernetesResourceMeta.Name)
+	}
+	return nil
 }

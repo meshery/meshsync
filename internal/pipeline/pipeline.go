@@ -2,6 +2,7 @@ package pipeline
 
 import (
 	"strings"
+	"sync"
 
 	"github.com/meshery/meshkit/logger"
 	internalconfig "github.com/meshery/meshsync/internal/config"
@@ -19,6 +20,7 @@ type options struct {
 	snapshot         *Snapshot
 	metadataInformer metadatainformer.SharedInformerFactory
 	kindResolver     KindResolver
+	retryWG          *sync.WaitGroup
 }
 
 // WithSnapshot makes the pipeline report to snapshot and wait on its deadline,
@@ -43,6 +45,15 @@ func WithMetadataInformer(informer metadatainformer.SharedInformerFactory) Optio
 func WithKindResolver(resolver KindResolver) Option {
 	return func(o *options) {
 		o.kindResolver = resolver
+	}
+}
+
+// WithServiceURLRetryWaitGroup tracks background LoadBalancer Service URL
+// retry goroutines in wg so callers can wait for them before draining or
+// shutting down the output queue.
+func WithServiceURLRetryWaitGroup(wg *sync.WaitGroup) Option {
+	return func(o *options) {
+		o.retryWG = wg
 	}
 }
 
@@ -113,6 +124,7 @@ func newRegisterStage(
 		step.kindResolver = opts.kindResolver
 		step.snapshot = opts.snapshot
 		step.stopChan = stopChan
+		step.urlRetries.wg = opts.retryWG
 		stage.AddStep(step)
 	}
 	return stage

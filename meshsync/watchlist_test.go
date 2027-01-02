@@ -1088,6 +1088,38 @@ func TestTier3StoppedStartDiscoverySkipsExtraResync(t *testing.T) {
 	assertCRDResync(t, h, crdEvent(watch.Added, testIstioGroup, testIstioGWPlural, testIstioVSVersion), true, "runtime install after stopped initial pass")
 }
 
+func TestApplyWatchListDoesNotDuplicateLocalCRD(t *testing.T) {
+	h := newWatchListTestHandler(t, &config.MeshsyncConfig{})
+	h.knownCRDs = map[string]struct{}{
+		testCRDPipeline: {},
+	}
+	reloaded := &config.MeshsyncConfig{
+		WhiteList: []config.ResourceConfig{
+			{Resource: testCRDPipeline, Events: []string{string(broker.Add)}},
+		},
+		Pipelines: map[string]config.PipelineConfigs{
+			config.GlobalResourceKey: {},
+			config.LocalResourceKey: {
+				{
+					Name:      testCRDPipeline,
+					PublishTo: config.DefaultPublishingSubject,
+					Events:    []string{string(broker.Add)},
+				},
+			},
+		},
+	}
+
+	changed, err := h.applyWatchList(reloaded)
+	require.NoError(t, err)
+	require.True(t, changed)
+
+	var stored map[string]config.PipelineConfigs
+	require.NoError(t, h.Config.GetObject(config.ResourcesKey, &stored))
+	require.False(t, stored[config.GlobalResourceKey].Contains(testCRDPipeline), "local CRD must not be duplicated into global")
+	require.Len(t, stored[config.LocalResourceKey], 1)
+	require.Equal(t, []string{string(broker.Add)}, stored[config.LocalResourceKey][0].Events)
+}
+
 func TestRunTier3DoesNotRestartTwiceWhenInitialPassIsInterrupted(t *testing.T) {
 	cfg, err := configprovider.NewInMem(configprovider.Options{})
 	require.NoError(t, err)

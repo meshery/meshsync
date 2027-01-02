@@ -139,8 +139,9 @@ func (h *Handler) Run() {
 
 		h.ShutdownInformer()
 
-		// Drain and shut down the active QueuingWriter after all informers have
-		// stopped emitting, so workers flush pending events and exit before Run returns.
+		// Drain any remaining output queue items after informers and tracked
+		// Service URL retries have finished exiting (ShutdownInformer normally
+		// does this already; keeping it here covers mock/nil informer paths).
 		h.drainCurrentQueue()
 
 		h.logDebugf("Run: Waiting for active session goroutines to complete...")
@@ -227,19 +228,22 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 	}
 
 	// Update informer before starting new discovery. If replacement fails, the
-	// previous informer factory may already be stopped, so drain the queue and
-	// leave discovery paused rather than restarting on a dead factory.
+	// previous informer factory may already be stopped, so wait for exiting
+	// Service URL retries, drain the queue, and leave discovery paused rather
+	// than restarting on a dead factory.
 	if err := h.updateInformer(); err != nil {
 		h.setLastDiscoveryError(discoveryErrInformerUpdate)
 		h.logError(ErrNewInformer(err))
+		h.urlRetryWg.Wait()
 		h.drainCurrentQueue()
 		return false
 	}
 	h.setLastDiscoveryError("")
-	// Drain the previous discovery run's output queue now that its informers
-	// have been shut down, then clear any resettable output cache (such as
-	// ContentDeduplicatorWriter) before starting a fresh discovery run so a
-	// resync republishes unchanged resources.
+	// Wait for the previous run's Service URL retries and drain its output
+	// queue now that its informers have been shut down, then clear any
+	// resettable output cache (such as ContentDeduplicatorWriter) before
+	// starting a fresh discovery run so a resync republishes unchanged resources.
+	h.urlRetryWg.Wait()
 	h.drainCurrentQueue()
 	if h.outputReset != nil {
 		h.outputReset()
@@ -315,6 +319,10 @@ func (h *Handler) ShutdownInformer() {
 		metaInf.Shutdown()
 		h.logDebugf("Shutting down metadata informer done.")
 	}
+	// Wait for tracked Tier-1 Service URL retries while the output queue is
+	// still open so an emit that passed its stop-channel check does not hit
+	// ErrQueueClosed.
+	h.urlRetryWg.Wait()
 	h.drainCurrentQueue()
 }
 
@@ -1046,12 +1054,13 @@ func (h *Handler) updatePipelineConfig(
 	}
 
 	pipelines := existing[config.GlobalResourceKey]
+	local := existing[config.LocalResourceKey]
 	discoveryCfg := h.loadDiscoveryConfigLocked()
 	blacklisted := isBlacklisted(h.BlackList, name)
 	_, wasKnown := h.knownCRDs[name]
-	alreadyInTier1 := pipelines.Contains(name) || existing[config.LocalResourceKey].Contains(name)
+	alreadyInTier1 := pipelines.Contains(name) || local.Contains(name)
 
-	pipelines, changed = h.applyCRDToPipelinesLocked(eventType, name, pipelines)
+	pipelines, changed = h.applyCRDToPipelinesLocked(eventType, name, pipelines, local)
 	if changed {
 		existing[config.GlobalResourceKey] = pipelines
 		if err := h.Config.SetObject(config.ResourcesKey, existing); err != nil {
@@ -1070,6 +1079,7 @@ func (h *Handler) applyCRDToPipelinesLocked(
 	eventType watch.EventType,
 	name string,
 	pipelines config.PipelineConfigs,
+	local config.PipelineConfigs,
 ) (config.PipelineConfigs, bool) {
 	switch eventType {
 	case watch.Added:
@@ -1080,15 +1090,18 @@ func (h *Handler) applyCRDToPipelinesLocked(
 		// existing CRD as ADDED, so registering unconditionally would accumulate
 		// duplicate pipeline configs - which in turn register duplicate informer
 		// event handlers and double-publish every resource. Only register (and
-		// resync for) resources we are not already watching. A CRD named in the
-		// watch-list blacklist or managed by Tier-3 in tiered mode is not
-		// registered in Tier-1 global pipelines.
-		if pipelines.Contains(name) || isBlacklisted(h.BlackList, name) || h.isTier3ManagedCRD(h.loadDiscoveryConfigLocked(), name) {
+		// resync for) resources we are not already watching in global or local.
+		// A CRD named in the watch-list blacklist or managed by Tier-3 in tiered
+		// mode is not registered in Tier-1 global pipelines.
+		if pipelines.Contains(name) || local.Contains(name) || isBlacklisted(h.BlackList, name) || h.isTier3ManagedCRD(h.loadDiscoveryConfigLocked(), name) {
 			return pipelines, false
 		}
 		return pipelines.Add(crdPipelineConfigFor(h.watchList, name)), true
 	case watch.Deleted:
 		delete(h.knownCRDs, name)
+		// Leave local entries intact: they may carry user-configured PublishTo
+		// or Events that would be lost and replaced with global defaults if the
+		// CRD is reinstalled later.
 		if !pipelines.Contains(name) {
 			return pipelines, false
 		}

@@ -149,6 +149,7 @@ func (h *Handler) runPipeline(pipelineConfigs map[string]config.PipelineConfigs,
 		pipeline.WithSnapshot(h.Snapshot),
 		pipeline.WithMetadataInformer(metaInf),
 		pipeline.WithKindResolver(kindResolver),
+		pipeline.WithServiceURLRetryWaitGroup(&h.urlRetryWg),
 	)
 	return pl.Run(), true
 }

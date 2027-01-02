@@ -211,6 +211,57 @@ func TestUpdatePipelineConfigBlacklist(t *testing.T) {
 	}
 }
 
+func assertLocalPipelinePreserved(t *testing.T, h *Handler, step, subject string, events []string) {
+	t.Helper()
+	var stored map[string]config.PipelineConfigs
+	if err := h.Config.GetObject(config.ResourcesKey, &stored); err != nil {
+		t.Fatalf("%s: GetObject: %v", step, err)
+	}
+	if len(stored[config.GlobalResourceKey]) != 0 {
+		t.Fatalf("%s: global pipelines = %v, want empty", step, stored[config.GlobalResourceKey])
+	}
+	local := stored[config.LocalResourceKey]
+	if len(local) != 1 || local[0].Name != testCRDPipeline || local[0].PublishTo != subject || !reflect.DeepEqual(local[0].Events, events) {
+		t.Fatalf("%s: local pipelines = %+v, want single %s with PublishTo=%q Events=%v", step, local, testCRDPipeline, subject, events)
+	}
+}
+
+func TestUpdatePipelineConfigRespectsLocalPipelines(t *testing.T) {
+	const customSubject = "meshery.meshsync.custom"
+	customEvents := []string{string(broker.Add)}
+	h := newConfigTestHandler(t, config.PipelineConfigs{})
+	if err := h.Config.SetObject(config.ResourcesKey, map[string]config.PipelineConfigs{
+		config.GlobalResourceKey: {},
+		config.LocalResourceKey: {
+			{
+				Name:      testCRDPipeline,
+				PublishTo: customSubject,
+				Events:    customEvents,
+			},
+		},
+	}); err != nil {
+		t.Fatalf("SetObject: %v", err)
+	}
+
+	for _, tc := range []struct {
+		step  string
+		event watch.EventType
+	}{
+		{"initial Added", watch.Added},
+		{"Deleted preserves local entry", watch.Deleted},
+		{"re-Added after delete keeps local config", watch.Added},
+	} {
+		changed, err := h.updatePipelineConfig(tc.event, testCRDGVR())
+		if err != nil {
+			t.Fatalf("%s: updatePipelineConfig(%s): %v", tc.step, tc.event, err)
+		}
+		if changed {
+			t.Fatalf("%s: changed = true, want false", tc.step)
+		}
+		assertLocalPipelinePreserved(t, h, tc.step, customSubject, customEvents)
+	}
+}
+
 // logInfoLevel is MeshKit's info log level. logger.Options.LogLevel is a plain
 // int mirroring logrus severity levels (info == 4); it is spelled out here so
 // the tests depend only on MeshKit for logging, not on logrus directly.
@@ -1633,5 +1684,50 @@ func TestPublishMeshSyncMetaUsesConfigServerVersion(t *testing.T) {
 				t.Fatalf("published = %#v, want version %q", tc.br.messages, tc.want)
 			}
 		})
+	}
+}
+
+func TestShutdownInformerWaitsForURLRetriesBeforeDrainingQueue(t *testing.T) {
+	h := &Handler{}
+	h.SetEmitFunc(func(model.DiscoveredResource, broker.EventType, config.PipelineConfig) error {
+		return nil
+	})
+	_ = h.prepareRunEmit()
+
+	h.urlRetryWg.Add(1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ShutdownInformer()
+	}()
+
+	select {
+	case <-done:
+		h.urlRetryWg.Done()
+		t.Fatal("ShutdownInformer returned before urlRetryWg finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	h.lifecycleMu.Lock()
+	queueWhileWaiting := h.currentQueue
+	h.lifecycleMu.Unlock()
+	if queueWhileWaiting == nil {
+		h.urlRetryWg.Done()
+		<-done
+		t.Fatal("expected currentQueue to remain open until urlRetryWg finished")
+	}
+
+	h.urlRetryWg.Done()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ShutdownInformer to finish after urlRetryWg.Done")
+	}
+
+	h.lifecycleMu.Lock()
+	drainedQueue := h.currentQueue
+	h.lifecycleMu.Unlock()
+	if drainedQueue != nil {
+		t.Fatal("expected currentQueue to be nil after ShutdownInformer drained it")
 	}
 }
