@@ -10,6 +10,7 @@ import (
 	"github.com/meshery/meshkit/broker"
 	internalconfig "github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/discovery"
+	"github.com/meshery/meshsync/internal/output"
 	"github.com/meshery/meshsync/pkg/model"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -35,13 +36,23 @@ type sentService struct {
 type serviceRecorder struct {
 	mu   sync.Mutex
 	sent []sentService
+	full bool // refuse everything, as a full output queue does
 }
 
 func (r *serviceRecorder) Write(obj model.KubernetesResource, evtype broker.EventType, _ internalconfig.PipelineConfig) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.full {
+		return output.ErrQueueFull()
+	}
 	r.sent = append(r.sent, sentService{evtype, model.ServiceURLs(obj)})
 	return nil
+}
+
+func (r *serviceRecorder) setFull(full bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.full = full
 }
 
 func (r *serviceRecorder) all() []sentService {
@@ -156,6 +167,37 @@ func TestExternalURLIsSentWhenTheAnsweringPortChanges(t *testing.T) {
 	// Another process may reuse the first port, so check only the second one.
 	assert.Contains(t, sent[1].urls, urlFor(loopback, second))
 	close(ri.stopChan)
+}
+
+func TestExternalURLIsSentAfterTheQueueWasFull(t *testing.T) {
+	for _, event := range []string{"update", "add"} {
+		t.Run(event+" dropped", func(t *testing.T) {
+			ri, rec := newServiceInformer(broker.Add, broker.Update)
+			port := closedPort(t)
+
+			rec.setFull(event == "add")
+			ri.GetEventHandlers().AddFunc(loadBalancerService(t, port))
+			rec.setFull(true)
+			listenOn(t, port)
+			time.Sleep(200 * time.Millisecond) // a few checks run while it is full
+			require.Equal(t, 1, ri.pendingURLRetries())
+
+			rec.setFull(false)
+			require.Eventually(t, func() bool { return ri.pendingURLRetries() == 0 }, 5*time.Second, 5*time.Millisecond)
+			sent := rec.all()
+			require.NotEmpty(t, sent)
+			assert.Equal(t, sentService{broker.Update, []string{urlFor(loopback, port), urlFor(clusterIP, port)}}, sent[len(sent)-1])
+		})
+	}
+}
+
+// The queue logs its own drops, so the handlers must not report each of them.
+func TestDroppedEventIsNotAnErrorForTheHandlers(t *testing.T) {
+	ri, rec := newServiceInformer(broker.Add, broker.Update)
+	rec.setFull(true)
+	pod := newUnstructuredPod("web", "default")
+	assert.NoError(t, ri.publishItem(pod, broker.Add, ri.config))
+	assert.NoError(t, ri.publishItem(pod, broker.Update, ri.config))
 }
 
 func TestExternalURLRetryStops(t *testing.T) {

@@ -7,6 +7,7 @@ import (
 const (
 	ErrNilOutputWriterCode = "1032"
 	ErrQueueClosedCode     = "1033"
+	ErrQueueFullCode       = "meshsync-1047"
 )
 
 func ErrNilOutputWriter() error {
@@ -29,4 +30,21 @@ func ErrQueueClosed() error {
 		[]string{"Discovery event arrived while or after the output queue was shutting down"},
 		[]string{"Ensure informers stop emitting before or concurrently with queue shutdown"},
 	)
+}
+
+// ErrQueueFull reports that an Add or Update was dropped and will not be sent.
+func ErrQueueFull() error {
+	return errors.New(
+		ErrQueueFullCode,
+		errors.Alert,
+		[]string{"Output work queue is full"},
+		[]string{"The output queue dropped an Add or Update because it has no free slot"},
+		[]string{"The broker is slow or unavailable", "Many resources changed at the same time"},
+		[]string{"Check the connection to the broker", "Run a resync to send the dropped resources again"},
+	)
+}
+
+// IsQueueFull reports whether err means that the queue dropped the event.
+func IsQueueFull(err error) bool {
+	return err != nil && errors.GetCode(err) == ErrQueueFullCode
 }

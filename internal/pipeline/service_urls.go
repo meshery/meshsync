@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/meshery/meshkit/broker"
+	"github.com/meshery/meshsync/internal/output"
 	"github.com/meshery/meshsync/pkg/model"
 	"golang.org/x/exp/slices"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -104,7 +105,8 @@ func (ri *RegisterInformer) checkServiceURLs(retry *serviceURLRetry, obj *unstru
 	return sent
 }
 
-// sendServiceURLs sends resource unless the check was stopped meanwhile.
+// sendServiceURLs sends resource unless the check was stopped meanwhile. It
+// returns false if the output queue was full, so the next check tries again.
 func (ri *RegisterInformer) sendServiceURLs(retry *serviceURLRetry, resource model.KubernetesResource) bool {
 	ri.urlRetries.mu.Lock()
 	defer ri.urlRetries.mu.Unlock()
@@ -116,7 +118,9 @@ func (ri *RegisterInformer) sendServiceURLs(retry *serviceURLRetry, resource mod
 	default:
 	}
 	if err := ri.emit(model.NewKubernetesDiscoveredResource(resource, ri.clusterID), broker.Update, ri.config); err != nil {
-		ri.logError(ErrWriteOutput(ri.config.Name, err))
+		if !output.IsQueueFull(err) {
+			ri.logError(ErrWriteOutput(ri.config.Name, err))
+		}
 		return false
 	}
 	return true
