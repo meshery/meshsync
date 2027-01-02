@@ -645,6 +645,26 @@
       "suggestedRemediation": [
         "Check client-go transport compatibility with MeshSync"
       ]
+    },
+    {
+      "code": "meshsync-1047",
+      "moniker": "ErrQueueFullCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1047",
+      "severity": "alert",
+      "shortDescription": "Output work queue is full",
+      "longDescription": "The output queue dropped an Add or Update because it has no free slot",
+      "probableCause": [
+        "The broker is slow or unavailable",
+        "Many resources changed at the same time"
+      ],
+      "suggestedRemediation": [
+        "Check the connection to the broker",
+        "Run a resync to send the dropped resources again"
+      ]
     }
   ],
   "schemaVersion": 2
