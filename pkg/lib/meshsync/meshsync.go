@@ -83,7 +83,7 @@ func runWithPlatformRegistry(
 
 	readCtx, retryCtx, cancelStartup := startupContexts(options)
 	defer cancelStartup()
-	meshsyncCR, err := readMeshsyncCR(readCtx, retryCtx, log, kubeClient)
+	meshsyncCR, err := readMeshsyncCR(readCtx, retryCtx, log, kubeClient, options.MeshsyncCRNamespace)
 	if err != nil {
 		return startupError(options, err)
 	}
@@ -93,8 +93,10 @@ func runWithPlatformRegistry(
 	}
 
 	useCRDFlag := meshsyncCR != nil
+	crNamespace := ""
 	if useCRDFlag {
-		logDebugf(log, "meshsync: running in %s output mode with the MeshSync custom resource", options.OutputMode)
+		crNamespace = meshsyncCR.GetNamespace()
+		logDebugf(log, "meshsync: running in %s output mode with the MeshSync custom resource in namespace %s", options.OutputMode, crNamespace)
 	} else {
 		logInfof(log, "meshsync: running in %s output mode with the default watch-list, no MeshSync custom resource found", options.OutputMode)
 	}
@@ -254,6 +256,9 @@ func runWithPlatformRegistry(
 				// when the CR could not be read or parsed at startup).
 				WatchCRDs: watchCRDs,
 				WatchList: crdConfigs,
+				// The MeshSync CR watch follows the CR in the namespace it was
+				// found in at startup.
+				MeshsyncCRNamespace: crNamespace,
 				// even so the config param name starts with OutputMode
 				// it is not only output but also input
 				// in that case if  OutputMode is not OutputModeBroker

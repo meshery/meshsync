@@ -3,6 +3,7 @@ package meshsync
 import (
 	"context"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/meshery/meshkit/logger"
@@ -90,27 +91,73 @@ func retryStartupRead(readCtx, retryCtx context.Context, log logger.Handler, wha
 	}
 }
 
-// readMeshsyncCR reads the MeshSync CR, or returns nil when the cluster has
-// none. Any other error is retried: using the default watch-list instead would
+// readMeshsyncCR reads the MeshSync CR from crNamespace or, when it is not
+// there, from config.DefaultMeshsyncCRNamespace. It returns nil when neither has
+// one. Any other error is retried: using the default watch-list instead would
 // send resources the CR leaves out.
-func readMeshsyncCR(readCtx, retryCtx context.Context, log logger.Handler, kubeClient *mesherykube.Client) (*unstructured.Unstructured, error) {
+func readMeshsyncCR(
+	readCtx, retryCtx context.Context,
+	log logger.Handler,
+	kubeClient *mesherykube.Client,
+	crNamespace string,
+) (*unstructured.Unstructured, error) {
 	if kubeClient == nil || kubeClient.DynamicKubeClient == nil {
 		return nil, nil
 	}
 	var cr *unstructured.Unstructured
 	err := retryStartupRead(readCtx, retryCtx, log, "the MeshSync custom resource", func(ctx context.Context) error {
-		got, err := config.GetMeshsyncCRD(ctx, kubeClient.DynamicKubeClient)
-		switch {
-		case err == nil:
-			cr = got
-			return nil
-		case apierrors.IsNotFound(err), apierrors.IsForbidden(err) && !servesMeshsyncCRD(ctx, kubeClient):
-			return nil
-		default:
+		got, err := findMeshsyncCR(ctx, log, kubeClient, meshsyncCRNamespaces(crNamespace))
+		if err != nil {
 			return config.ErrInitConfig(err)
 		}
+		cr = got
+		return nil
 	})
 	return cr, err
+}
+
+// findMeshsyncCR returns the MeshSync CR from the first of namespaces that has
+// one, or nil when none has. Retrying does not help against a missing
+// permission, so after a Forbidden read the next namespace is still tried, and
+// using the CR found there is logged.
+func findMeshsyncCR(
+	ctx context.Context,
+	log logger.Handler,
+	kubeClient *mesherykube.Client,
+	namespaces []string,
+) (*unstructured.Unstructured, error) {
+	var forbidden error
+	var forbiddenNamespace string
+	for _, namespace := range namespaces {
+		cr, err := config.GetMeshsyncCRD(ctx, kubeClient.DynamicKubeClient, namespace)
+		switch {
+		case err == nil:
+			if forbidden != nil {
+				logWarnf(log, "meshsync: using the MeshSync custom resource in namespace %s, because the read in namespace %s failed: %v", namespace, forbiddenNamespace, forbidden)
+			}
+			return cr, nil
+		case apierrors.IsNotFound(err):
+			continue
+		case !apierrors.IsForbidden(err):
+			return nil, err
+		case !servesMeshsyncCRD(ctx, kubeClient):
+			return nil, nil
+		case forbidden == nil:
+			forbidden, forbiddenNamespace = err, namespace
+		}
+	}
+	return nil, forbidden
+}
+
+// meshsyncCRNamespaces lists the namespaces to look for the MeshSync CR in:
+// crNamespace, if it is set, and then config.DefaultMeshsyncCRNamespace, so a
+// CR in the default namespace is still found as before.
+func meshsyncCRNamespaces(crNamespace string) []string {
+	crNamespace = strings.TrimSpace(crNamespace)
+	if crNamespace == "" || crNamespace == config.DefaultMeshsyncCRNamespace {
+		return []string{config.DefaultMeshsyncCRNamespace}
+	}
+	return []string{crNamespace, config.DefaultMeshsyncCRNamespace}
 }
 
 // servesMeshsyncCRD reports whether the MeshSync CRD may be installed. Without

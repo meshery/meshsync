@@ -21,7 +21,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/watch"
 	dynamicfake "k8s.io/client-go/dynamic/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 var podsGVR = schema.GroupVersionResource{Version: "v1", Resource: "pods"}
@@ -108,6 +110,60 @@ func TestDiscovererIdentity(t *testing.T) {
 	scopeID, err := d.ScopeID(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, "", scopeID)
+}
+
+// TestNewPassesTheMeshsyncCRNamespaceToTheWatch checks that the namespace in
+// Options reaches the MeshSync CR watch, so the watch follows the namespace the
+// CR was found in and not the default one.
+func TestNewPassesTheMeshsyncCRNamespaceToTheWatch(t *testing.T) {
+	log, err := logger.New("meshsync-test", logger.Options{})
+	require.NoError(t, err)
+	cfg, err := configprovider.NewInMem(configprovider.Options{})
+	require.NoError(t, err)
+
+	meshsyncGVR := schema.GroupVersionResource{Group: "meshery.io", Version: "v1alpha1", Resource: "meshsyncs"}
+	dynamicClient := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{meshsyncGVR: "MeshSyncList"},
+	)
+	watched := make(chan string, 1)
+	dynamicClient.PrependWatchReactor("meshsyncs", func(action k8stesting.Action) (bool, watch.Interface, error) {
+		watched <- action.GetNamespace()
+		return true, watch.NewFake(), nil
+	})
+
+	stopCh := channels.NewStopChannel()
+	d, err := New(Options{
+		Config:     cfg,
+		KubeClient: &mesherykube.Client{DynamicKubeClient: dynamicClient},
+		Log:        log,
+		ChannelPool: map[string]channels.GenericChannel{
+			channels.Stop:   stopCh,
+			channels.ReSync: channels.NewReSyncChannel(),
+		},
+		MeshsyncCRNamespace: "team-a",
+	})
+	require.NoError(t, err)
+
+	done := make(chan struct{})
+	go func() {
+		d.handler.WatchMeshsyncCR()
+		close(done)
+	}()
+
+	select {
+	case namespace := <-watched:
+		assert.Equal(t, "team-a", namespace)
+	case <-time.After(2 * time.Second):
+		t.Fatal("WatchMeshsyncCR did not open a watch")
+	}
+
+	close(stopCh)
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("WatchMeshsyncCR did not stop")
+	}
 }
 
 func TestDiscoverIsNotSupported(t *testing.T) {

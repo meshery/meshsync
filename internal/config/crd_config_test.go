@@ -508,9 +508,9 @@ func TestGetMeshsyncCRDNilClient(t *testing.T) {
 			var err error
 			var crd interface{}
 			if tc.untyped {
-				crd, err = GetMeshsyncCRD(context.Background(), nil)
+				crd, err = GetMeshsyncCRD(context.Background(), nil, "")
 			} else {
-				crd, err = GetMeshsyncCRD(context.Background(), tc.client)
+				crd, err = GetMeshsyncCRD(context.Background(), tc.client, "")
 			}
 			if crd != (*unstructured.Unstructured)(nil) {
 				t.Fatalf("expected nil CRD, got %v", crd)
@@ -536,9 +536,9 @@ func TestWatchMeshsyncCRNilClientAndContext(t *testing.T) {
 			var err error
 			var w interface{}
 			if tc.untyped {
-				w, err = WatchMeshsyncCR(context.Background(), nil)
+				w, err = WatchMeshsyncCR(context.Background(), nil, "")
 			} else {
-				w, err = WatchMeshsyncCR(context.Background(), tc.client)
+				w, err = WatchMeshsyncCR(context.Background(), tc.client, "")
 			}
 			if w != nil {
 				t.Fatalf("expected nil watcher, got %v", w)
@@ -551,7 +551,7 @@ func TestWatchMeshsyncCRNilClientAndContext(t *testing.T) {
 
 	t.Run("nil context falls back to background", func(t *testing.T) {
 		client := dynamicfake.NewSimpleDynamicClient(runtime.NewScheme())
-		w, err := WatchMeshsyncCR(nil, client) //nolint:staticcheck // intentionally testing nil ctx guard
+		w, err := WatchMeshsyncCR(nil, client, "") //nolint:staticcheck // intentionally testing nil ctx guard
 		if err != nil {
 			t.Fatalf("unexpected error with nil ctx and valid client: %v", err)
 		}
