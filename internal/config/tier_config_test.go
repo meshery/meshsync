@@ -73,6 +73,13 @@ func TestPopulateConfigsFromMap_TierConfig(t *testing.T) {
 			},
 		},
 		{
+			name:       "empty object defaults to tiered",
+			tierConfig: `{}`,
+			wantDiscovery: &DiscoveryConfig{
+				Mode: DiscoveryModeTiered,
+			},
+		},
+		{
 			name:       "explicit whitelist-blacklist mode",
 			tierConfig: `{"mode":"whitelist-blacklist"}`,
 			wantDiscovery: &DiscoveryConfig{
