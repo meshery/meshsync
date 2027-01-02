@@ -28,6 +28,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/meshery/meshkit/broker"
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshkit/utils"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
@@ -125,22 +126,34 @@ func (h *Handler) processExecRequest(obj interface{}, cfg config.ListenerConfig)
 		}
 		h.logDebugf("Starting session")
 
-		err := h.Broker.Publish(activeExecSessionsSubject, &broker.Message{
-			ObjectType: broker.ActiveExecObject,
-			Object:     h.getActiveChannels(),
-		})
-		if err != nil {
-			h.logError(ErrGetObject(err))
+		if err := h.publishActiveChannels(); err != nil {
+			h.logError(err)
 		}
 	}
 
 	return brokerErr
 }
 func (h *Handler) processActiveExecRequest() error {
+	// Start the periodic stream before immediate publication so a transient
+	// broker error does not leave periodic updates unstarted.
 	h.streamChannelPoolOnce.Do(func() {
 		h.trackSession(h.streamChannelPool)
 	})
 
+	return h.publishActiveChannels()
+}
+
+func (h *Handler) publishActiveChannels() error {
+	if h.Broker == nil {
+		return ErrNilBroker()
+	}
+	err := h.Broker.Publish(activeExecSessionsSubject, &broker.Message{
+		ObjectType: broker.ActiveExecObject,
+		Object:     h.getActiveChannels(),
+	})
+	if err != nil {
+		return ErrGetObject(err)
+	}
 	return nil
 }
 
@@ -174,20 +187,17 @@ func (h *Handler) streamChannelPool() {
 
 	loggedNilBroker := false
 	publish := func() {
-		if h.Broker == nil {
-			if !loggedNilBroker {
-				h.logError(ErrNilBroker())
-				loggedNilBroker = true
-			}
+		err := h.publishActiveChannels()
+		if err == nil {
 			return
 		}
-		err := h.Broker.Publish(activeExecSessionsSubject, &broker.Message{
-			ObjectType: broker.ActiveExecObject,
-			Object:     h.getActiveChannels(),
-		})
-		if err != nil {
-			h.logError(ErrGetObject(err))
+		if meshkiterrors.GetCode(err) == ErrNilBrokerCode {
+			if loggedNilBroker {
+				return
+			}
+			loggedNilBroker = true
 		}
+		h.logError(err)
 	}
 
 loop:
