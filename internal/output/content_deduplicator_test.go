@@ -486,15 +486,11 @@ func (w failingDedupWriter) Write(model.KubernetesResource, broker.EventType, co
 	return w.err
 }
 
-func TestContentDeduplicatorStats_ConcurrentRace(t *testing.T) {
-	mock := &mockWriter{}
-	w := newContentDeduplicatorWriterWithLimit(mock, 4)
-	cfg := config.PipelineConfig{PublishTo: "subject"}
-
+func startStatsReader(t *testing.T, w *ContentDeduplicatorWriter, reads *atomic.Int64) func() {
+	t.Helper()
 	firstRead := make(chan struct{})
 	var signalOnce sync.Once
 	done := make(chan struct{})
-	var reads atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -510,23 +506,41 @@ func TestContentDeduplicatorStats_ConcurrentRace(t *testing.T) {
 			}
 		}
 	}()
-
-	select {
-	case <-firstRead:
-	case <-time.After(time.Second):
+	stop := func() {
 		close(done)
 		wg.Wait()
-		t.Fatal("timed out waiting for first Stats() read")
 	}
+	select {
+	case <-firstRead:
+		return stop
+	case <-time.After(time.Second):
+		stop()
+		t.Fatal("timed out waiting for first Stats() read")
+		return func() {}
+	}
+}
 
-	for i := range 20 {
+func TestContentDeduplicatorStats_ConcurrentRace(t *testing.T) {
+	mock := &mockWriter{}
+	w := newContentDeduplicatorWriterWithLimit(mock, 4)
+	cfg := config.PipelineConfig{PublishTo: "subject"}
+
+	var reads atomic.Int64
+	stop := startStatsReader(t, w, &reads)
+
+	readsBeforeMutations := reads.Load()
+	deadline := time.Now().Add(time.Second)
+	for i := 0; i < 20 || reads.Load() == readsBeforeMutations; i++ {
+		if i >= 20 && time.Now().After(deadline) {
+			stop()
+			t.Fatal("timed out waiting for concurrent Stats() read during mutations")
+		}
 		uid := fmt.Sprintf("u%d", i%6)
 		assert.NoError(t, w.Write(resourceWithUID(uid, "1"), broker.Add, cfg))
 		if i%5 == 0 {
 			w.Reset()
 		}
 	}
-	close(done)
-	wg.Wait()
-	assert.Greater(t, reads.Load(), int64(0))
+	stop()
+	assert.Greater(t, reads.Load(), readsBeforeMutations)
 }
