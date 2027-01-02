@@ -2,9 +2,13 @@ package model
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"slices"
+	"strconv"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -659,6 +663,8 @@ func TestLoadBalancerHostRejectsPendingSentinels(t *testing.T) {
 		{name: "pending IP", ingress: v1.LoadBalancerIngress{IP: pendingIngressSentinel}, wantOK: false},
 		{name: "pending Hostname", ingress: v1.LoadBalancerIngress{Hostname: pendingIngressSentinel}, wantOK: false},
 		{name: "pending Hostname mixed case", ingress: v1.LoadBalancerIngress{Hostname: "<Pending>"}, wantOK: false},
+		{name: "None IP", ingress: v1.LoadBalancerIngress{IP: v1.ClusterIPNone}, wantOK: false},
+		{name: "lowercase none Hostname", ingress: v1.LoadBalancerIngress{Hostname: strings.ToLower(v1.ClusterIPNone)}, wantOK: false},
 		{name: "clusterIP echoed as ingress IP", ingress: v1.LoadBalancerIngress{IP: testClusterIP}, wantOK: false},
 		{name: "valid hostname", ingress: v1.LoadBalancerIngress{Hostname: "lb.example.com"}, wantOK: true, want: "lb.example.com"},
 	}
@@ -733,5 +739,179 @@ func TestK8SServiceNilContextDoesNotPanic(t *testing.T) {
 	}
 	if !called {
 		t.Fatal("expected dialContext to be called")
+	}
+}
+
+func TestExtractServiceURLsLoadBalancerIngressFallbackAndExternalNameNone(t *testing.T) {
+	const (
+		fallbackIP      = "203.0.113.10"
+		unreachableIP   = "203.0.113.20"
+		secondaryCIP    = "10.96.0.20"
+		clusterIPv6     = "2001:db8::1"
+		clusterIPv6Alt  = "2001:DB8:0::1"
+		fallbackHost    = "lb-fallback.example.com"
+		externalDNSName = "upstream.example.org"
+		invalidHost     = "bad host"
+		servicePort     = int32(8080)
+	)
+	portStr := strconv.Itoa(int(servicePort))
+	dialAddr := func(host string) string {
+		return net.JoinHostPort(host, portStr)
+	}
+	httpURL := func(host string) string {
+		return fmt.Sprintf("http://%s", dialAddr(host))
+	}
+	lbSvc := func(clusterIP string, clusterIPs []string, ingress ...v1.LoadBalancerIngress) *v1.Service {
+		return &v1.Service{
+			Spec: v1.ServiceSpec{
+				Type:       v1.ServiceTypeLoadBalancer,
+				ClusterIP:  clusterIP,
+				ClusterIPs: clusterIPs,
+				Ports:      []v1.ServicePort{{Port: servicePort}},
+			},
+			Status: v1.ServiceStatus{
+				LoadBalancer: v1.LoadBalancerStatus{Ingress: ingress},
+			},
+		}
+	}
+
+	tests := []struct {
+		name       string
+		svc        *v1.Service
+		dialErrBy  map[string]error
+		blockOn    string
+		want       []string
+		wantDialed []string
+	}{
+		{
+			name:       "pending first ingress falls through to valid second ingress IP",
+			svc:        lbSvc(testClusterIP, nil, v1.LoadBalancerIngress{IP: pendingIngressSentinel}, v1.LoadBalancerIngress{IP: fallbackIP}),
+			want:       []string{httpURL(fallbackIP), httpURL(testClusterIP)},
+			wantDialed: []string{dialAddr(fallbackIP)},
+		},
+		{
+			name:       "empty first ingress falls through to valid second ingress IP",
+			svc:        lbSvc(testClusterIP, nil, v1.LoadBalancerIngress{}, v1.LoadBalancerIngress{IP: fallbackIP}),
+			want:       []string{httpURL(fallbackIP), httpURL(testClusterIP)},
+			wantDialed: []string{dialAddr(fallbackIP)},
+		},
+		{
+			name:       "None first ingress falls through to valid second ingress IP",
+			svc:        lbSvc(testClusterIP, nil, v1.LoadBalancerIngress{IP: v1.ClusterIPNone}, v1.LoadBalancerIngress{IP: fallbackIP}),
+			want:       []string{httpURL(fallbackIP), httpURL(testClusterIP)},
+			wantDialed: []string{dialAddr(fallbackIP)},
+		},
+		{
+			name:       "lowercase none first ingress hostname falls through to valid second ingress hostname",
+			svc:        lbSvc(testClusterIP, nil, v1.LoadBalancerIngress{Hostname: strings.ToLower(v1.ClusterIPNone)}, v1.LoadBalancerIngress{Hostname: fallbackHost}),
+			want:       []string{httpURL(fallbackHost), httpURL(testClusterIP)},
+			wantDialed: []string{dialAddr(fallbackHost)},
+		},
+		{
+			name:       "clusterIP echoed on first ingress falls through to second ingress IP",
+			svc:        lbSvc(testClusterIP, nil, v1.LoadBalancerIngress{IP: testClusterIP}, v1.LoadBalancerIngress{IP: fallbackIP}),
+			want:       []string{httpURL(fallbackIP), httpURL(testClusterIP)},
+			wantDialed: []string{dialAddr(fallbackIP)},
+		},
+		{
+			name:       "clusterIP echoed on first ingress uses valid hostname on same entry",
+			svc:        lbSvc(testClusterIP, nil, v1.LoadBalancerIngress{IP: testClusterIP, Hostname: fallbackHost}),
+			want:       []string{httpURL(fallbackHost), httpURL(testClusterIP)},
+			wantDialed: []string{dialAddr(fallbackHost)},
+		},
+		{
+			name:       "clusterIP echoed on first ingress hostname falls through to second ingress",
+			svc:        lbSvc(testClusterIP, nil, v1.LoadBalancerIngress{Hostname: testClusterIP}, v1.LoadBalancerIngress{Hostname: fallbackHost}),
+			want:       []string{httpURL(fallbackHost), httpURL(testClusterIP)},
+			wantDialed: []string{dialAddr(fallbackHost)},
+		},
+		{
+			name:       "dual-stack secondary ClusterIPs echo falls through to valid ingress",
+			svc:        lbSvc(testClusterIP, []string{testClusterIP, secondaryCIP}, v1.LoadBalancerIngress{IP: secondaryCIP}, v1.LoadBalancerIngress{IP: fallbackIP}),
+			want:       []string{httpURL(fallbackIP), httpURL(testClusterIP)},
+			wantDialed: []string{dialAddr(fallbackIP)},
+		},
+		{
+			name:       "IPv6 ClusterIP echo with different casing and form falls through",
+			svc:        lbSvc(clusterIPv6, []string{clusterIPv6}, v1.LoadBalancerIngress{IP: clusterIPv6Alt}, v1.LoadBalancerIngress{IP: fallbackIP}),
+			want:       []string{httpURL(fallbackIP), httpURL(clusterIPv6)},
+			wantDialed: []string{dialAddr(fallbackIP)},
+		},
+		{
+			name:       "invalid URL ingress host is skipped without dialing",
+			svc:        lbSvc(testClusterIP, nil, v1.LoadBalancerIngress{Hostname: invalidHost}, v1.LoadBalancerIngress{IP: fallbackIP}),
+			want:       []string{httpURL(fallbackIP), httpURL(testClusterIP)},
+			wantDialed: []string{dialAddr(fallbackIP)},
+		},
+		{
+			name:       "unreachable first ingress falls through to reachable second ingress",
+			svc:        lbSvc(testClusterIP, nil, v1.LoadBalancerIngress{IP: unreachableIP}, v1.LoadBalancerIngress{IP: fallbackIP}),
+			dialErrBy:  map[string]error{dialAddr(unreachableIP): errors.New("network unreachable")},
+			want:       []string{httpURL(fallbackIP), httpURL(testClusterIP)},
+			wantDialed: []string{dialAddr(unreachableIP), dialAddr(fallbackIP)},
+		},
+		{
+			name:       "duplicate ingress candidate is probed only once when unreachable",
+			svc:        lbSvc(testClusterIP, nil, v1.LoadBalancerIngress{IP: unreachableIP}, v1.LoadBalancerIngress{Hostname: unreachableIP}),
+			dialErrBy:  map[string]error{dialAddr(unreachableIP): errors.New("connection refused")},
+			want:       []string{httpURL(testClusterIP)},
+			wantDialed: []string{dialAddr(unreachableIP)},
+		},
+		{
+			name:       "exhausted shared probe budget skips remaining ingress candidates",
+			svc:        lbSvc(testClusterIP, nil, v1.LoadBalancerIngress{IP: unreachableIP}, v1.LoadBalancerIngress{IP: fallbackIP}),
+			blockOn:    dialAddr(unreachableIP),
+			want:       []string{httpURL(testClusterIP)},
+			wantDialed: []string{dialAddr(unreachableIP)},
+		},
+		{
+			name: "ExternalName service with ClusterIP None emits external name URL",
+			svc: &v1.Service{
+				Spec: v1.ServiceSpec{
+					Type:         v1.ServiceTypeExternalName,
+					ClusterIP:    v1.ClusterIPNone,
+					ExternalName: " " + externalDNSName + " ",
+					Ports:        []v1.ServicePort{{Port: servicePort}},
+				},
+			},
+			want: []string{httpURL(externalDNSName)},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu     sync.Mutex
+				dialed []string
+			)
+			s := &K8SService{
+				probeTimeout: 50 * time.Millisecond,
+				dialContext: func(ctx context.Context, _, address string) (net.Conn, error) {
+					mu.Lock()
+					dialed = append(dialed, address)
+					mu.Unlock()
+					if tc.blockOn == address {
+						<-ctx.Done()
+						return nil, ctx.Err()
+					}
+					if err, ok := tc.dialErrBy[address]; ok {
+						return nil, err
+					}
+					c1, c2 := net.Pipe()
+					_ = c2.Close()
+					return c1, nil
+				},
+			}
+			got := s.extractServiceURLs(context.Background(), tc.svc)
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("extractServiceURLs() = %v, want %v", got, tc.want)
+			}
+			mu.Lock()
+			gotDialed := slices.Clone(dialed)
+			mu.Unlock()
+			if !slices.Equal(gotDialed, tc.wantDialed) {
+				t.Fatalf("dialed addresses = %v, want %v", gotDialed, tc.wantDialed)
+			}
+		})
 	}
 }
