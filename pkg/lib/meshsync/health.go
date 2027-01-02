@@ -96,6 +96,9 @@ type QueueMetricsSnapshot = output.QueueMetricsSnapshot
 // library package.
 type InventorySummary = meshsyncpkg.InventorySummary
 
+// DedupStats re-exports output.DedupStats for callers of the library package.
+type DedupStats = output.DedupStats
+
 // healthServer exposes minimal liveness, readiness, discovery status,
 // inventory counts, and Prometheus metrics endpoints:
 //
@@ -119,6 +122,7 @@ type healthServer struct {
 	statusFn    atomic.Pointer[func() StatusSnapshot]
 	metricsFn   atomic.Pointer[func() (QueueMetricsSnapshot, bool)]
 	inventoryFn atomic.Pointer[func() InventorySummary]
+	dedupFn     atomic.Pointer[func() DedupStats]
 }
 
 func newHealthServer() *healthServer {
@@ -154,6 +158,17 @@ func (h *healthServer) setInventoryProvider(fn func() InventorySummary) {
 		h.inventoryFn.Store(&fn)
 	} else {
 		h.inventoryFn.Store(nil)
+	}
+}
+
+// setDedupProvider registers the callback used to emit meshsync_dedup_*
+// series on GET /metrics. Passing nil clears any previously registered
+// provider so the series are omitted when content deduplication is disabled.
+func (h *healthServer) setDedupProvider(fn func() DedupStats) {
+	if fn != nil {
+		h.dedupFn.Store(&fn)
+	} else {
+		h.dedupFn.Store(nil)
 	}
 }
 
@@ -258,7 +273,21 @@ func (h *healthServer) formatPrometheusMetrics() string {
 	if fn := h.inventoryFn.Load(); fn != nil {
 		writeInventoryMetrics(&b, (*fn)())
 	}
+
+	if fn := h.dedupFn.Load(); fn != nil {
+		writeDedupMetrics(&b, (*fn)())
+	}
 	return b.String()
+}
+
+func writeDedupMetrics(b *strings.Builder, s DedupStats) {
+	writeCounter(b, "meshsync_dedup_forwarded_total", "Total number of writes forwarded by ContentDeduplicatorWriter.", s.ForwardedTotal)
+	writeCounter(b, "meshsync_dedup_suppressed_total", "Total number of ADD/UPDATE writes suppressed as byte-identical by ContentDeduplicatorWriter.", s.SuppressedTotal)
+	writeCounter(b, "meshsync_dedup_evictions_total", "Total number of LRU entries evicted by ContentDeduplicatorWriter.", s.EvictionsTotal)
+	writeCounter(b, "meshsync_dedup_resets_total", "Total number of times ContentDeduplicatorWriter cleared its cache on Reset.", s.ResetsTotal)
+	writeCounter(b, "meshsync_dedup_hash_errors_total", "Total number of resource hash errors that fell back to forwarding.", s.HashErrorsTotal)
+	writeGauge(b, "meshsync_dedup_cache_entries", "Current number of entries cached in ContentDeduplicatorWriter.", float64(s.CacheEntries))
+	writeGauge(b, "meshsync_dedup_cache_max_entries", "Maximum number of entries allowed in ContentDeduplicatorWriter.", float64(s.CacheMaxEntries))
 }
 
 func writeInventoryMetrics(b *strings.Builder, inv InventorySummary) {

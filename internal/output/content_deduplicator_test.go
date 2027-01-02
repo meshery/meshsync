@@ -3,6 +3,7 @@ package output
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/meshery/meshkit/broker"
@@ -436,4 +437,79 @@ func TestResetForwardsThroughProcessorAndCompositeWriter(t *testing.T) {
 	var nilComposite *CompositeWriter
 	nilComposite.Reset()
 	NewProcessor().Reset()
+}
+
+func TestContentDeduplicatorStats(t *testing.T) {
+	var nilWriter *ContentDeduplicatorWriter
+	assert.Equal(t, DedupStats{}, nilWriter.Stats())
+
+	mock := &mockWriter{}
+	w := newContentDeduplicatorWriterWithLimit(mock, 2)
+	cfg := config.PipelineConfig{PublishTo: "subject"}
+
+	// Initial Add forwarded, identical Update suppressed.
+	assert.NoError(t, w.Write(resourceWithUID("u1", "1"), broker.Add, cfg))
+	assert.NoError(t, w.Write(resourceWithUID("u1", "1"), broker.Update, cfg))
+	// No-UID write always forwarded.
+	assert.NoError(t, w.Write(model.KubernetesResource{Kind: testQueueKindPod}, broker.Add, cfg))
+	// Fill cache and trigger one LRU eviction.
+	assert.NoError(t, w.Write(resourceWithUID("u2", "1"), broker.Add, cfg))
+	assert.NoError(t, w.Write(resourceWithUID("u3", "1"), broker.Add, cfg))
+	// Delete always forwarded.
+	assert.NoError(t, w.Write(resourceWithUID("u3", "1"), broker.Delete, cfg))
+
+	stats := w.Stats()
+	assert.Equal(t, int64(5), stats.ForwardedTotal)
+	assert.Equal(t, int64(1), stats.SuppressedTotal)
+	assert.Equal(t, int64(1), stats.EvictionsTotal)
+	assert.Equal(t, int64(0), stats.ResetsTotal)
+	assert.Equal(t, 1, stats.CacheEntries)
+	assert.Equal(t, 2, stats.CacheMaxEntries)
+
+	w.Reset()
+	afterReset := w.Stats()
+	assert.Equal(t, int64(1), afterReset.ResetsTotal)
+	assert.Equal(t, 0, afterReset.CacheEntries)
+}
+
+func TestContentDeduplicatorStats_ConcurrentRace(t *testing.T) {
+	mock := &mockWriter{}
+	w := newContentDeduplicatorWriterWithLimit(mock, 4)
+	cfg := config.PipelineConfig{PublishTo: "subject"}
+
+	started := make(chan struct{})
+	done := make(chan struct{})
+	var reads atomic.Int64
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		close(started)
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				_ = w.Stats()
+				reads.Add(1)
+			}
+		}
+	}()
+
+	<-started
+	for i := range 20 {
+		uid := fmt.Sprintf("u%d", i%6)
+		assert.NoError(t, w.Write(resourceWithUID(uid, "1"), broker.Add, cfg))
+		if i%5 == 0 {
+			w.Reset()
+		}
+		if i == 0 {
+			for reads.Load() == 0 {
+				// wait for at least one concurrent Stats read
+			}
+		}
+	}
+	close(done)
+	wg.Wait()
+	assert.Greater(t, reads.Load(), int64(0))
 }

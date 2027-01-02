@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"sync"
+	"sync/atomic"
 
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshsync/internal/config"
@@ -57,9 +58,28 @@ type contentHashEntry struct {
 // unchanged objects republish fresh on resync while steady-state duplicates
 // remain suppressed. Content deduplication remains opt-in
 // (see config.EnvBrokerContentDedup) and OFF by default.
+// DedupStats is a read-only snapshot of ContentDeduplicatorWriter counters
+// and cache occupancy for exposition endpoints such as GET /metrics. It
+// contains numeric telemetry only - no UIDs, subjects, hashes, or payloads.
+type DedupStats struct {
+	ForwardedTotal  int64
+	SuppressedTotal int64
+	EvictionsTotal  int64
+	ResetsTotal     int64
+	HashErrorsTotal int64
+	CacheEntries    int
+	CacheMaxEntries int
+}
+
 type ContentDeduplicatorWriter struct {
 	realWriter Writer
 	maxEntries int
+
+	forwarded  atomic.Int64
+	suppressed atomic.Int64
+	evictions  atomic.Int64
+	resets     atomic.Int64
+	hashErrors atomic.Int64
 
 	mu sync.Mutex
 	// entries stores the sha256 of the last payload published per (UID, PublishTo)
@@ -102,6 +122,31 @@ func (w *ContentDeduplicatorWriter) Reset() {
 	w.entries = make(map[contentDedupKey]*contentHashEntry)
 	w.lru = list.New()
 	w.mu.Unlock()
+	w.resets.Add(1)
+}
+
+// Stats returns a point-in-time snapshot of deduplication counters and cache
+// occupancy without exposing any resource identifiers, subjects, or hashes.
+func (w *ContentDeduplicatorWriter) Stats() DedupStats {
+	if w == nil {
+		return DedupStats{}
+	}
+	w.mu.Lock()
+	entries := len(w.entries)
+	maxEntries := w.maxEntries
+	w.mu.Unlock()
+	if maxEntries <= 0 {
+		maxEntries = defaultMaxContentDedupEntries
+	}
+	return DedupStats{
+		ForwardedTotal:  w.forwarded.Load(),
+		SuppressedTotal: w.suppressed.Load(),
+		EvictionsTotal:  w.evictions.Load(),
+		ResetsTotal:     w.resets.Load(),
+		HashErrorsTotal: w.hashErrors.Load(),
+		CacheEntries:    entries,
+		CacheMaxEntries: maxEntries,
+	}
 }
 
 func (w *ContentDeduplicatorWriter) ensureInitLocked() {
@@ -174,6 +219,7 @@ func (w *ContentDeduplicatorWriter) recordLocked(key contentDedupKey, hash [sha2
 		w.lru.Remove(oldest)
 		if ok {
 			delete(w.entries, oldestKey)
+			w.evictions.Add(1)
 		}
 	}
 }
@@ -208,6 +254,7 @@ func (w *ContentDeduplicatorWriter) Write(
 
 	// No UID: cannot be tracked reliably, so always forward (never dedup).
 	if uid == "" {
+		w.forwarded.Add(1)
 		return w.realWriter.Write(obj, evtype, cfg)
 	}
 
@@ -223,6 +270,7 @@ func (w *ContentDeduplicatorWriter) Write(
 	// Hash outside any lock so JSON marshaling stays parallel across callers.
 	hash, err := hashResource(obj)
 	if err != nil {
+		w.hashErrors.Add(1)
 		return w.writeAndEvict(key, obj, evtype, cfg)
 	}
 	return w.writeHashed(key, hash, obj, evtype, cfg)
@@ -242,6 +290,7 @@ func (w *ContentDeduplicatorWriter) writeAndEvict(
 	w.deleteLocked(key)
 	w.mu.Unlock()
 
+	w.forwarded.Add(1)
 	return w.realWriter.Write(obj, evtype, cfg)
 }
 
@@ -256,11 +305,13 @@ func (w *ContentDeduplicatorWriter) writeHashed(
 	defer w.releaseKey(key, doneCh)
 
 	if w.matchesCachedHash(key, hash) {
+		w.suppressed.Add(1)
 		return nil
 	}
 
 	// Publish first, then record the hash only on success so a failed write can
 	// be retried cleanly.
+	w.forwarded.Add(1)
 	if err := w.realWriter.Write(obj, evtype, cfg); err != nil {
 		return err
 	}
