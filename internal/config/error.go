@@ -14,7 +14,7 @@ const (
 	ErrInvalidTierConfigCode     = "1029"
 	ErrNilDynamicClientCode      = "1039"
 	ErrInvalidExitAfterSyncCode  = "meshsync-1042"
-	ErrInvalidDiscoveryDepthCode = "replace_me_invalid_discovery_depth"
+	ErrInvalidDiscoveryDepthCode = "meshsync-1048"
 )
 
 func ErrInitConfig(err error) error {
