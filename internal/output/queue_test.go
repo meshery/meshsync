@@ -1146,6 +1146,180 @@ func TestQueuingWriter_FailedAddDoesNotBlockDeleteAcceptedDuringBackoff(t *testi
 	assert.Equal(t, "2", writes[0].obj.KubernetesResourceMeta.ResourceVersion)
 }
 
+func TestQueuingWriter_ParkedDeleteIsNotOvertakenByLaterAdd(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount:        1,
+		QueueSize:          1,
+		DeleteBlockTimeout: time.Minute,
+	}, false)
+
+	timerCh := make(chan time.Time, 1)
+	waiterRegistered := make(chan struct{})
+	qw.newDeleteWaitTimer = func(_ time.Duration) (<-chan time.Time, func()) {
+		close(waiterRegistered)
+		return timerCh, func() {}
+	}
+
+	cfg := testQueuePipelineConfig()
+	blocker := queueTestResource("v1", testQueueKindPod, "default", "blocker", "1")
+	require.NoError(t, qw.Write(blocker, broker.Add, cfg))
+
+	const (
+		uidOld = "uid-parked-old"
+		uidNew = "uid-parked-new"
+	)
+	oldDel := queueTestResource("v1", testQueueKindPod, "default", "recreated", "1")
+	oldDel.KubernetesResourceMeta.Uid = uidOld
+	newAdd := queueTestResource("v1", testQueueKindPod, "default", "recreated", "2")
+	newAdd.KubernetesResourceMeta.Uid = uidNew
+
+	// Park Delete(uid-old) while QueueSize=1 is full.
+	delErrCh := make(chan error, 1)
+	go func() {
+		delErrCh <- qw.Write(oldDel, broker.Delete, cfg)
+	}()
+	<-waiterRegistered
+
+	// Perform blocker removal, Add enqueue, and barrier verification inside a
+	// single mutex critical section so the parked Delete cannot wake and clear
+	// its reservation before the assertion runs.
+	recreatedKey := queuedKeyFor(newAdd)
+	qw.mu.Lock()
+	blockerEv, _, stopped := qw.popNextEventLocked(queuedKeyFor(blocker))
+	require.False(t, stopped)
+	require.NotNil(t, blockerEv)
+	qw.inFlight--
+
+	qw.seq++
+	qw.storeAndAddLocked(recreatedKey, newAdd, broker.Add, cfg, qw.seq)
+
+	require.Len(t, qw.waitingDeletes[recreatedKey], 1)
+	ev, _, isStopped := qw.popNextEventLocked(recreatedKey)
+	require.False(t, isStopped)
+	assert.Nil(t, ev, "Add(uid-new) must not dispatch while earlier Delete(uid-old) is parked")
+	qw.mu.Unlock()
+
+	timerCh <- time.Now()
+	require.NoError(t, <-delErrCh)
+
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 2)
+	assert.Equal(t, broker.Delete, writes[0].evtype)
+	assert.Equal(t, uidOld, writes[0].obj.KubernetesResourceMeta.Uid)
+	assert.Equal(t, broker.Add, writes[1].evtype)
+	assert.Equal(t, uidNew, writes[1].obj.KubernetesResourceMeta.Uid)
+}
+
+func TestQueuingWriter_ShutdownWakesUpsertBlockedBehindWaitingDelete(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount:        1,
+		QueueSize:          1,
+		DeleteBlockTimeout: time.Minute,
+	}, false)
+
+	timerCh := make(chan time.Time, 1)
+	waiterRegistered := make(chan struct{})
+	qw.newDeleteWaitTimer = func(_ time.Duration) (<-chan time.Time, func()) {
+		close(waiterRegistered)
+		return timerCh, func() {}
+	}
+
+	cfg := testQueuePipelineConfig()
+	blocker := queueTestResource("v1", testQueueKindPod, "default", "blocker", "1")
+	require.NoError(t, qw.Write(blocker, broker.Add, cfg))
+
+	wakeAdd := queueTestResource("v1", testQueueKindPod, "default", "wake-pod", "2")
+	wakeDel := queueTestResource("v1", testQueueKindPod, "default", "wake-pod", "1")
+	wakeKey := queuedKeyFor(wakeAdd)
+
+	// Park a real Delete reservation for wake-pod while QueueSize=1 is full.
+	delErrCh := make(chan error, 1)
+	go func() {
+		delErrCh <- qw.Write(wakeDel, broker.Delete, cfg)
+	}()
+	<-waiterRegistered
+
+	// Swap blocker for wakeAdd without closing stateChanged so the Delete
+	// stays parked inside waitForDeleteSlotLocked until Shutdown closes it.
+	qw.mu.Lock()
+	delete(qw.pending, queuedKeyFor(blocker))
+	qw.seq++
+	qw.pending[wakeKey] = &keyState{
+		latestUpsert: &queuedEvent{obj: wakeAdd, evtype: broker.Add, config: cfg, seq: qw.seq},
+	}
+	qw.queue.Add(wakeKey)
+	qw.mu.Unlock()
+
+	// Consume both queued ready items while the reservation is held so wakeKey
+	// stays pending in qw.pending but is no longer ready in qw.queue.
+	require.True(t, qw.processNextItem())
+	require.True(t, qw.processNextItem())
+	assert.Equal(t, 0, qw.queue.Len())
+
+	// Shutdown sets closed=true and broadcasts stateChanged, waking the parked
+	// Delete to hit its closed branch and re-add wakeKey for draining.
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	err := <-delErrCh
+	assert.Equal(t, ErrQueueClosedCode, meshkiterrors.GetCode(err))
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 1)
+	assert.Equal(t, broker.Add, writes[0].evtype)
+	assert.Equal(t, "wake-pod", writes[0].obj.KubernetesResourceMeta.Name)
+}
+
+func TestQueuingWriter_UpdateAfterAddDroppedBehindParkedDelete(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	downstream := &fakeQueueDownstream{}
+	qw := newQueuingWriter(downstream, nil, QueueConfig{
+		WorkerCount:        1,
+		QueueSize:          1,
+		DeleteBlockTimeout: time.Minute,
+	}, false)
+	timerCh := make(chan time.Time, 1)
+	parked := make(chan struct{})
+	qw.newDeleteWaitTimer = func(time.Duration) (<-chan time.Time, func()) {
+		close(parked)
+		return timerCh, func() {}
+	}
+	cfg := testQueuePipelineConfig()
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "blocker", "1"), broker.Add, cfg))
+
+	done := make(chan error, 1)
+	go func() {
+		done <- qw.Write(queueTestResource("v1", testQueueKindPod, "default", "recreated", "1"), broker.Delete, cfg)
+	}()
+	<-parked
+	// The queue is full, so the recreated object's Add is dropped.
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "recreated", "2"), broker.Add, cfg))
+	timerCh <- time.Now()
+	require.NoError(t, <-done)
+
+	require.True(t, qw.processNextItem())
+	require.True(t, qw.processNextItem())
+	require.NoError(t, qw.Write(queueTestResource("v1", testQueueKindPod, "default", "recreated", "3"), broker.Update, cfg))
+	qw.startWorkers()
+	qw.Shutdown(true)
+
+	writes := downstream.snapshot()
+	require.Len(t, writes, 3)
+	assert.Equal(t, broker.Delete, writes[1].evtype)
+	assert.Equal(t, broker.Add, writes[2].evtype)
+	assert.Equal(t, "3", writes[2].obj.KubernetesResourceMeta.ResourceVersion)
+}
+
 func TestQueuingWriter_DropsTooLargeUpsert(t *testing.T) {
 	defer goleak.VerifyNone(t)
 

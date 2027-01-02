@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -872,11 +873,14 @@ func TestTier3AddsDuringInitialDiscovery(t *testing.T) {
 		inSnapshot    bool
 		delegated     bool
 		skipDetection bool
+		stopPass      bool
 	}{
 		{name: "startup replay", inSnapshot: true},
 		{name: "delegated replay", inSnapshot: true, delegated: true},
 		{name: "installed after the initial list"},
 		{name: "initial discovery ended before detection", skipDetection: true},
+		{name: "stopped initial discovery", skipDetection: true, stopPass: true},
+		{name: "detection sees stopped pass", inSnapshot: true, stopPass: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			disc := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
@@ -900,9 +904,12 @@ func TestTier3AddsDuringInitialDiscovery(t *testing.T) {
 			if tc.inSnapshot {
 				stores[infra.CRDDefinitionsStoreKey] = newTestCRDStore(t, struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion})
 			}
-			h.DiscoveryStarter = func(chan struct{}) {
+			h.DiscoveryStarter = func(ch chan struct{}) {
+				if tc.stopPass {
+					close(ch)
+				}
 				if !tc.skipDetection {
-					h.runInfraDetectionAndTier3(disc, stores)
+					h.runInfraDetectionAndTier3WithStop(ch, disc, stores)
 				}
 			}
 			h.runDiscovery(make(chan struct{}))
@@ -910,13 +917,13 @@ func TestTier3AddsDuringInitialDiscovery(t *testing.T) {
 				msgs := br.snapshot()
 				require.Len(t, msgs, 1)
 				require.Equal(t, broker.InfraDetected, msgs[0].msg.ObjectType)
-			} else if tc.inSnapshot {
+			} else if tc.inSnapshot && !tc.stopPass {
 				rec.waitStarted(t, infra.InfraIstio)
 			}
 
 			_, resync := h.getSystemChannels()
-			if tc.inSnapshot {
-				require.Empty(t, resync, "initial discovery already covered the replayed indicator")
+			if tc.inSnapshot || tc.stopPass {
+				require.Empty(t, resync, "no extra resync when initial discovery covered the indicator or was stopped")
 			} else {
 				require.Len(t, resync, 1, "missing resync for indicator absent from initial discovery")
 				<-resync
@@ -925,4 +932,243 @@ func TestTier3AddsDuringInitialDiscovery(t *testing.T) {
 			assertCRDResync(t, h, crdEvent(watch.Added, testIstioGroup, testIstioGWPlural, testIstioVSVersion), true, "runtime install")
 		})
 	}
+}
+
+func TestTier3StoppedStartDiscoverySkipsExtraResync(t *testing.T) {
+	disc := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
+	seed := newTieredWatchTestHandler(t, disc, nil)
+	h, err := NewWithClusterID("", seed.Config, nil, seed.Log, nil, nil, seed.channelPool, config.OutputFiltrationContainer{})
+	require.NoError(t, err)
+	h.SetWatchList(&config.MeshsyncConfig{Discovery: disc})
+	h.tier3Signatures = []infra.InfraSignature{{
+		Name:          infra.InfraIstio,
+		IndicatorCRDs: []string{testIstioVSName, testIstioGWName},
+	}}
+	prevStore := map[string]cache.Store{"keep": cache.NewStore(cache.MetaNamespaceKeyFunc)}
+	h.setStores(prevStore)
+
+	pipelineCh := make(chan struct{})
+	var stopOnce sync.Once
+	stopPipeline := func() {
+		stopOnce.Do(func() { close(pipelineCh) })
+	}
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		stopPipeline()
+		<-done
+		h.ShutdownInformer()
+		h.ShutdownTier3Pipelines()
+	})
+
+	podsGVR, _ := schema.ParseResourceArg(testPodsPipeline)
+	require.NotNil(t, podsGVR)
+	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
+		runtime.NewScheme(),
+		map[schema.GroupVersionResource]string{*podsGVR: "PodList"},
+	)
+	listStarted := make(chan struct{})
+	var listOnce sync.Once
+	client.PrependReactor("list", podsGVR.Resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+		listOnce.Do(func() { close(listStarted) })
+		<-pipelineCh
+		return true, &unstructured.UnstructuredList{}, nil
+	})
+	h.informer = GetDynamicInformer(h.Config, client, func(*metav1.ListOptions) {})
+
+	go func() {
+		defer close(done)
+		h.runDiscovery(pipelineCh)
+	}()
+
+	awaitSignal(t, listStarted, "timed out waiting for initial discovery informer list")
+
+	// Simulate an indicator CRD arriving before the first pass was interrupted.
+	assertCRDResync(t, h, crdEvent(watch.Added, testIstioGroup, testIstioVSPlural, testIstioVSVersion), false, "Added while initial discovery is running")
+
+	stopPipeline()
+	awaitSignal(t, done, "timed out waiting for stopped discovery pass to exit")
+
+	_, resync := h.getSystemChannels()
+	require.Empty(t, resync, "stopped initial discovery must not queue an extra resync")
+
+	h.storesMu.RLock()
+	_, kept := h.stores["keep"]
+	h.storesMu.RUnlock()
+	require.True(t, kept, "stopped initial discovery must not overwrite stores with an aborted pass")
+
+	h.tier3Mu.Lock()
+	mgrCount := len(h.tier3Managers)
+	h.tier3Mu.Unlock()
+	require.Zero(t, mgrCount)
+
+	assertCRDResync(t, h, crdEvent(watch.Added, testIstioGroup, testIstioGWPlural, testIstioVSVersion), true, "runtime install after stopped initial pass")
+}
+
+func TestRunTier3DoesNotRestartTwiceWhenInitialPassIsInterrupted(t *testing.T) {
+	cfg, err := configprovider.NewInMem(configprovider.Options{})
+	require.NoError(t, err)
+	require.NoError(t, cfg.SetObject(config.ResourcesKey, map[string]config.PipelineConfigs{
+		config.LocalResourceKey: {{Name: testPodsPipeline, Events: config.DefaultEvents}},
+	}))
+
+	stopCh := channels.NewStopChannel()
+	var stopOnce sync.Once
+	stopRun := func() {
+		stopOnce.Do(func() { close(stopCh) })
+	}
+	runDone := make(chan struct{})
+	t.Cleanup(func() {
+		stopRun()
+		<-runDone
+	})
+
+	resyncCh := channels.NewReSyncChannel()
+	disc := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
+	h, err := NewWithClusterID("", cfg, nil, testLogger(t), nil, nil, map[string]channels.GenericChannel{
+		channels.Stop:   stopCh,
+		channels.ReSync: resyncCh,
+	}, config.OutputFiltrationContainer{})
+	require.NoError(t, err)
+	h.SetWatchList(&config.MeshsyncConfig{Discovery: disc})
+	h.DebounceDuration = 10 * time.Millisecond
+	h.InformerUpdater = func() error { return nil }
+	h.tier3Signatures = []infra.InfraSignature{{
+		Name:          infra.InfraIstio,
+		IndicatorCRDs: []string{testIstioVSName, testIstioGWName},
+	}}
+	rec := newTier3TestRecorder()
+	h.tier3Starter = rec.start
+	t.Cleanup(h.ShutdownTier3Pipelines)
+
+	pass2Stores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t, struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion}),
+	}
+	var starts atomic.Int32
+	pass1Started := make(chan struct{})
+	pass2Done := make(chan struct{})
+	pass3Done := make(chan struct{})
+	h.DiscoveryStarter = func(ch chan struct{}) {
+		switch starts.Add(1) {
+		case 1:
+			close(pass1Started)
+			<-ch
+		case 2:
+			h.runInfraDetectionAndTier3WithStop(ch, disc, pass2Stores)
+			close(pass2Done)
+		case 3:
+			h.runInfraDetectionAndTier3WithStop(ch, disc, pass2Stores)
+			close(pass3Done)
+		}
+	}
+
+	go func() {
+		defer close(runDone)
+		h.Run()
+	}()
+
+	awaitSignal(t, pass1Started, "timed out waiting for pass 1")
+
+	// Replayed indicator CRD during pass 1 is deferred, then an unrelated
+	// Tier-1 CRD event triggers one restart that stops pass 1.
+	h.handleCRDEvent(crdEvent(watch.Added, testIstioGroup, testIstioVSPlural, testIstioVSVersion))
+	h.tier3Mu.Lock()
+	_, recorded := h.initialTier3Adds[testIstioVSName]
+	h.tier3Mu.Unlock()
+	require.True(t, recorded, "indicator CRD should be recorded in initialTier3Adds during pass 1")
+
+	h.handleCRDEvent(crdEvent(watch.Added, "meshery.io", "meshsyncs", "v1alpha1"))
+	awaitSignal(t, pass2Done, "timed out waiting for pass 2 after restart")
+	rec.waitStarted(t, infra.InfraIstio)
+
+	// Poll past multiple debounce intervals so any spurious second restart fails promptly.
+	require.Never(t, func() bool {
+		return starts.Load() != 2
+	}, 8*h.DebounceDuration, 5*time.Millisecond, "expected no second restart after initial pass was stopped")
+
+	// Runtime indicator adds after pass 2 still trigger reconciliation.
+	h.handleCRDEvent(crdEvent(watch.Added, testIstioGroup, testIstioGWPlural, testIstioVSVersion))
+	awaitSignal(t, pass3Done, "timed out waiting for runtime indicator resync after pass 2")
+
+	stopRun()
+	awaitSignal(t, runDone, "timed out waiting for Handler.Run to exit")
+}
+
+type tier3StoppingHookLogger struct {
+	logger.Handler
+	onStopping func()
+}
+
+func (l *tier3StoppingHookLogger) Debugf(format string, args ...any) {
+	if strings.HasPrefix(format, "Stopping Tier-3 pipeline for") && l.onStopping != nil {
+		l.onStopping()
+	}
+	if l.Handler != nil {
+		l.Handler.Debugf(format, args...)
+	}
+}
+
+func TestTier3StopDuringReconcileShutsDownPipelines(t *testing.T) {
+	disc := &config.DiscoveryConfig{Mode: config.DiscoveryModeTiered}
+	seed := newTieredWatchTestHandler(t, disc, nil)
+	h, err := NewWithClusterID("", seed.Config, nil, seed.Log, nil, nil, seed.channelPool, config.OutputFiltrationContainer{})
+	require.NoError(t, err)
+	h.SetWatchList(&config.MeshsyncConfig{Discovery: disc})
+	h.Snapshot = newTestSnapshot()
+	h.tier3Signatures = []infra.InfraSignature{{
+		Name:          infra.InfraIstio,
+		IndicatorCRDs: []string{testIstioVSName, testIstioGWName},
+	}}
+	rec := newTier3TestRecorder()
+	h.tier3Starter = rec.start
+	t.Cleanup(h.ShutdownTier3Pipelines)
+
+	// Seed a stale manager so reconcileTier3Managers removes it after the
+	// pre-reconcile stopChannelClosed check has passed, giving a deterministic
+	// window to close pipelineCh before InfraIstio starts.
+	h.tier3Mu.Lock()
+	h.tier3Managers["stale"] = &tier3Pipeline{stopCh: make(chan struct{})}
+	h.tier3Mu.Unlock()
+
+	assertCRDResync(t, h, crdEvent(watch.Added, testIstioGroup, testIstioGWPlural, testIstioVSVersion), false, "Added before initial detection")
+
+	stores := map[string]cache.Store{
+		infra.CRDDefinitionsStoreKey: newTestCRDStore(t, struct{ group, plural, version string }{testIstioGroup, testIstioVSPlural, testIstioVSVersion}),
+	}
+	pipelineCh := make(chan struct{})
+	var stopOnce sync.Once
+	stopPipeline := func() {
+		stopOnce.Do(func() { close(pipelineCh) })
+	}
+	h.Log = &tier3StoppingHookLogger{Handler: seed.Log, onStopping: stopPipeline}
+	h.DiscoveryStarter = func(ch chan struct{}) {
+		h.runInfraDetectionAndTier3WithStop(ch, disc, stores)
+		h.waitForSnapshotTier3()
+	}
+
+	done := make(chan struct{})
+	t.Cleanup(func() {
+		stopPipeline()
+		h.ShutdownTier3Pipelines()
+		<-done
+	})
+	go func() {
+		defer close(done)
+		h.runDiscovery(pipelineCh)
+	}()
+
+	awaitSignal(t, done, "timed out waiting for discovery pass stopped during reconcile")
+	rec.waitStopped(t, infra.InfraIstio)
+
+	h.tier3Mu.Lock()
+	mgrCount := len(h.tier3Managers)
+	pendingAdds := h.initialTier3Adds
+	h.tier3Mu.Unlock()
+	require.Zero(t, mgrCount)
+	require.Nil(t, pendingAdds)
+
+	_, resync := h.getSystemChannels()
+	require.Empty(t, resync, "stopped pass must not queue an extra resync")
+
+	// Subsequent teardown (as in Run's defer and restartDiscovery) remains safe.
+	h.ShutdownTier3Pipelines()
 }

@@ -1,11 +1,13 @@
 package meshsync
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -130,6 +132,51 @@ func TestConnectivityTestMultiServerSeedList(t *testing.T) {
 	}
 }
 
+func testRecoveringBroker(t *testing.T, healthyAt int32, timeout time.Duration, wantHits int32) (string, error) {
+	t.Helper()
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) < healthyAt {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	port := strconv.Itoa(server.Listener.Addr().(*net.TCPAddr).Port)
+	err := connectivityTest(nil, ":"+port+"/connz", "nats://127.0.0.1:4222", timeout)
+	if got := hits.Load(); got != wantHits {
+		t.Errorf("broker requests = %d, want %d", got, wantHits)
+	}
+	return server.URL + "/connz", err
+}
+
+func TestConnectivityTestDoesNotAcceptLateRecovery(t *testing.T) {
+	url, err := testRecoveringBroker(t, 2, 100*time.Millisecond, 1)
+	if err == nil || !strings.Contains(err.Error(), "did not succeed within 100ms: "+url) {
+		t.Fatalf("expected broker timeout, got %v", err)
+	}
+	if cause := errors.Unwrap(err); cause == nil || !strings.Contains(cause.Error(), "503") {
+		t.Errorf("expected wrapped HTTP 503, got %v", cause)
+	}
+}
+
+func TestConnectivityTestRecoveryWithinTimeout(t *testing.T) {
+	if _, err := testRecoveringBroker(t, 2, 3*time.Second, 2); err != nil {
+		t.Fatalf("expected successful retry, got %v", err)
+	}
+}
+
+func TestConnectivityTestZeroTimeout(t *testing.T) {
+	if _, err := testRecoveringBroker(t, 1, 0, 1); err != nil {
+		t.Fatalf("expected successful initial probe, got %v", err)
+	}
+	if _, err := testRecoveringBroker(t, 2, 0, 1); err == nil {
+		t.Fatal("expected initial probe failure")
+	}
+}
+
 func TestProbeAnyBrokerPingURLUntilStopsAtDeadline(t *testing.T) {
 	slowSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		select {
@@ -151,7 +198,7 @@ func TestProbeAnyBrokerPingURLUntilStopsAtDeadline(t *testing.T) {
 	defer client.CloseIdleConnections()
 
 	start := time.Now()
-	failedURL, err := probeAnyBrokerPingURLUntil(client, []string{slowSrv.URL, secondSrv.URL}, time.Now().Add(120*time.Millisecond))
+	failedURL, err := probeAnyBrokerPingURLUntil(client, []string{slowSrv.URL, secondSrv.URL}, time.Now().Add(120*time.Millisecond), "", nil)
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatal("expected probeAnyBrokerPingURLUntil to fail when deadline expires on first slow seed")

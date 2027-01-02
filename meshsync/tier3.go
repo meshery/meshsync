@@ -264,6 +264,18 @@ func (h *Handler) infraSignatures() []infra.InfraSignature {
 // disappeared or was disabled. When discoveryCfg is nil or not in tiered mode,
 // it tears down any active Tier-3 pipelines and acts as a no-op otherwise.
 func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig, stores map[string]cache.Store) {
+	h.runInfraDetectionAndTier3WithStop(nil, discoveryCfg, stores)
+}
+
+func (h *Handler) runInfraDetectionAndTier3WithStop(
+	pipelineCh <-chan struct{},
+	discoveryCfg *config.DiscoveryConfig,
+	stores map[string]cache.Store,
+) {
+	if stopChannelClosed(pipelineCh) {
+		h.finishInitialTier3Adds(pipelineCh, nil)
+		return
+	}
 	if discoveryCfg == nil || discoveryCfg.Mode != config.DiscoveryModeTiered {
 		h.reconcileDelegatedInfra(nil)
 		h.ShutdownTier3Pipelines()
@@ -271,8 +283,41 @@ func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig
 	}
 
 	detected := infra.Detect(stores, h.infraSignatures())
-	desired := make(map[string]infra.DetectedInfra, len(detected))
-	delegated := make(map[string]infra.DetectedInfra)
+	desired, delegated := classifyDetectedInfra(discoveryCfg, detected)
+
+	if stopChannelClosed(pipelineCh) {
+		h.finishInitialTier3Adds(pipelineCh, nil)
+		return
+	}
+	h.reconcileDelegatedInfra(delegated)
+
+	pipelineConfigs, err := h.loadPipelineConfigs()
+	if err != nil {
+		h.failDiscovery(err)
+		return
+	}
+	if stopChannelClosed(pipelineCh) {
+		h.finishInitialTier3Adds(pipelineCh, nil)
+		return
+	}
+
+	h.reconcileTier3Managers(desired, pipelineConfigs)
+	if stopChannelClosed(pipelineCh) {
+		// Re-check after reconciling so managers started while pipelineCh
+		// closed are stopped before waitForSnapshotTier3 waits on tier3Wg (and
+		// for direct callers). Continuous Run's defer and restartDiscovery also
+		// call ShutdownTier3Pipelines after discoveryWg.Wait().
+		h.ShutdownTier3Pipelines()
+	}
+	h.finishInitialTier3Adds(pipelineCh, detected)
+}
+
+func classifyDetectedInfra(
+	discoveryCfg *config.DiscoveryConfig,
+	detected []infra.DetectedInfra,
+) (desired, delegated map[string]infra.DetectedInfra) {
+	desired = make(map[string]infra.DetectedInfra, len(detected))
+	delegated = make(map[string]infra.DetectedInfra)
 	for _, d := range detected {
 		if !discoveryCfg.IsInfraEnabled(d.Name) {
 			continue
@@ -283,30 +328,23 @@ func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig
 		}
 		desired[d.Name] = d
 	}
-
-	h.reconcileDelegatedInfra(delegated)
-
-	pipelineConfigs, err := h.loadPipelineConfigs()
-	if err != nil {
-		h.failDiscovery(err)
-		return
-	}
-
-	h.reconcileTier3Managers(desired, pipelineConfigs)
-	h.finishInitialTier3Adds(detected)
+	return desired, delegated
 }
 
 // The CRD watch and initial discovery run concurrently. An ADDED event
 // already in the first snapshot needs no restart. An installation that
 // raced the snapshot still needs a resync, even though knownCRDs now
-// suppresses replays of that event.
-func (h *Handler) finishInitialTier3Adds(detected []infra.DetectedInfra) {
+// suppresses replays of that event. When pipelineCh is already closed
+// (restart or shutdown), pending adds are cleared without queueing an extra
+// resync because discovery is already stopping or starting a fresh pass.
+func (h *Handler) finishInitialTier3Adds(pipelineCh <-chan struct{}, detected []infra.DetectedInfra) {
+	stopped := stopChannelClosed(pipelineCh)
 	h.tier3Mu.Lock()
 	pending := h.initialTier3Adds
 	h.initialTier3Adds = nil
 	h.tier3Mu.Unlock()
 
-	if len(pending) == 0 {
+	if stopped || len(pending) == 0 {
 		return
 	}
 	for _, d := range detected {

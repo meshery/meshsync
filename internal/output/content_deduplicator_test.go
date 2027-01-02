@@ -3,7 +3,9 @@ package output
 import (
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshsync/internal/config"
@@ -436,4 +438,109 @@ func TestResetForwardsThroughProcessorAndCompositeWriter(t *testing.T) {
 	var nilComposite *CompositeWriter
 	nilComposite.Reset()
 	NewProcessor().Reset()
+}
+
+func TestContentDeduplicatorStats(t *testing.T) {
+	var nilWriter *ContentDeduplicatorWriter
+	assert.Equal(t, DedupStats{}, nilWriter.Stats())
+
+	mock := &mockWriter{}
+	w := newContentDeduplicatorWriterWithLimit(mock, 2)
+	cfg := config.PipelineConfig{PublishTo: "subject"}
+
+	// Initial Add forwarded, identical Update suppressed.
+	assert.NoError(t, w.Write(resourceWithUID("u1", "1"), broker.Add, cfg))
+	assert.NoError(t, w.Write(resourceWithUID("u1", "1"), broker.Update, cfg))
+	// No-UID write always forwarded.
+	assert.NoError(t, w.Write(model.KubernetesResource{Kind: testQueueKindPod}, broker.Add, cfg))
+	// Fill cache and trigger one LRU eviction.
+	assert.NoError(t, w.Write(resourceWithUID("u2", "1"), broker.Add, cfg))
+	assert.NoError(t, w.Write(resourceWithUID("u3", "1"), broker.Add, cfg))
+	// Delete always forwarded.
+	assert.NoError(t, w.Write(resourceWithUID("u3", "1"), broker.Delete, cfg))
+
+	stats := w.Stats()
+	assert.Equal(t, int64(5), stats.ForwardedTotal)
+	assert.Equal(t, int64(1), stats.SuppressedTotal)
+	assert.Equal(t, int64(1), stats.EvictionsTotal)
+	assert.Equal(t, int64(0), stats.ResetsTotal)
+	assert.Equal(t, 1, stats.CacheEntries)
+	assert.Equal(t, 2, stats.CacheMaxEntries)
+
+	w.Reset()
+	afterReset := w.Stats()
+	assert.Equal(t, int64(1), afterReset.ResetsTotal)
+	assert.Equal(t, 0, afterReset.CacheEntries)
+
+	// Failed writes must not increment ForwardedTotal on any path.
+	failing := newContentDeduplicatorWriterWithLimit(failingDedupWriter{err: fmt.Errorf("broker down")}, 2)
+	assert.Error(t, failing.Write(resourceWithUID("u1", "1"), broker.Add, cfg))
+	assert.Error(t, failing.Write(model.KubernetesResource{Kind: testQueueKindPod}, broker.Add, cfg))
+	assert.Error(t, failing.Write(resourceWithUID("u1", "1"), broker.Delete, cfg))
+	assert.Equal(t, int64(0), failing.Stats().ForwardedTotal)
+}
+
+type failingDedupWriter struct{ err error }
+
+func (w failingDedupWriter) Write(model.KubernetesResource, broker.EventType, config.PipelineConfig) error {
+	return w.err
+}
+
+func startStatsReader(t *testing.T, w *ContentDeduplicatorWriter, reads *atomic.Int64) func() {
+	t.Helper()
+	firstRead := make(chan struct{})
+	var signalOnce sync.Once
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				_ = w.Stats()
+				reads.Add(1)
+				signalOnce.Do(func() { close(firstRead) })
+			}
+		}
+	}()
+	stop := func() {
+		close(done)
+		wg.Wait()
+	}
+	select {
+	case <-firstRead:
+		return stop
+	case <-time.After(time.Second):
+		stop()
+		t.Fatal("timed out waiting for first Stats() read")
+		return func() {}
+	}
+}
+
+func TestContentDeduplicatorStats_ConcurrentRace(t *testing.T) {
+	mock := &mockWriter{}
+	w := newContentDeduplicatorWriterWithLimit(mock, 4)
+	cfg := config.PipelineConfig{PublishTo: "subject"}
+
+	var reads atomic.Int64
+	stop := startStatsReader(t, w, &reads)
+
+	readsBeforeMutations := reads.Load()
+	deadline := time.Now().Add(time.Second)
+	for i := 0; i < 20 || reads.Load() == readsBeforeMutations; i++ {
+		if i >= 20 && time.Now().After(deadline) {
+			stop()
+			t.Fatal("timed out waiting for concurrent Stats() read during mutations")
+		}
+		uid := fmt.Sprintf("u%d", i%6)
+		assert.NoError(t, w.Write(resourceWithUID(uid, "1"), broker.Add, cfg))
+		if i%5 == 0 {
+			w.Reset()
+		}
+	}
+	stop()
+	assert.Greater(t, reads.Load(), readsBeforeMutations)
 }
