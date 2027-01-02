@@ -4,11 +4,11 @@ import (
 	"context"
 	"io"
 	"net"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	httpstreamspdy "k8s.io/apimachinery/pkg/util/httpstream/spdy"
 )
 
@@ -46,10 +46,12 @@ func TestConfigureSessionAwareSPDYDialerRejectsUnexpectedUpgrader(t *testing.T) 
 	if err == nil || !strings.Contains(err.Error(), "unexpected SPDY upgrader type") {
 		t.Fatalf("configureSessionAwareSPDYDialer error = %v, want an unexpected upgrader type error", err)
 	}
+	if got, want := meshkiterrors.GetCode(err), ErrUnexpectedSPDYUpgraderTypeCode; got != want {
+		t.Fatalf("configureSessionAwareSPDYDialer error code = %q, want %q", got, want)
+	}
 }
 
 func TestSessionAwareDialerStaysOpenUntilStreamContextCancels(t *testing.T) {
-	requireDualStackLocalhost(t)
 	listener, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen on IPv4 localhost: %v", err)
@@ -59,39 +61,23 @@ func TestSessionAwareDialerStaysOpenUntilStreamContextCancels(t *testing.T) {
 
 	streamCtx, cancelStream := context.WithCancel(context.Background())
 	defer cancelStream()
-	dialCtx, cancelDial := context.WithTimeout(context.Background(), 5*time.Second)
+	dialCtx, cancelDial := context.WithCancel(context.Background())
 	defer cancelDial()
-	port := listener.Addr().(*net.TCPAddr).Port
 	clientConn, err := sessionAwareDialer(streamCtx, nil).DialContext(
 		dialCtx,
-		"tcp",
-		net.JoinHostPort("localhost", strconv.Itoa(port)),
+		"tcp4",
+		listener.Addr().String(),
 	)
 	if err != nil {
-		t.Fatalf("dial dual-stack localhost: %v", err)
+		t.Fatalf("dial IPv4 localhost: %v", err)
 	}
 	t.Cleanup(func() { _ = clientConn.Close() })
 
 	serverConn := receiveConnection(t, serverConnCh)
 	t.Cleanup(func() { _ = serverConn.Close() })
 	assertConnectionOpen(t, clientConn, serverConn)
+	assertDialContextCancellationKeepsConnectionOpen(t, serverConn, cancelDial)
 	assertStreamContextClosesConnection(t, serverConn, cancelStream)
-}
-
-func requireDualStackLocalhost(t *testing.T) {
-	t.Helper()
-	ips, err := net.DefaultResolver.LookupNetIP(context.Background(), "ip", "localhost")
-	if err != nil {
-		t.Skipf("resolve localhost for dual-stack check: %v", err)
-	}
-	var hasIPv4, hasIPv6 bool
-	for _, ip := range ips {
-		hasIPv4 = hasIPv4 || ip.Is4()
-		hasIPv6 = hasIPv6 || ip.Is6()
-	}
-	if !hasIPv4 || !hasIPv6 {
-		t.Skipf("localhost does not resolve to both address families: %v", ips)
-	}
 }
 
 func acceptConnection(t *testing.T, listener net.Listener) <-chan acceptResult {
@@ -155,5 +141,21 @@ func assertStreamContextClosesConnection(t *testing.T, serverConn net.Conn, canc
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("stream context cancellation did not close the dialed connection")
+	}
+}
+
+func assertDialContextCancellationKeepsConnectionOpen(t *testing.T, serverConn net.Conn, cancelDial context.CancelFunc) {
+	t.Helper()
+	if err := serverConn.SetReadDeadline(time.Now().Add(100 * time.Millisecond)); err != nil {
+		t.Fatalf("set server read deadline: %v", err)
+	}
+	cancelDial()
+	if _, err := serverConn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("server-side read succeeded after dial context cancellation")
+	} else if netErr, ok := err.(net.Error); !ok || !netErr.Timeout() {
+		t.Fatalf("server-side read after dial context cancellation = %v, want timeout", err)
+	}
+	if err := serverConn.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatalf("clear server read deadline: %v", err)
 	}
 }

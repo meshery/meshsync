@@ -39,7 +39,7 @@ func newSessionAwareSPDYExecutor(
 func configureSessionAwareSPDYDialer(streamCtx context.Context, upgrader clientspdy.Upgrader) error {
 	roundTripper, ok := upgrader.(*httpstreamspdy.SpdyRoundTripper)
 	if !ok {
-		return fmt.Errorf("unexpected SPDY upgrader type %T; cannot bind socket shutdown to the exec stream", upgrader)
+		return ErrUnexpectedSPDYUpgraderType(fmt.Sprintf("%T", upgrader))
 	}
 
 	// RoundTripperFor currently leaves Dialer nil. The SOCKS5 path supplies a
