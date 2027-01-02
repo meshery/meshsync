@@ -15,6 +15,8 @@
 package meshsync
 
 import (
+	"errors"
+	"fmt"
 	"maps"
 	"slices"
 
@@ -113,7 +115,7 @@ func (h *Handler) handleMeshsyncCREvent(event watch.Event) error {
 // reloadWatchList parses the watch-list from cr and applies it. It reports
 // whether the discovery config changed, i.e. whether a resync is needed.
 func (h *Handler) reloadWatchList(cr *unstructured.Unstructured) bool {
-	newCfg, err := config.ParseMeshsyncCR(cr)
+	newCfg, err := config.ParseMeshsyncCRStrict(cr)
 	if err != nil {
 		// Fail safe: an invalid watch-list never replaces the one in effect.
 		h.Log.Error(ErrReloadWatchList(err))
@@ -131,8 +133,13 @@ func (h *Handler) reloadWatchList(cr *unstructured.Unstructured) bool {
 		// the watch-list as it was; a resync would rebuild every informer for
 		// nothing.
 		h.Log.Debug("MeshSync CR event did not change the watch-list; skipping informer resync")
+		return false
 	}
-	return changed
+	// Warn here, not in the parser, so replays do not repeat the warning.
+	for _, warning := range config.UnknownEventWarnings(newCfg) {
+		h.Log.Warnf("%s", warning)
+	}
+	return true
 }
 
 // applyWatchList makes newCfg the watch-list in effect. It rebuilds the
@@ -163,12 +170,40 @@ func (h *Handler) applyWatchList(newCfg *config.MeshsyncConfig) (changed bool, e
 		resources[config.GlobalResourceKey] = global
 	}
 
-	if err := h.Config.SetObject(config.ResourcesKey, resources); err != nil {
+	if err := h.persistWatchListLocked(resources, newCfg); err != nil {
 		return false, err
 	}
 	h.BlackList = newCfg.BlackList
 	h.watchList = newCfg
 	return true, nil
+}
+
+// persistWatchListLocked writes DiscoveryKey before ResourcesKey and restores
+// the previous effective discovery config (including any stored fallback when
+// h.watchList is nil) if writing ResourcesKey fails.
+func (h *Handler) persistWatchListLocked(resources map[string]config.PipelineConfigs, newCfg *config.MeshsyncConfig) error {
+	prevDiscovery := config.DiscoveryConfig{}
+	if prev := h.loadDiscoveryConfigLocked(); prev != nil {
+		prevDiscovery = *prev
+	}
+	discovery := discoveryConfigValue(newCfg)
+	if err := h.Config.SetObject(config.DiscoveryKey, discovery); err != nil {
+		return err
+	}
+	if err := h.Config.SetObject(config.ResourcesKey, resources); err != nil {
+		if rbErr := h.Config.SetObject(config.DiscoveryKey, prevDiscovery); rbErr != nil {
+			return errors.Join(err, fmt.Errorf("rollback %s: %w", config.DiscoveryKey, rbErr))
+		}
+		return err
+	}
+	return nil
+}
+
+func discoveryConfigValue(cfg *config.MeshsyncConfig) config.DiscoveryConfig {
+	if cfg == nil || cfg.Discovery == nil {
+		return config.DiscoveryConfig{}
+	}
+	return *cfg.Discovery
 }
 
 // rememberCRDLocked records a CRD pipeline name seen by the CRD watch. The

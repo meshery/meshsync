@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/meshery/meshkit/broker"
+	krmodel "github.com/meshery/schemas/models/v1beta3/kubernetes_resource"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -57,7 +58,9 @@ func TestNewKubernetesResource(t *testing.T) {
 }
 
 func TestNewKubernetesResourceNilMeta(t *testing.T) {
-	res := NewKubernetesDiscoveredResource(KubernetesResource{Kind: discoveredResourceTestKind}, discoveredResourceTestCluster)
+	res := NewKubernetesDiscoveredResource(KubernetesResource{
+		KubernetesResource: krmodel.KubernetesResource{Kind: discoveredResourceTestKind},
+	}, discoveredResourceTestCluster)
 
 	assert.Empty(t, res.Name)
 	assert.Empty(t, res.Labels)

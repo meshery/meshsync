@@ -1,11 +1,13 @@
 package meshsync
 
 import (
+	"errors"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -108,9 +110,10 @@ func TestConnectivityTestMultiServerSeedList(t *testing.T) {
 		t.Fatalf("SplitHostPort(%q): %v", healthyHostPort, err)
 	}
 
-	// 127.0.0.2 is not bound by healthySrv (which binds 127.0.0.1), so the first
-	// seed fails while the second succeeds.
-	seedList := "nats://127.0.0.2:4222, nats://" + healthyHostPort
+	// healthySrv binds 127.0.0.1 only, so the first seed, on the IPv6 loopback,
+	// fails at once while the second succeeds. Another 127.x address would hang
+	// on macOS, which configures only 127.0.0.1.
+	seedList := "nats://[::1]:" + healthyPort + ", nats://" + healthyHostPort
 	if err := connectivityTest(newLibTestLogger(t), ":"+healthyPort+"/connz", seedList, 2*time.Second); err != nil {
 		t.Fatalf("connectivityTest with one healthy seed in multi-server list failed: %v", err)
 	}
@@ -126,6 +129,51 @@ func TestConnectivityTestMultiServerSeedList(t *testing.T) {
 	}
 	if err := connectivityTest(newLibTestLogger(t), ":"+closedPort+"/connz", seedList, 0); err == nil {
 		t.Fatal("expected connectivityTest to fail when all seed endpoints are unreachable")
+	}
+}
+
+func testRecoveringBroker(t *testing.T, healthyAt int32, timeout time.Duration, wantHits int32) (string, error) {
+	t.Helper()
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if hits.Add(1) < healthyAt {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+
+	port := strconv.Itoa(server.Listener.Addr().(*net.TCPAddr).Port)
+	err := connectivityTest(nil, ":"+port+"/connz", "nats://127.0.0.1:4222", timeout)
+	if got := hits.Load(); got != wantHits {
+		t.Errorf("broker requests = %d, want %d", got, wantHits)
+	}
+	return server.URL + "/connz", err
+}
+
+func TestConnectivityTestDoesNotAcceptLateRecovery(t *testing.T) {
+	url, err := testRecoveringBroker(t, 2, 100*time.Millisecond, 1)
+	if err == nil || !strings.Contains(err.Error(), "did not succeed within 100ms: "+url) {
+		t.Fatalf("expected broker timeout, got %v", err)
+	}
+	if cause := errors.Unwrap(err); cause == nil || !strings.Contains(cause.Error(), "503") {
+		t.Errorf("expected wrapped HTTP 503, got %v", cause)
+	}
+}
+
+func TestConnectivityTestRecoveryWithinTimeout(t *testing.T) {
+	if _, err := testRecoveringBroker(t, 2, 3*time.Second, 2); err != nil {
+		t.Fatalf("expected successful retry, got %v", err)
+	}
+}
+
+func TestConnectivityTestZeroTimeout(t *testing.T) {
+	if _, err := testRecoveringBroker(t, 1, 0, 1); err != nil {
+		t.Fatalf("expected successful initial probe, got %v", err)
+	}
+	if _, err := testRecoveringBroker(t, 2, 0, 1); err == nil {
+		t.Fatal("expected initial probe failure")
 	}
 }
 
@@ -150,7 +198,7 @@ func TestProbeAnyBrokerPingURLUntilStopsAtDeadline(t *testing.T) {
 	defer client.CloseIdleConnections()
 
 	start := time.Now()
-	failedURL, err := probeAnyBrokerPingURLUntil(client, []string{slowSrv.URL, secondSrv.URL}, time.Now().Add(120*time.Millisecond))
+	failedURL, err := probeAnyBrokerPingURLUntil(client, []string{slowSrv.URL, secondSrv.URL}, time.Now().Add(120*time.Millisecond), "", nil)
 	elapsed := time.Since(start)
 	if err == nil {
 		t.Fatal("expected probeAnyBrokerPingURLUntil to fail when deadline expires on first slow seed")

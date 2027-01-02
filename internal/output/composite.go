@@ -13,6 +13,19 @@ type CompositeWriter struct {
 	writersPool []Writer
 }
 
+var _ ResettableWriter = (*CompositeWriter)(nil)
+
+func (w *CompositeWriter) Reset() {
+	if w == nil {
+		return
+	}
+	for _, writer := range w.writersPool {
+		if r, ok := writer.(ResettableWriter); ok && !isNil(r) {
+			r.Reset()
+		}
+	}
+}
+
 func NewCompositeWriter(writer ...Writer) *CompositeWriter {
 	filtered := make([]Writer, 0, len(writer))
 	for _, w := range writer {

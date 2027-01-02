@@ -26,6 +26,8 @@ type RegisterInformer struct {
 	clusterID        string
 	outputFiltration internalconfig.OutputFiltrationContainer
 	snapshot         *Snapshot // nil unless this is a one-shot run
+	stopChan         chan struct{}
+	urlRetries       serviceURLRetries
 }
 
 func newRegisterInformerStep(

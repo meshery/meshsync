@@ -320,11 +320,11 @@ func TestSameWatchList(t *testing.T) {
 				{Resource: testPodsPipeline, Events: []string{string(broker.Add)}},
 			},
 		}, true},
-		{"whitelist events still exact without trim", &MeshsyncConfig{
+		{"whitelist events whitespace ignored", &MeshsyncConfig{
 			WhiteList: []ResourceConfig{{Resource: testPodsPipeline, Events: []string{string(broker.Add)}}},
 		}, &MeshsyncConfig{
 			WhiteList: []ResourceConfig{{Resource: testPodsPipeline, Events: []string{" " + string(broker.Add) + " "}}},
-		}, false},
+		}, true},
 		{"blacklist differs", &MeshsyncConfig{BlackList: []string{testSecretsPipeline}}, &MeshsyncConfig{BlackList: []string{testPodsPipeline}}, false},
 		{"whitelist to blacklist", &MeshsyncConfig{WhiteList: pods}, &MeshsyncConfig{BlackList: []string{testSecretsPipeline}}, false},
 	}
