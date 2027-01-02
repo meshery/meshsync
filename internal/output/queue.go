@@ -417,6 +417,7 @@ func (w *QueuingWriter) storeAndAddLocked(
 		// Insert in ascending seq order because a parked Delete can finish
 		// waiting after a newer same-key Delete was already enqueued.
 		insertDeleteBySeq(st, ev)
+		w.supersedeBackedOffUpsertLocked(key, st, seq)
 	} else {
 		// Meshery ignores an Update for a resource it doesn't have, so an unsent Add stays an Add.
 		if st.latestUpsert != nil && st.latestUpsert.evtype == broker.Add {
@@ -435,6 +436,29 @@ func (w *QueuingWriter) storeAndAddLocked(
 	if st.retryAfter.IsZero() || !time.Now().Before(st.retryAfter) {
 		w.queue.Add(key)
 	}
+}
+
+// supersedeBackedOffUpsertLocked drops a superseded Add/Update that is
+// currently stalled in retryAfter backoff so an incoming Delete does not wait
+// up to the max backoff delay (or resurrect the object on recovery). Upserts
+// that are not backing off keep normal Add-then-Delete ordering.
+func (w *QueuingWriter) supersedeBackedOffUpsertLocked(key queuedKey, st *keyState, deleteSeq uint64) {
+	if st.retryAfter.IsZero() || !time.Now().Before(st.retryAfter) {
+		return
+	}
+	if st.latestUpsert == nil || st.latestUpsert.seq >= deleteSeq {
+		return
+	}
+	if len(st.pendingDeletes) == 0 || st.pendingDeletes[0].seq != deleteSeq {
+		return
+	}
+	if minWaitSeq, hasWait := w.minWaitingDeleteSeqLocked(key); hasWait && minWaitSeq < deleteSeq {
+		return
+	}
+	st.latestUpsert = nil
+	st.retryAfter = time.Time{}
+	w.queue.Forget(key)
+	w.queue.Add(key)
 }
 
 func (w *QueuingWriter) notifyStateChangedLocked() {
