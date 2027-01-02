@@ -89,9 +89,9 @@ const (
 
 // DiscoveryConfig controls tiered discovery and conditional Tier-3
 // infrastructure gating. Presence of a non-nil DiscoveryConfig on
-// MeshsyncConfig (parsed from the CR's tier-config key) gates Tier-3 behavior;
-// when nil, MeshSync falls through to the legacy whitelist/blacklist path
-// unchanged.
+// MeshsyncConfig (parsed from the CR's tierConfig field or tier-config key)
+// gates Tier-3 behavior; when nil, MeshSync falls through to the legacy
+// whitelist/blacklist path unchanged.
 type DiscoveryConfig struct {
 	Mode          DiscoveryMode `json:"mode,omitempty" yaml:"mode,omitempty"`
 	EnabledInfra  []string      `json:"enabledInfra,omitempty" yaml:"enabledInfra,omitempty"`
