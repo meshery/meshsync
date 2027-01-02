@@ -122,7 +122,7 @@ func readMeshsyncCR(readCtx, retryCtx context.Context, log logger.Handler, kubeC
 
 // servesMeshsyncCRD reports whether the MeshSync CRD may be installed. Without
 // permission, the API server answers Forbidden even when it is not. Only
-// NotFound — or a group discovery list that omits the MeshSync resource — means
+// NotFound - or a group discovery list that omits the MeshSync resource - means
 // it is not installed. After any other error (or an unreadable response) the CR
 // may exist, so startup keeps retrying instead of using the default watch-list.
 func servesMeshsyncCRD(ctx context.Context, kubeClient *mesherykube.Client) bool {
