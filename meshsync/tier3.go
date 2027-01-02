@@ -31,6 +31,7 @@ import (
 
 type tier3Pipeline struct {
 	stopCh   chan struct{}
+	doneCh   chan struct{}
 	stopOnce sync.Once
 	entries  config.PipelineConfigs
 }
@@ -630,6 +631,9 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 	if h.tier3Managers == nil {
 		h.tier3Managers = make(map[string]*tier3Pipeline)
 	}
+	if h.tier3Active == nil {
+		h.tier3Active = make(map[*tier3Pipeline]struct{})
+	}
 
 	for name, mgr := range h.tier3Managers {
 		if _, keep := desired[name]; !keep {
@@ -658,13 +662,22 @@ func (h *Handler) reconcileTier3Managers(desired map[string]infra.DetectedInfra,
 			h.logDebugf("Skipping Tier-3 pipeline for %q: no scoped pipeline configs for key %q", name, d.Tier3ResourceKey)
 			continue
 		}
-		mgr := &tier3Pipeline{stopCh: make(chan struct{}), entries: nextEntries}
+		mgr := &tier3Pipeline{
+			stopCh:  make(chan struct{}),
+			doneCh:  make(chan struct{}),
+			entries: nextEntries,
+		}
 		h.tier3Managers[name] = mgr
-		h.tier3Wg.Add(1)
-		go func(infraName string, cfgs map[string]config.PipelineConfigs, ch chan struct{}) {
-			defer h.tier3Wg.Done()
-			h.runTier3Pipeline(infraName, cfgs, ch)
-		}(name, scoped, mgr.stopCh)
+		h.tier3Active[mgr] = struct{}{}
+		go func(infraName string, cfgs map[string]config.PipelineConfigs, m *tier3Pipeline) {
+			defer func() {
+				h.tier3Mu.Lock()
+				delete(h.tier3Active, m)
+				h.tier3Mu.Unlock()
+				close(m.doneCh)
+			}()
+			h.runTier3Pipeline(infraName, cfgs, m.stopCh)
+		}(name, scoped, mgr)
 	}
 	h.tier3Mu.Unlock()
 }
@@ -783,8 +796,17 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 // waitForSnapshotTier3 waits for the Tier-3 pipelines of a one-shot run. They
 // share the snapshot's deadline, so this never outlasts it.
 func (h *Handler) waitForSnapshotTier3() {
-	if h.Snapshot != nil {
-		h.tier3Wg.Wait()
+	if h.Snapshot == nil {
+		return
+	}
+	h.tier3Mu.Lock()
+	active := make([]*tier3Pipeline, 0, len(h.tier3Active))
+	for mgr := range h.tier3Active {
+		active = append(active, mgr)
+	}
+	h.tier3Mu.Unlock()
+	for _, mgr := range active {
+		<-mgr.doneCh
 	}
 }
 
@@ -817,11 +839,14 @@ func (h *Handler) registerTier3Stores(name string, result *pipeline.Result, stop
 	h.sendInventories(stopCh, stores)
 }
 
-// ShutdownTier3Pipelines stops every running Tier-3 pipeline, clears the active
-// manager registry, and waits for all Tier-3 goroutines to exit. Delegated
-// infra history (tier3Delegated) is preserved across informer-factory restarts
-// so steady-state resyncs do not emit duplicate Add events. It is safe to call
-// multiple times.
+// ShutdownTier3Pipelines stops every currently active Tier-3 pipeline, clears
+// the manager registry and snapshot stores, and waits for those snapshotted
+// goroutines to exit. Delegated infra history (tier3Delegated) is preserved
+// across informer-factory restarts so steady-state resyncs do not emit
+// duplicate Add events. Shutdown is not terminal: later reconciliation (for
+// example after a resync or mode switch) may start new Tier-3 pipelines, and a
+// concurrent reconcileTier3Managers call may start one after the snapshot
+// without ShutdownTier3Pipelines waiting on it. Safe to call multiple times.
 func (h *Handler) ShutdownTier3Pipelines() {
 	h.tier3Mu.Lock()
 	for name, mgr := range h.tier3Managers {
@@ -829,8 +854,15 @@ func (h *Handler) ShutdownTier3Pipelines() {
 		mgr.stop()
 		delete(h.tier3Managers, name)
 	}
+	active := make([]*tier3Pipeline, 0, len(h.tier3Active))
+	for mgr := range h.tier3Active {
+		mgr.stop()
+		active = append(active, mgr)
+	}
 	h.clearTier3Stores()
 	h.tier3Mu.Unlock()
 
-	h.tier3Wg.Wait()
+	for _, mgr := range active {
+		<-mgr.doneCh
+	}
 }

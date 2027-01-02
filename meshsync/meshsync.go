@@ -96,12 +96,12 @@ type Handler struct {
 	tier3Mu                   sync.Mutex
 	initialTier3Adds          map[string]struct{} // nil after the first discovery pass
 	tier3Managers             map[string]*tier3Pipeline
+	tier3Active               map[*tier3Pipeline]struct{}
 	tier3Delegated            map[string]infra.DetectedInfra
 	tier3DelegatedDesired     map[string]infra.DetectedInfra
 	tier3DelegatedRetryCancel chan struct{}
 	tier3DelegatedPublishMu   sync.Mutex
 	tier3DelegatedRetryWg     sync.WaitGroup
-	tier3Wg                   sync.WaitGroup
 	// Optional test/extension hooks; nil uses defaults in tier3.go.
 	tier3Signatures         []infra.InfraSignature
 	tier3Starter            func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})
