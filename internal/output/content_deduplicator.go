@@ -25,6 +25,20 @@ type contentHashEntry struct {
 	elem *list.Element
 }
 
+// DedupStats is a read-only snapshot of ContentDeduplicatorWriter counters
+// and cache occupancy for exposition endpoints such as GET /metrics. It
+// contains numeric telemetry only - no UIDs, subjects, hashes, or payloads.
+// ForwardedTotal counts writes that succeeded on the underlying writer.
+type DedupStats struct {
+	ForwardedTotal  int64
+	SuppressedTotal int64
+	EvictionsTotal  int64
+	ResetsTotal     int64
+	HashErrorsTotal int64
+	CacheEntries    int
+	CacheMaxEntries int
+}
+
 // ContentDeduplicatorWriter is a streaming output wrapper that suppresses
 // byte-identical republishes of the SAME resource on the broker path.
 //
@@ -58,19 +72,6 @@ type contentHashEntry struct {
 // unchanged objects republish fresh on resync while steady-state duplicates
 // remain suppressed. Content deduplication remains opt-in
 // (see config.EnvBrokerContentDedup) and OFF by default.
-// DedupStats is a read-only snapshot of ContentDeduplicatorWriter counters
-// and cache occupancy for exposition endpoints such as GET /metrics. It
-// contains numeric telemetry only - no UIDs, subjects, hashes, or payloads.
-type DedupStats struct {
-	ForwardedTotal  int64
-	SuppressedTotal int64
-	EvictionsTotal  int64
-	ResetsTotal     int64
-	HashErrorsTotal int64
-	CacheEntries    int
-	CacheMaxEntries int
-}
-
 type ContentDeduplicatorWriter struct {
 	realWriter Writer
 	maxEntries int
@@ -254,8 +255,11 @@ func (w *ContentDeduplicatorWriter) Write(
 
 	// No UID: cannot be tracked reliably, so always forward (never dedup).
 	if uid == "" {
+		if err := w.realWriter.Write(obj, evtype, cfg); err != nil {
+			return err
+		}
 		w.forwarded.Add(1)
-		return w.realWriter.Write(obj, evtype, cfg)
+		return nil
 	}
 
 	key := contentDedupKey{uid: uid, publishTo: cfg.PublishTo}
@@ -290,8 +294,11 @@ func (w *ContentDeduplicatorWriter) writeAndEvict(
 	w.deleteLocked(key)
 	w.mu.Unlock()
 
+	if err := w.realWriter.Write(obj, evtype, cfg); err != nil {
+		return err
+	}
 	w.forwarded.Add(1)
-	return w.realWriter.Write(obj, evtype, cfg)
+	return nil
 }
 
 func (w *ContentDeduplicatorWriter) writeHashed(
@@ -309,12 +316,12 @@ func (w *ContentDeduplicatorWriter) writeHashed(
 		return nil
 	}
 
-	// Publish first, then record the hash only on success so a failed write can
-	// be retried cleanly.
-	w.forwarded.Add(1)
+	// Publish first, then record the hash and increment ForwardedTotal only on
+	// success so a failed write can be retried cleanly.
 	if err := w.realWriter.Write(obj, evtype, cfg); err != nil {
 		return err
 	}
+	w.forwarded.Add(1)
 
 	w.mu.Lock()
 	if w.epoch == startEpoch {

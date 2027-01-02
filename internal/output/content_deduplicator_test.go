@@ -5,6 +5,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshsync/internal/config"
@@ -470,6 +471,19 @@ func TestContentDeduplicatorStats(t *testing.T) {
 	afterReset := w.Stats()
 	assert.Equal(t, int64(1), afterReset.ResetsTotal)
 	assert.Equal(t, 0, afterReset.CacheEntries)
+
+	// Failed writes must not increment ForwardedTotal on any path.
+	failing := newContentDeduplicatorWriterWithLimit(failingDedupWriter{err: fmt.Errorf("broker down")}, 2)
+	assert.Error(t, failing.Write(resourceWithUID("u1", "1"), broker.Add, cfg))
+	assert.Error(t, failing.Write(model.KubernetesResource{Kind: testQueueKindPod}, broker.Add, cfg))
+	assert.Error(t, failing.Write(resourceWithUID("u1", "1"), broker.Delete, cfg))
+	assert.Equal(t, int64(0), failing.Stats().ForwardedTotal)
+}
+
+type failingDedupWriter struct{ err error }
+
+func (w failingDedupWriter) Write(model.KubernetesResource, broker.EventType, config.PipelineConfig) error {
+	return w.err
 }
 
 func TestContentDeduplicatorStats_ConcurrentRace(t *testing.T) {
@@ -477,14 +491,14 @@ func TestContentDeduplicatorStats_ConcurrentRace(t *testing.T) {
 	w := newContentDeduplicatorWriterWithLimit(mock, 4)
 	cfg := config.PipelineConfig{PublishTo: "subject"}
 
-	started := make(chan struct{})
+	firstRead := make(chan struct{})
+	var signalOnce sync.Once
 	done := make(chan struct{})
 	var reads atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		close(started)
 		for {
 			select {
 			case <-done:
@@ -492,21 +506,24 @@ func TestContentDeduplicatorStats_ConcurrentRace(t *testing.T) {
 			default:
 				_ = w.Stats()
 				reads.Add(1)
+				signalOnce.Do(func() { close(firstRead) })
 			}
 		}
 	}()
 
-	<-started
+	select {
+	case <-firstRead:
+	case <-time.After(time.Second):
+		close(done)
+		wg.Wait()
+		t.Fatal("timed out waiting for first Stats() read")
+	}
+
 	for i := range 20 {
 		uid := fmt.Sprintf("u%d", i%6)
 		assert.NoError(t, w.Write(resourceWithUID(uid, "1"), broker.Add, cfg))
 		if i%5 == 0 {
 			w.Reset()
-		}
-		if i == 0 {
-			for reads.Load() == 0 {
-				// wait for at least one concurrent Stats read
-			}
 		}
 	}
 	close(done)

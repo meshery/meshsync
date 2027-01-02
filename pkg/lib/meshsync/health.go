@@ -281,7 +281,7 @@ func (h *healthServer) formatPrometheusMetrics() string {
 }
 
 func writeDedupMetrics(b *strings.Builder, s DedupStats) {
-	writeCounter(b, "meshsync_dedup_forwarded_total", "Total number of writes forwarded by ContentDeduplicatorWriter.", s.ForwardedTotal)
+	writeCounter(b, "meshsync_dedup_forwarded_total", "Total number of writes successfully forwarded by ContentDeduplicatorWriter.", s.ForwardedTotal)
 	writeCounter(b, "meshsync_dedup_suppressed_total", "Total number of ADD/UPDATE writes suppressed as byte-identical by ContentDeduplicatorWriter.", s.SuppressedTotal)
 	writeCounter(b, "meshsync_dedup_evictions_total", "Total number of LRU entries evicted by ContentDeduplicatorWriter.", s.EvictionsTotal)
 	writeCounter(b, "meshsync_dedup_resets_total", "Total number of times ContentDeduplicatorWriter cleared its cache on Reset.", s.ResetsTotal)
