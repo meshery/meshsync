@@ -23,6 +23,9 @@ import (
 
 var widgetGVR = schema.GroupVersionResource{Group: testPipelineGroup, Version: "v1", Resource: "widgets"}
 
+// testWidgetListKind is the list kind the fake dynamic clients serve for widgetGVR.
+const testWidgetListKind = "WidgetList"
+
 func newTestLogger(t *testing.T) logger.Handler {
 	t.Helper()
 	// Quiet level: the step logs cache-sync status at Debug, which we do not want
@@ -57,7 +60,7 @@ func newSeededFactory(t *testing.T, objs ...*unstructured.Unstructured) (dynamic
 	}
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
 		runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{widgetGVR: "WidgetList"},
+		map[schema.GroupVersionResource]string{widgetGVR: testWidgetListKind},
 		runtimeObjs...,
 	)
 	factory := dynamicinformer.NewFilteredDynamicSharedInformerFactory(client, 0, metav1.NamespaceAll, nil)
@@ -101,7 +104,7 @@ func TestStartInformersExec_UnlistableResource(t *testing.T) {
 	gadgetGVR := widgetGVR.GroupVersion().WithResource("gadgets")
 	client := dynamicfake.NewSimpleDynamicClientWithCustomListKinds(
 		runtime.NewScheme(),
-		map[schema.GroupVersionResource]string{widgetGVR: "WidgetList", gadgetGVR: "GadgetList"},
+		map[schema.GroupVersionResource]string{widgetGVR: testWidgetListKind, gadgetGVR: "GadgetList"},
 		newWidget("w1"), newWidget("w2"),
 	)
 	forbidden := apierrors.NewForbidden(gadgetGVR.GroupResource(), "", errors.New("not allowed by the ClusterRole"))
