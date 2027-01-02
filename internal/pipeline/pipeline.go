@@ -18,9 +18,18 @@ type Option func(*options)
 
 type options struct {
 	snapshot         *Snapshot
+	eventStats       *EventStats
 	metadataInformer metadatainformer.SharedInformerFactory
 	kindResolver     KindResolver
 	retryWG          *sync.WaitGroup
+}
+
+// WithEventStats attaches a caller-owned informer event counter recorder that
+// persists across pipeline rebuilds on resync. A nil recorder is a no-op.
+func WithEventStats(stats *EventStats) Option {
+	return func(o *options) {
+		o.eventStats = stats
+	}
 }
 
 // WithSnapshot makes the pipeline report to snapshot and wait on its deadline,
@@ -123,6 +132,7 @@ func newRegisterStage(
 		step.metadataInformer = opts.metadataInformer
 		step.kindResolver = opts.kindResolver
 		step.snapshot = opts.snapshot
+		step.eventStats = opts.eventStats
 		step.stopChan = stopChan
 		step.urlRetries.wg = opts.retryWG
 		stage.AddStep(step)

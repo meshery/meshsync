@@ -57,12 +57,15 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 		AddFunc: func(obj interface{}) {
 			objCasted, ok := asSupportedObject(obj)
 			if !ok {
+				ri.eventStats.recordInvalidObject()
 				ri.logErrorf("RegisterInformer::AddFunc: unexpected or nil object type %T in add event; skipping", obj)
 				ri.snapshot.recordWriteFailure(ri.config.Name)
 				return
 			}
+			ri.eventStats.recordAdded()
 			err := ri.publishObject(objCasted, broker.Add, ri.config)
 			if err != nil {
+				ri.eventStats.recordPublishError()
 				ri.logError(err)
 			}
 			ri.logDebugf("Received ADD event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), ri.objectKind(objCasted))
@@ -70,6 +73,7 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 		UpdateFunc: func(oldObj, obj interface{}) {
 			objCasted, ok := asSupportedObject(obj)
 			if !ok {
+				ri.eventStats.recordInvalidObject()
 				ri.logErrorf("RegisterInformer::UpdateFunc: unexpected or nil new object type %T in update event; skipping", obj)
 				return
 			}
@@ -87,13 +91,16 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 			}
 
 			if !oldOK || oldObjCasted.GetResourceVersion() != newRV {
+				ri.eventStats.recordUpdated()
 				err := ri.publishObject(objCasted, broker.Update, ri.config)
 
 				if err != nil {
+					ri.eventStats.recordPublishError()
 					ri.logError(err)
 				}
 				ri.logDebugf("Received UPDATE event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), ri.objectKind(objCasted))
 			} else {
+				ri.eventStats.recordSuppressedUnchanged()
 				ri.logDebug(fmt.Sprintf(
 					"Skipping UPDATE event for: %s => [No changes detected]: resourceVersion %s",
 					objCasted.GetName(),
@@ -116,12 +123,15 @@ func (ri *RegisterInformer) GetEventHandlers() cache.ResourceEventHandlerFuncs {
 
 			objCasted, ok := asSupportedObject(obj)
 			if !ok {
+				ri.eventStats.recordInvalidObject()
 				ri.logErrorf("RegisterInformer::DeleteFunc: unexpected or nil object type %T in delete event; skipping", obj)
 				return
 			}
 
+			ri.eventStats.recordDeleted()
 			err := ri.publishObject(objCasted, broker.Delete, ri.config)
 			if err != nil {
+				ri.eventStats.recordPublishError()
 				ri.logError(err)
 			}
 			ri.logDebugf("Received DELETE event for: %s/%s of kind: %s", objCasted.GetName(), objCasted.GetNamespace(), ri.objectKind(objCasted))

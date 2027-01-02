@@ -17,6 +17,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/meshery/meshkit/logger"
 	"github.com/meshery/meshsync/internal/output"
+	"github.com/meshery/meshsync/internal/pipeline"
 	meshsyncpkg "github.com/meshery/meshsync/meshsync"
 	"github.com/sirupsen/logrus"
 	gormlogger "gorm.io/gorm/logger"
@@ -99,6 +100,10 @@ type InventorySummary = meshsyncpkg.InventorySummary
 // DedupStats re-exports output.DedupStats for callers of the library package.
 type DedupStats = output.DedupStats
 
+// EventStatsSnapshot re-exports pipeline.EventStatsSnapshot for callers of the
+// library package.
+type EventStatsSnapshot = pipeline.EventStatsSnapshot
+
 // healthServer exposes minimal liveness, readiness, discovery status,
 // inventory counts, and Prometheus metrics endpoints:
 //
@@ -118,11 +123,12 @@ type DedupStats = output.DedupStats
 type healthServer struct {
 	ready atomic.Bool
 	// check is optional; nil means "ready as soon as markReady is called".
-	check       atomic.Pointer[func() bool]
-	statusFn    atomic.Pointer[func() StatusSnapshot]
-	metricsFn   atomic.Pointer[func() (QueueMetricsSnapshot, bool)]
-	inventoryFn atomic.Pointer[func() InventorySummary]
-	dedupFn     atomic.Pointer[func() DedupStats]
+	check        atomic.Pointer[func() bool]
+	statusFn     atomic.Pointer[func() StatusSnapshot]
+	metricsFn    atomic.Pointer[func() (QueueMetricsSnapshot, bool)]
+	inventoryFn  atomic.Pointer[func() InventorySummary]
+	dedupFn      atomic.Pointer[func() DedupStats]
+	eventStatsFn atomic.Pointer[func() (EventStatsSnapshot, bool)]
 }
 
 func newHealthServer() *healthServer {
@@ -169,6 +175,18 @@ func (h *healthServer) setDedupProvider(fn func() DedupStats) {
 		h.dedupFn.Store(&fn)
 	} else {
 		h.dedupFn.Store(nil)
+	}
+}
+
+// setEventStatsProvider registers the callback used to emit
+// meshsync_informer_events_total on GET /metrics. Returning ok=false omits the
+// series instead of publishing misleading zeros before discovery initializes
+// a recorder. Passing nil clears any previously registered provider.
+func (h *healthServer) setEventStatsProvider(fn func() (EventStatsSnapshot, bool)) {
+	if fn != nil {
+		h.eventStatsFn.Store(&fn)
+	} else {
+		h.eventStatsFn.Store(nil)
 	}
 }
 
@@ -277,7 +295,24 @@ func (h *healthServer) formatPrometheusMetrics() string {
 	if fn := h.dedupFn.Load(); fn != nil {
 		writeDedupMetrics(&b, (*fn)())
 	}
+
+	if fn := h.eventStatsFn.Load(); fn != nil {
+		if snap, ok := (*fn)(); ok {
+			writeEventStatsMetrics(&b, snap)
+		}
+	}
 	return b.String()
+}
+
+func writeEventStatsMetrics(b *strings.Builder, s EventStatsSnapshot) {
+	fmt.Fprintf(b, "# HELP meshsync_informer_events_total Total number of Kubernetes informer boundary events observed by MeshSync.\n")
+	fmt.Fprintf(b, "# TYPE meshsync_informer_events_total counter\n")
+	fmt.Fprintf(b, "meshsync_informer_events_total{event=\"added\"} %d\n", s.Added)
+	fmt.Fprintf(b, "meshsync_informer_events_total{event=\"deleted\"} %d\n", s.Deleted)
+	fmt.Fprintf(b, "meshsync_informer_events_total{event=\"invalid_object\"} %d\n", s.InvalidObject)
+	fmt.Fprintf(b, "meshsync_informer_events_total{event=\"publish_errors\"} %d\n", s.PublishErrors)
+	fmt.Fprintf(b, "meshsync_informer_events_total{event=\"suppressed_unchanged_rv\"} %d\n", s.SuppressedUnchanged)
+	fmt.Fprintf(b, "meshsync_informer_events_total{event=\"updated\"} %d\n", s.Updated)
 }
 
 func writeDedupMetrics(b *strings.Builder, s DedupStats) {
