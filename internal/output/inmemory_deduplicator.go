@@ -9,11 +9,6 @@ import (
 	"github.com/meshery/meshsync/pkg/model"
 )
 
-var (
-	errNilDeduplicatorWriter = errors.New("in-memory deduplicator writer: nil writer")
-	errNilUnderlyingWriter   = errors.New("in-memory deduplicator writer: nil underlying writer")
-)
-
 // instead of direct write to output destination
 // InMemoryDeduplicatorWriter collects data in memory identifying entity by metadata.uid
 // and write to output only on program exit
@@ -45,7 +40,7 @@ func (w *InMemoryDeduplicatorWriter) Write(
 	config config.PipelineConfig,
 ) error {
 	if w == nil {
-		return errNilDeduplicatorWriter
+		return ErrNilOutputWriter()
 	}
 
 	uid := ""
@@ -76,10 +71,10 @@ func (w *InMemoryDeduplicatorWriter) Write(
 
 func (w *InMemoryDeduplicatorWriter) Flush() error {
 	if w == nil {
-		return errNilDeduplicatorWriter
+		return ErrNilOutputWriter()
 	}
 	if isNil(w.realWritter) {
-		return errNilUnderlyingWriter
+		return errors.New("in-memory deduplicator writer: nil underlying writer")
 	}
 
 	// Serialize concurrent Flush calls without holding w.mu across I/O so Write
