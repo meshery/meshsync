@@ -110,6 +110,35 @@ func (d *Discoverer) ScopeID(_ context.Context) (string, error) {
 	return d.handler.ClusterID(), nil
 }
 
+// StatusSnapshot returns the live, in-memory discovery status snapshot from
+// the underlying meshsync.Handler for the /statusz endpoint.
+func (d *Discoverer) StatusSnapshot() meshsync.StatusSnapshot {
+	if d == nil || d.handler == nil {
+		return meshsync.StatusSnapshot{}
+	}
+	return d.handler.StatusSnapshot()
+}
+
+// QueueMetricsSnapshot returns the live queue telemetry snapshot from the
+// underlying meshsync.Handler for the /metrics endpoint. The boolean is false
+// when queue metrics are unavailable (for example, a custom recorder without
+// Snapshot support).
+func (d *Discoverer) QueueMetricsSnapshot() (output.QueueMetricsSnapshot, bool) {
+	if d == nil || d.handler == nil {
+		return output.QueueMetricsSnapshot{DropsByReason: map[string]int64{}}, false
+	}
+	return d.handler.QueueMetricsSnapshot()
+}
+
+// InventorySummary returns the live, in-memory cached object counts per
+// resource from the underlying meshsync.Handler for /inventoryz and /metrics.
+func (d *Discoverer) InventorySummary() meshsync.InventorySummary {
+	if d == nil || d.handler == nil {
+		return meshsync.InventorySummary{Resources: map[string]int{}}
+	}
+	return d.handler.InventorySummary()
+}
+
 // Discover is not supported on its own: Kubernetes informers list every
 // resource before they start watching, so the initial inventory is emitted by
 // Watch as ADD events.

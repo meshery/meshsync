@@ -25,6 +25,7 @@ import (
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/internal/infra"
 	"github.com/meshery/meshsync/internal/pipeline"
+	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -99,22 +100,155 @@ func isBlacklisted(blackList []string, name string) bool {
 	})
 }
 
-// isTier3ManagedCRD reports whether name belongs to any infrastructure
-// signature's IndicatorCRDs while DiscoveryModeTiered is active. When true,
-// WatchCRDs and applyWatchList leave the CRD out of Tier-1 global pipelines so
-// Tier-3 gating (enabledInfra/disabledInfra) controls whether it is watched.
+// isTier3ManagedCRD reports whether name is left to Tier-3 while
+// DiscoveryModeTiered is active, so WatchCRDs and applyWatchList keep it out of
+// Tier-1 global pipelines. That is the case for a signature's IndicatorCRDs, and
+// for every other version of them while their infrastructure is not enabled: a
+// CRD is registered under the first version it lists, which can differ from the
+// version the signature names. Another version of an enabled infrastructure stays
+// in Tier-1, because Tier-3 only watches the version in the signature. Whitelist
+// entries that name a CRD do not pass through here.
 func (h *Handler) isTier3ManagedCRD(discoveryCfg *config.DiscoveryConfig, name string) bool {
 	if discoveryCfg == nil || discoveryCfg.Mode != config.DiscoveryModeTiered {
 		return false
 	}
 	for _, sig := range h.infraSignatures() {
+		enabled := discoveryCfg.IsInfraEnabled(strings.TrimSpace(sig.Name))
 		if slices.ContainsFunc(sig.IndicatorCRDs, func(crd string) bool {
-			return strings.TrimSpace(crd) == name
+			crd = strings.TrimSpace(crd)
+			return crd == name || (!enabled && sameResourceAnyVersion(crd, name))
 		}) {
 			return true
 		}
 	}
 	return false
+}
+
+// sameResourceAnyVersion reports whether two "resource.version.group" names
+// differ at most in their version.
+func sameResourceAnyVersion(a, b string) bool {
+	aParts, bParts := strings.SplitN(a, ".", 3), strings.SplitN(b, ".", 3)
+	return len(aParts) == 3 && len(bParts) == 3 &&
+		aParts[0] == bParts[0] && aParts[2] == bParts[2]
+}
+
+// matchingTier3Signatures returns every infrastructure signature whose
+// IndicatorCRDs include name when DiscoveryModeTiered is active.
+func (h *Handler) matchingTier3Signatures(discoveryCfg *config.DiscoveryConfig, name string) []infra.InfraSignature {
+	if discoveryCfg == nil || discoveryCfg.Mode != config.DiscoveryModeTiered {
+		return nil
+	}
+	var matched []infra.InfraSignature
+	for _, sig := range h.infraSignatures() {
+		if strings.TrimSpace(sig.Name) == "" {
+			continue
+		}
+		if slices.ContainsFunc(sig.IndicatorCRDs, func(crd string) bool {
+			return strings.TrimSpace(crd) == name
+		}) {
+			matched = append(matched, sig)
+		}
+	}
+	return matched
+}
+
+// shouldResyncForTier3CRD reports whether a CRD watch event for name needs an
+// informer resync so runInfraDetectionAndTier3 can reconcile Tier-3 pipelines
+// or delegated-infra state. Callers must not hold configMu so configMu and
+// tier3Mu are never nested.
+func (h *Handler) shouldResyncForTier3CRD(
+	eventType watch.EventType,
+	discoveryCfg *config.DiscoveryConfig,
+	name string,
+	wasKnown bool,
+	alreadyInTier1 bool,
+	blacklisted bool,
+) bool {
+	matched := h.matchingTier3Signatures(discoveryCfg, name)
+	if len(matched) == 0 {
+		return false
+	}
+
+	switch eventType {
+	case watch.Added:
+		if wasKnown || blacklisted {
+			return false
+		}
+		return h.shouldResyncAddedTier3CRD(discoveryCfg, matched, name, alreadyInTier1)
+	case watch.Deleted:
+		return h.shouldResyncDeletedTier3CRD(discoveryCfg, matched, name, wasKnown, blacklisted)
+	default:
+		return false
+	}
+}
+
+func (h *Handler) shouldResyncAddedTier3CRD(
+	discoveryCfg *config.DiscoveryConfig,
+	matched []infra.InfraSignature,
+	name string,
+	alreadyInTier1 bool,
+) bool {
+	h.tier3Mu.Lock()
+	defer h.tier3Mu.Unlock()
+	for _, sig := range matched {
+		sigName := strings.TrimSpace(sig.Name)
+		if !discoveryCfg.IsInfraEnabled(sigName) {
+			continue
+		}
+		if !h.tier3CoversCRDLocked(sig, sigName, name, alreadyInTier1) {
+			if h.initialTier3Adds != nil {
+				h.initialTier3Adds[name] = struct{}{}
+				return false
+			}
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) tier3CoversCRDLocked(sig infra.InfraSignature, sigName, name string, alreadyInTier1 bool) bool {
+	if sig.DelegateToAdapter {
+		d, ok := h.tier3Delegated[sigName]
+		return ok && slices.Contains(d.MatchedCRDs, name)
+	}
+	if alreadyInTier1 {
+		return true
+	}
+	mgr, ok := h.tier3Managers[sigName]
+	return ok && mgr.entries.Contains(name)
+}
+
+func (h *Handler) shouldResyncDeletedTier3CRD(
+	discoveryCfg *config.DiscoveryConfig,
+	matched []infra.InfraSignature,
+	name string,
+	wasKnown bool,
+	blacklisted bool,
+) bool {
+	h.tier3Mu.Lock()
+	defer h.tier3Mu.Unlock()
+	delete(h.initialTier3Adds, name)
+	for _, sig := range matched {
+		sigName := strings.TrimSpace(sig.Name)
+		// Always reconcile if the infra is still active (even if disabled or
+		// blacklisted after activation) so it tears down cleanly.
+		if h.isTier3InfraActiveLocked(sig, sigName) {
+			return true
+		}
+		if !blacklisted && wasKnown && discoveryCfg.IsInfraEnabled(sigName) {
+			return true
+		}
+	}
+	return false
+}
+
+func (h *Handler) isTier3InfraActiveLocked(sig infra.InfraSignature, sigName string) bool {
+	if sig.DelegateToAdapter {
+		_, active := h.tier3Delegated[sigName]
+		return active
+	}
+	_, active := h.tier3Managers[sigName]
+	return active
 }
 
 func (h *Handler) infraSignatures() []infra.InfraSignature {
@@ -130,6 +264,18 @@ func (h *Handler) infraSignatures() []infra.InfraSignature {
 // disappeared or was disabled. When discoveryCfg is nil or not in tiered mode,
 // it tears down any active Tier-3 pipelines and acts as a no-op otherwise.
 func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig, stores map[string]cache.Store) {
+	h.runInfraDetectionAndTier3WithStop(nil, discoveryCfg, stores)
+}
+
+func (h *Handler) runInfraDetectionAndTier3WithStop(
+	pipelineCh <-chan struct{},
+	discoveryCfg *config.DiscoveryConfig,
+	stores map[string]cache.Store,
+) {
+	if stopChannelClosed(pipelineCh) {
+		h.finishInitialTier3Adds(pipelineCh, nil)
+		return
+	}
 	if discoveryCfg == nil || discoveryCfg.Mode != config.DiscoveryModeTiered {
 		h.reconcileDelegatedInfra(nil)
 		h.ShutdownTier3Pipelines()
@@ -137,8 +283,41 @@ func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig
 	}
 
 	detected := infra.Detect(stores, h.infraSignatures())
-	desired := make(map[string]infra.DetectedInfra, len(detected))
-	delegated := make(map[string]infra.DetectedInfra)
+	desired, delegated := classifyDetectedInfra(discoveryCfg, detected)
+
+	if stopChannelClosed(pipelineCh) {
+		h.finishInitialTier3Adds(pipelineCh, nil)
+		return
+	}
+	h.reconcileDelegatedInfra(delegated)
+
+	pipelineConfigs, err := h.loadPipelineConfigs()
+	if err != nil {
+		h.failDiscovery(err)
+		return
+	}
+	if stopChannelClosed(pipelineCh) {
+		h.finishInitialTier3Adds(pipelineCh, nil)
+		return
+	}
+
+	h.reconcileTier3Managers(desired, pipelineConfigs)
+	if stopChannelClosed(pipelineCh) {
+		// Re-check after reconciling so managers started while pipelineCh
+		// closed are stopped before waitForSnapshotTier3 waits on tier3Wg (and
+		// for direct callers). Continuous Run's defer and restartDiscovery also
+		// call ShutdownTier3Pipelines after discoveryWg.Wait().
+		h.ShutdownTier3Pipelines()
+	}
+	h.finishInitialTier3Adds(pipelineCh, detected)
+}
+
+func classifyDetectedInfra(
+	discoveryCfg *config.DiscoveryConfig,
+	detected []infra.DetectedInfra,
+) (desired, delegated map[string]infra.DetectedInfra) {
+	desired = make(map[string]infra.DetectedInfra, len(detected))
+	delegated = make(map[string]infra.DetectedInfra)
 	for _, d := range detected {
 		if !discoveryCfg.IsInfraEnabled(d.Name) {
 			continue
@@ -149,16 +328,34 @@ func (h *Handler) runInfraDetectionAndTier3(discoveryCfg *config.DiscoveryConfig
 		}
 		desired[d.Name] = d
 	}
+	return desired, delegated
+}
 
-	h.reconcileDelegatedInfra(delegated)
+// The CRD watch and initial discovery run concurrently. An ADDED event
+// already in the first snapshot needs no restart. An installation that
+// raced the snapshot still needs a resync, even though knownCRDs now
+// suppresses replays of that event. When pipelineCh is already closed
+// (restart or shutdown), pending adds are cleared without queueing an extra
+// resync because discovery is already stopping or starting a fresh pass.
+func (h *Handler) finishInitialTier3Adds(pipelineCh <-chan struct{}, detected []infra.DetectedInfra) {
+	stopped := stopChannelClosed(pipelineCh)
+	h.tier3Mu.Lock()
+	pending := h.initialTier3Adds
+	h.initialTier3Adds = nil
+	h.tier3Mu.Unlock()
 
-	pipelineConfigs, err := h.loadPipelineConfigs()
-	if err != nil {
-		h.failDiscovery(err)
+	if stopped || len(pending) == 0 {
 		return
 	}
-
-	h.reconcileTier3Managers(desired, pipelineConfigs)
+	for _, d := range detected {
+		for _, name := range d.MatchedCRDs {
+			delete(pending, name)
+		}
+	}
+	if len(pending) > 0 {
+		_, resync := h.getSystemChannels()
+		resync.ReSyncInformerWithStop(h.stopSignal())
+	}
 }
 
 type delegatedBrokerEvent struct {

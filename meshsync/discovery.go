@@ -54,8 +54,14 @@ func (h *Handler) prepareRunEmit() discovery.EmitFunc {
 	h.lifecycleMu.Unlock()
 
 	var nextQueue *output.QueuingWriter
+	var deactivateDepth func()
 	nextEmit := baseEmit
 	if baseEmit != nil && !disableQueue {
+		if queueCfg.Metrics == nil {
+			base := h.ensureQueueMetrics()
+			base.SetDepth(0)
+			queueCfg.Metrics, deactivateDepth = base.ScopedQueueMetrics()
+		}
 		nextQueue = output.NewQueuingWriter(
 			&emitFuncWriter{emit: baseEmit, clusterID: clusterID},
 			h.Log,
@@ -66,10 +72,15 @@ func (h *Handler) prepareRunEmit() discovery.EmitFunc {
 
 	h.lifecycleMu.Lock()
 	prev := h.currentQueue
+	prevDeactivate := h.currentQueueDeactivate
 	h.currentQueue = nextQueue
+	h.currentQueueDeactivate = deactivateDepth
 	h.currentEmit = nextEmit
 	h.lifecycleMu.Unlock()
 
+	if prevDeactivate != nil {
+		prevDeactivate()
+	}
 	if prev != nil {
 		prev.Shutdown(true)
 	}
@@ -111,13 +122,9 @@ func (h *Handler) loadPipelineConfigs() (map[string]config.PipelineConfigs, erro
 	return pipelineConfigs, nil
 }
 
-func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
-	pipelineConfigs, err := h.loadPipelineConfigs()
-	if err != nil {
-		h.failDiscovery(err)
-		return
-	}
-
+// runPipeline runs the discovery pipeline with the current informer factories.
+// It returns false if there are none, so that no pipeline was started.
+func (h *Handler) runPipeline(pipelineConfigs map[string]config.PipelineConfigs, pipelineCh chan struct{}) (*pipeline.Result, bool) {
 	h.lifecycleMu.Lock()
 	inf := h.informer
 	metaInf := h.metadataInformer
@@ -125,7 +132,7 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	h.lifecycleMu.Unlock()
 	if inf == nil && metaInf == nil {
 		h.logWarnf("startDiscovery: informer is nil, skipping discovery pipeline creation")
-		return
+		return nil, false
 	}
 
 	emit := h.prepareRunEmit()
@@ -143,7 +150,20 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 		pipeline.WithMetadataInformer(metaInf),
 		pipeline.WithKindResolver(kindResolver),
 	)
-	result := pl.Run()
+	return pl.Run(), true
+}
+
+func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
+	pipelineConfigs, err := h.loadPipelineConfigs()
+	if err != nil {
+		h.failDiscovery(err)
+		return
+	}
+
+	result, started := h.runPipeline(pipelineConfigs, pipelineCh)
+	if !started {
+		return
+	}
 	if result == nil {
 		h.drainCurrentQueue()
 		h.failDiscovery(ErrNewPipeline(ErrNilPipelineResult()))
@@ -152,6 +172,10 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	if result.Error != nil {
 		h.drainCurrentQueue()
 		h.failDiscovery(ErrNewPipeline(result.Error))
+		return
+	}
+
+	if stopChannelClosed(pipelineCh) {
 		return
 	}
 
@@ -174,9 +198,10 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	}
 
 	h.setStores(data)
+	h.setLastDiscoveryError("")
 	h.sendInventories(pipelineCh, data)
 	if discoveryCfg := h.loadDiscoveryConfig(); discoveryCfg != nil {
-		h.runInfraDetectionAndTier3(discoveryCfg, data)
+		h.runInfraDetectionAndTier3WithStop(pipelineCh, discoveryCfg, data)
 		h.waitForSnapshotTier3()
 		return
 	}
@@ -187,6 +212,7 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 // failDiscovery logs an error that ended a discovery run and reports it to the
 // one-shot run, if there is one.
 func (h *Handler) failDiscovery(err error) {
+	h.setLastDiscoveryError(discoveryErrPipelineFailed)
 	h.logError(err)
 	h.Snapshot.Fail(err)
 }

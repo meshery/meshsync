@@ -50,7 +50,7 @@ func newMixedDynamicTestFactory() dynamicinformer.DynamicSharedInformerFactory {
 	svc := &unstructured.Unstructured{
 		Object: map[string]interface{}{
 			k8sKeyAPIVersion: "v1",
-			k8sKeyKind:       "Service",
+			k8sKeyKind:       testKindService,
 			k8sKeyMetadata: map[string]interface{}{
 				k8sKeyName:             "api",
 				testKeyNamespace:       testDefaultNamespace,

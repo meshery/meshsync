@@ -5,6 +5,7 @@ import (
 
 	"github.com/meshery/meshkit/broker"
 	internalconfig "github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/output"
 	"github.com/meshery/meshsync/pkg/model"
 	"golang.org/x/exp/slices"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -147,6 +148,14 @@ func (ri *RegisterInformer) publishObject(obj metav1.Object, evtype broker.Event
 		return nil
 	}
 
+	// full is nil for a metadata-only object, which the service URL checks below
+	// ignore. Services are always watched in full.
+	full, _ := obj.(*unstructured.Unstructured)
+	// Any newer event replaces the running check, also one that is not sent.
+	if model.IsCoreService(full) {
+		ri.urlRetries.stop(serviceKey(full))
+	}
+
 	// if the event is not supported skip
 	if !slices.Contains(ri.config.Events, string(evtype)) {
 		return nil
@@ -164,13 +173,23 @@ func (ri *RegisterInformer) publishObject(obj metav1.Object, evtype broker.Event
 		return nil
 	}
 
-	if err := ri.snapshot.write(config.Name, func() error {
+	err := ri.snapshot.write(config.Name, func() error {
 		return ri.emit(model.NewKubernetesDiscoveredResource(k8sResource, ri.clusterID), evtype, config)
-	}); err != nil {
+	})
+	// The queue already counts and logs the events it drops.
+	dropped := output.IsQueueFull(err)
+	if err != nil && !dropped {
 		ri.logError(ErrWriteOutput(config.Name, err))
 		return err
 	}
 
+	if evtype != broker.Delete {
+		var sent []string
+		if !dropped {
+			sent = model.ServiceURLs(k8sResource)
+		}
+		ri.retryServiceURLs(full, sent)
+	}
 	return nil
 }
 

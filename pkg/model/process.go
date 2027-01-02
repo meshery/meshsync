@@ -16,6 +16,8 @@ import (
 	"github.com/meshery/meshkit/broker"
 	"github.com/meshery/meshkit/utils/kubernetes"
 	v1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 // defaultServiceProbeTimeout bounds external LoadBalancer reachability checks
@@ -72,6 +74,39 @@ func (s *K8SService) extractServiceURLs(ctx context.Context, svc *v1.Service) []
 		duplicate := seen[u]
 		seen[u] = true
 		return duplicate
+	})
+}
+
+// IsCoreService reports whether obj is a core v1 Service.
+func IsCoreService(obj *unstructured.Unstructured) bool {
+	return obj != nil && obj.GetKind() == "Service" && obj.GetAPIVersion() == "v1"
+}
+
+// ServiceURLs returns the URLs ParseList set on a Service.
+func ServiceURLs(resource KubernetesResource) []string {
+	capabilities, _ := resource.ComponentMetadata["capabilities"].(map[string]interface{})
+	urls, _ := capabilities["urls"].([]string)
+	return urls
+}
+
+// ExternalURLsMissing reports whether urls leaves out an external URL of a
+// LoadBalancer Service, because its address did not answer.
+func ExternalURLsMissing(obj *unstructured.Unstructured, urls []string) bool {
+	if !IsCoreService(obj) {
+		return false
+	}
+	svc := &v1.Service{}
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, svc); err != nil {
+		return false
+	}
+	host, ok := loadBalancerHost(svc)
+	if !ok {
+		return false
+	}
+	s := &K8SService{}
+	return slices.ContainsFunc(tcpServicePorts(svc.Spec.Ports), func(port v1.ServicePort) bool {
+		external, err := s.validateURL(host, port)
+		return err == nil && !slices.Contains(urls, external)
 	})
 }
 

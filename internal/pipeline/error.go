@@ -18,9 +18,9 @@ const (
 	ErrEmptyPipelineCode              = "meshsync-1037"
 	ErrIncompleteSnapshotCode         = "meshsync-1044"
 	ErrReachAPIServerCode             = "meshsync-1045"
-	ErrNilMetadataInformerFactoryCode = "1047"
-	ErrResolveResourceKindCode        = "1048"
-	ErrSetMetadataTransformCode       = "1049"
+	ErrNilMetadataInformerFactoryCode = "replace_me_nil_metadata_informer_factory"
+	ErrResolveResourceKindCode        = "replace_me_resolve_resource_kind"
+	ErrSetMetadataTransformCode       = "replace_me_set_metadata_transform"
 )
 
 func ErrDynamicClient(name string, err error) error {

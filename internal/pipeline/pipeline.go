@@ -65,8 +65,8 @@ func New(
 	// on each resync, so stages/steps never retain shut-down informer factories
 	// or closed stop channels across runs, and Run executes entirely per-instance
 	// without shared global state.
-	gdstage := newRegisterStage(internalconfig.GlobalResourceKey, log, informer, plConfigs[internalconfig.GlobalResourceKey], emit, clusterID, outputFiltration, o)
-	ldstage := newRegisterStage(internalconfig.LocalResourceKey, log, informer, plConfigs[internalconfig.LocalResourceKey], emit, clusterID, outputFiltration, o)
+	gdstage := newRegisterStage(internalconfig.GlobalResourceKey, log, informer, plConfigs[internalconfig.GlobalResourceKey], emit, clusterID, outputFiltration, o, stopChan)
+	ldstage := newRegisterStage(internalconfig.LocalResourceKey, log, informer, plConfigs[internalconfig.LocalResourceKey], emit, clusterID, outputFiltration, o, stopChan)
 
 	strtInfmrs := &Stage{
 		Name:  "StartInformers",
@@ -98,6 +98,7 @@ func newRegisterStage(
 	clusterID string,
 	outputFiltration internalconfig.OutputFiltrationContainer,
 	opts options,
+	stopChan chan struct{},
 ) *Stage {
 	stage := &Stage{
 		Name:  stageName,
@@ -111,6 +112,7 @@ func newRegisterStage(
 		step.metadataInformer = opts.metadataInformer
 		step.kindResolver = opts.kindResolver
 		step.snapshot = opts.snapshot
+		step.stopChan = stopChan
 		stage.AddStep(step)
 	}
 	return stage
