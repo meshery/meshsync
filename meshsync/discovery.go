@@ -153,6 +153,10 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 		return
 	}
 
+	if stopChannelClosed(pipelineCh) {
+		return
+	}
+
 	if result.Data == nil {
 		// No informer was registered: the watch-list (or the output resource
 		// filter) selects nothing. Replace the previous snapshot so stores of
@@ -175,7 +179,7 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	h.setLastDiscoveryError("")
 	h.sendInventories(pipelineCh, data)
 	if discoveryCfg := h.loadDiscoveryConfig(); discoveryCfg != nil {
-		h.runInfraDetectionAndTier3(discoveryCfg, data)
+		h.runInfraDetectionAndTier3WithStop(pipelineCh, discoveryCfg, data)
 		h.waitForSnapshotTier3()
 		return
 	}
