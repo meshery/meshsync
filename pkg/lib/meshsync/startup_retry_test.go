@@ -210,6 +210,66 @@ func TestRunRetriesStartupReads(t *testing.T) {
 	}
 }
 
+// crWithWatchList returns a MeshSync CR with the given watch-list data, as JSON.
+func crWithWatchList(data string) string {
+	return `{"apiVersion":"meshery.io/v1alpha1","kind":"MeshSync","metadata":{"name":"meshery-meshsync","namespace":"meshery"},"spec":{"watch-list":{"data":` + data + `}}}`
+}
+
+// kubeAPIWithFirstCR answers the first reads CR requests with firstCR, and the
+// later ones with podsOnlyCR.
+func kubeAPIWithFirstCR(t *testing.T, firstCR string, reads int32) []byte {
+	t.Helper()
+	var hits atomic.Int32
+	return serveKubeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		body, ok := startupObjects[r.URL.Path]
+		if r.URL.Path == crPath && hits.Add(1) <= reads {
+			body = firstCR
+		}
+		if ok {
+			_, _ = w.Write([]byte(body))
+			return
+		}
+		serveOneObject(w, r)
+	})
+}
+
+func TestRunWaitsForAValidWatchList(t *testing.T) {
+	podsOnly := map[string]string{podKind: testClusterID}
+	everything := map[string]string{podKind: testClusterID, secretKind: testClusterID}
+
+	tests := []struct {
+		name      string
+		watchList string
+		want      map[string]string
+	}{
+		{"broken JSON", `{"whitelist":"[{\"Resource\":\"pods.v1.\"}"}`, podsOnly},
+		{"both lists set", `{"whitelist":"[{\"Resource\":\"pods.v1.\"}]","blacklist":"[\"secrets.v1.\"]"}`, podsOnly},
+		// The Helm chart accepts [], so it must not block startup.
+		{"empty list", `{"whitelist":"[]"}`, everything},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, runForResources(t, kubeAPIWithFirstCR(t, crWithWatchList(tt.watchList), 2)))
+		})
+	}
+}
+
+// TestRunReturnsTheWatchListError checks that a run with a time limit ends with
+// the parse error and sends nothing.
+func TestRunReturnsTheWatchListError(t *testing.T) {
+	inner := channel.NewChannelBrokerHandler()
+	t.Cleanup(inner.CloseConnection)
+	br := &sentResources{Handler: inner, sent: map[string]string{}}
+	kubeConfig := kubeAPIWithFirstCR(t, crWithWatchList(`{"whitelist":"[{"}`), math.MaxInt32)
+
+	err := Run(newLibTestLogger(t),
+		WithOutputMode(config.OutputModeBroker), WithBrokerHandler(br),
+		WithKubeConfig(kubeConfig), WithStopAfterDuration(time.Second))
+	require.ErrorContains(t, err, "unexpected end of JSON input")
+	assert.Empty(t, br.snapshot())
+}
+
 func TestRunStopsWhileRetrying(t *testing.T) {
 	var reads atomic.Int32
 	kubeConfig := serveKubeAPI(t, func(w http.ResponseWriter, _ *http.Request) {

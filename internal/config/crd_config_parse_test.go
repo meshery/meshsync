@@ -336,3 +336,28 @@ func TestSameWatchList(t *testing.T) {
 		})
 	}
 }
+
+func TestHasEmptyWatchList(t *testing.T) {
+	tests := []struct {
+		name string
+		cr   *unstructured.Unstructured
+		want bool
+	}{
+		{"empty list", meshsyncCR(`[]`, ""), true},
+		{"valid list", meshsyncCR(`[{"Resource":"pods.v1."}]`, ""), false},
+		{"broken JSON", meshsyncCR(`[`, ""), false},
+		{"empty list and broken JSON", meshsyncCR(`[]`, `[`), false},
+		{"both lists set", meshsyncCR(`[{"Resource":"pods.v1."}]`, `["secrets.v1."]`), false},
+		{"empty whitelist and valid blacklist", meshsyncCR(`[]`, `["secrets.v1."]`), false},
+		{"valid whitelist and empty blacklist", meshsyncCR(`[{"Resource":"pods.v1."}]`, `[]`), false},
+		{"both lists empty", meshsyncCR(`[]`, `[]`), true},
+		{"broken JSON and empty blacklist", meshsyncCR(`[`, `[]`), false},
+		{"invalid spec", &unstructured.Unstructured{Object: map[string]interface{}{testSpecKey: "invalid"}}, false},
+		{"nil", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, HasEmptyWatchList(tt.cr))
+		})
+	}
+}

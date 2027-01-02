@@ -103,6 +103,22 @@ func extractWatchListConfigMap(crd *unstructured.Unstructured) (corev1.ConfigMap
 	return configMap, false, nil
 }
 
+// HasEmptyWatchList reports whether the watch-list of crd is valid JSON but has
+// no entries, such as "[]".
+func HasEmptyWatchList(crd *unstructured.Unstructured) bool {
+	if crd == nil {
+		return false
+	}
+	configMap, _, err := extractWatchListConfigMap(crd)
+	if err != nil {
+		return false
+	}
+	var cfg MeshsyncConfig
+	return populateList(configMap.Data, "blacklist", &cfg.BlackList) == nil &&
+		populateList(configMap.Data, "whitelist", &cfg.WhiteList) == nil &&
+		len(cfg.BlackList) == 0 && len(cfg.WhiteList) == 0
+}
+
 func isEmptyWatchListData(data map[string]string) bool {
 	return strings.TrimSpace(data["whitelist"]) == "" && strings.TrimSpace(data["blacklist"]) == ""
 }
