@@ -39,12 +39,13 @@ var (
 	ErrNilPipelineResultCode = "1031"
 	ErrWatchCRDsCode         = "1040"
 	ErrNilEmitFuncCode       = "1041"
-	ErrListCRDsCode          = "meshsync-1048"
 
 	ErrInvalidRequest = errors.New(ErrInvalidRequestCode, errors.Alert, []string{"Request is invalid"}, []string{}, []string{"Stale request on the broker"}, []string{"Make sure the request format is correctly configured"})
 )
 
 const ErrUnexpectedSPDYUpgraderTypeCode = "meshsync-1046"
+
+const ErrListCRDsCode = "replace_me_list_crds"
 
 func ErrGetObject(err error) error {
 	return errors.New(ErrGetObjectCode, errors.Alert, []string{"Error getting config object"}, errutil.AppendError([]string{}, err), []string{"Config does not exist"}, []string{"Check that the application config is configured correctly, or restart the server"})

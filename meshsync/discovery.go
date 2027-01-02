@@ -122,6 +122,38 @@ func (h *Handler) loadPipelineConfigs() (map[string]config.PipelineConfigs, erro
 	return pipelineConfigs, nil
 }
 
+// runPipeline runs the discovery pipeline with the current informer factories.
+// It returns false if there are none, so that no pipeline was started.
+func (h *Handler) runPipeline(pipelineConfigs map[string]config.PipelineConfigs, pipelineCh chan struct{}) (*pipeline.Result, bool) {
+	h.lifecycleMu.Lock()
+	inf := h.informer
+	metaInf := h.metadataInformer
+	kindResolver := h.kindResolver
+	h.lifecycleMu.Unlock()
+	if inf == nil && metaInf == nil {
+		h.logWarnf("startDiscovery: informer is nil, skipping discovery pipeline creation")
+		return nil, false
+	}
+
+	emit := h.prepareRunEmit()
+	h.logDebugf("Pipeline started")
+	pipelineConfigs = h.Snapshot.Admit(pipelineConfigs, h.outputFiltration.ResourceSet)
+	pl := pipeline.New(
+		h.Log,
+		inf,
+		emit,
+		pipelineConfigs,
+		pipelineCh,
+		h.clusterID,
+		h.outputFiltration,
+		pipeline.WithSnapshot(h.Snapshot),
+		pipeline.WithMetadataInformer(metaInf),
+		pipeline.WithKindResolver(kindResolver),
+		pipeline.WithServiceURLRetryWaitGroup(&h.urlRetryWg),
+	)
+	return pl.Run(), true
+}
+
 func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	pipelineConfigs, err := h.loadPipelineConfigs()
 	if err != nil {
@@ -129,19 +161,10 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 		return
 	}
 
-	h.lifecycleMu.Lock()
-	inf := h.informer
-	h.lifecycleMu.Unlock()
-	if inf == nil {
-		h.logWarnf("startDiscovery: informer is nil, skipping discovery pipeline creation")
+	result, started := h.runPipeline(pipelineConfigs, pipelineCh)
+	if !started {
 		return
 	}
-
-	emit := h.prepareRunEmit()
-	h.logDebugf("Pipeline started")
-	pipelineConfigs = h.Snapshot.Admit(pipelineConfigs, h.outputFiltration.ResourceSet)
-	pl := pipeline.New(h.Log, inf, emit, pipelineConfigs, pipelineCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot))
-	result := pl.Run()
 	if result == nil {
 		h.drainCurrentQueue()
 		h.failDiscovery(ErrNewPipeline(ErrNilPipelineResult()))

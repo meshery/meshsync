@@ -19,6 +19,8 @@ import (
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/dynamic/dynamicinformer"
+	"k8s.io/client-go/metadata"
+	"k8s.io/client-go/metadata/metadatainformer"
 	"k8s.io/client-go/tools/cache"
 )
 
@@ -29,9 +31,11 @@ type Handler struct {
 	Log    logger.Handler
 	Broker broker.Handler
 
-	clusterID  string
-	informer   dynamicinformer.DynamicSharedInformerFactory
-	kubeClient *mesherykube.Client
+	clusterID        string
+	informer         dynamicinformer.DynamicSharedInformerFactory
+	metadataInformer metadatainformer.SharedInformerFactory
+	kindResolver     pipeline.KindResolver
+	kubeClient       *mesherykube.Client
 	// channelPool holds the fixed system channels (Stop/OS/ReSync) and is
 	// read-only after construction. Dynamic exec/log-stream sessions live in
 	// sessions (guarded by sessionsMu), not here, so the two never race.
@@ -83,6 +87,7 @@ type Handler struct {
 	currentQueueDeactivate func()
 	currentEmit            discovery.EmitFunc
 	discoveryWg            sync.WaitGroup
+	urlRetryWg             sync.WaitGroup
 	stopped                bool
 	statusMu               sync.Mutex
 	lastResyncAt           time.Time
@@ -102,6 +107,7 @@ type Handler struct {
 	tier3DelegatedPublishMu   sync.Mutex
 	tier3DelegatedRetryWg     sync.WaitGroup
 	tier3Wg                   sync.WaitGroup
+	tier3URLRetryWg           sync.WaitGroup
 	// Optional test/extension hooks; nil uses defaults in tier3.go.
 	tier3Signatures         []infra.InfraSignature
 	tier3Starter            func(name string, pipelineConfigs map[string]internalconfig.PipelineConfigs, stopCh chan struct{})
@@ -167,8 +173,14 @@ func NewWithClusterID(
 	}
 
 	var dynamicKubeClient dynamic.Interface
+	var metadataInformer metadatainformer.SharedInformerFactory
+	kindResolver := pipeline.DefaultKindResolver()
 	if kubeClient != nil {
 		dynamicKubeClient = kubeClient.DynamicKubeClient
+		metadataInformer = startupMetadataInformer(config, kubeClient, log, listOptionsFunc)
+		if kubeClient.KubeClient != nil {
+			kindResolver = pipeline.NewDiscoveryKindResolver(kubeClient.KubeClient.Discovery().RESTClient())
+		}
 	}
 	informer := GetDynamicInformer(config, dynamicKubeClient, listOptionsFunc)
 
@@ -184,6 +196,8 @@ func NewWithClusterID(
 		emit:             discovery.WriterEmitFunc(ow),
 		outputReset:      outputReset,
 		informer:         informer,
+		metadataInformer: metadataInformer,
+		kindResolver:     kindResolver,
 		kubeClient:       kubeClient,
 		clusterID:        clusterID,
 		channelPool:      pool,
@@ -228,4 +242,34 @@ func isNilResettableWriter(r output.ResettableWriter) bool {
 
 func GetDynamicInformer(config config.Handler, dynamicKubeClient dynamic.Interface, listOptionsFunc func(*v1.ListOptions)) dynamicinformer.DynamicSharedInformerFactory {
 	return dynamicinformer.NewFilteredDynamicSharedInformerFactory(dynamicKubeClient, 0, v1.NamespaceAll, listOptionsFunc)
+}
+
+// startupMetadataInformer builds the metadata-only informer factory for New. A
+// client failure is not fatal and returns nil: full-depth kinds still work, and
+// shallow kinds are skipped until a resync recreates the informer factories.
+func startupMetadataInformer(
+	config config.Handler,
+	kubeClient *mesherykube.Client,
+	log logger.Handler,
+	listOptionsFunc func(*v1.ListOptions),
+) metadatainformer.SharedInformerFactory {
+	metadataClient, err := newMetadataClient(&kubeClient.RestConfig)
+	if err != nil {
+		if log != nil {
+			log.Warn(ErrNewInformer(err))
+		}
+		return nil
+	}
+	return GetMetadataInformer(config, metadataClient, listOptionsFunc)
+}
+
+// newMetadataClient creates the client behind the metadata-only informers of
+// shallow kinds. Tests replace it to simulate a failure.
+var newMetadataClient = metadata.NewForConfig
+
+func GetMetadataInformer(config config.Handler, metadataClient metadata.Interface, listOptionsFunc func(*v1.ListOptions)) metadatainformer.SharedInformerFactory {
+	if metadataClient == nil {
+		return nil
+	}
+	return metadatainformer.NewFilteredSharedInformerFactory(metadataClient, 0, v1.NamespaceAll, listOptionsFunc)
 }

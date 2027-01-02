@@ -136,7 +136,7 @@ func runWithPlatformRegistry(
 		// whitelist/blacklist that matches nothing means "watch nothing" and must
 		// not silently fall back to the full default set. The default pipelines
 		// apply only when there was no CRD config at all (crdConfigs == nil), e.g.
-		// a CRD read/parse error; their Events are backfilled in config's init()
+		// an empty watch-list ("[]"); their Events are backfilled in config's init()
 		// so they still publish rather than silently dropping everything.
 		//
 		// config.Pipelines itself is left untouched: it is the template every
@@ -251,7 +251,7 @@ func runWithPlatformRegistry(
 				BlackList: blackList,
 				// WatchCRDs also starts the MeshSync CR watch, which hot-reloads
 				// the watch-list; crdConfigs is the watch-list in effect now (nil
-				// when the CR could not be read or parsed at startup).
+				// when the watch-list in the CR is empty).
 				WatchCRDs: watchCRDs,
 				WatchList: crdConfigs,
 				// even so the config param name starts with OutputMode

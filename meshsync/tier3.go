@@ -102,7 +102,7 @@ func (h *Handler) loadDiscoveryConfigLocked() *config.DiscoveryConfig {
 	if err := h.Config.GetObject(config.DiscoveryKey, &stored); err != nil {
 		return nil
 	}
-	if stored.Mode == "" && len(stored.EnabledInfra) == 0 && len(stored.DisabledInfra) == 0 {
+	if stored.Mode == "" && len(stored.EnabledInfra) == 0 && len(stored.DisabledInfra) == 0 && len(stored.Depth) == 0 {
 		return nil
 	}
 	return &stored
@@ -812,6 +812,9 @@ func comparePipelineConfig(a, b config.PipelineConfig) int {
 	if c := cmp.Compare(a.Tier, b.Tier); c != 0 {
 		return c
 	}
+	if c := cmp.Compare(a.Depth, b.Depth); c != 0 {
+		return c
+	}
 	return cmp.Compare(strings.Join(a.Events, "\x00"), strings.Join(b.Events, "\x00"))
 }
 
@@ -819,6 +822,7 @@ func equalPipelineConfig(a, b config.PipelineConfig) bool {
 	return a.Name == b.Name &&
 		a.PublishTo == b.PublishTo &&
 		a.Tier == b.Tier &&
+		a.Depth == b.Depth &&
 		slices.Equal(a.Events, b.Events)
 }
 
@@ -891,7 +895,11 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 
 	h.logDebugf("Starting Tier-3 pipeline for %q", name)
 	pipelineConfigs = h.Snapshot.Admit(pipelineConfigs, h.outputFiltration.ResourceSet)
-	pl := pipeline.New(h.Log, inf, h.activeEmit(), pipelineConfigs, stopCh, h.clusterID, h.outputFiltration, pipeline.WithSnapshot(h.Snapshot))
+	pl := pipeline.New(
+		h.Log, inf, h.activeEmit(), pipelineConfigs, stopCh, h.clusterID, h.outputFiltration,
+		pipeline.WithSnapshot(h.Snapshot),
+		pipeline.WithServiceURLRetryWaitGroup(&h.tier3URLRetryWg),
+	)
 	result := pl.Run()
 	if result == nil {
 		h.failDiscovery(ErrNewPipeline(ErrNilPipelineResult()))
@@ -958,4 +966,7 @@ func (h *Handler) ShutdownTier3Pipelines() {
 	h.tier3Mu.Unlock()
 
 	h.tier3Wg.Wait()
+	// Every Tier-3 manager's stopCh is closed above, so start(key, stopCh)
+	// refuses new retries before this wait completes.
+	h.tier3URLRetryWg.Wait()
 }

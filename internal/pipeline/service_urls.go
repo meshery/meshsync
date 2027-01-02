@@ -19,15 +19,18 @@ var defaultServiceURLBackoff = wait.Backoff{Duration: 5 * time.Second, Factor: 2
 
 // serviceURLRetries holds the running checks by Service, at most one for each.
 type serviceURLRetries struct {
-	// mu is held while a check sends, so nothing is sent after stop returns.
 	mu      sync.Mutex
 	running map[string]*serviceURLRetry
 	backoff wait.Backoff // the zero value selects defaultServiceURLBackoff
+	wg      *sync.WaitGroup
 }
 
 type serviceURLRetry struct {
 	ctx    context.Context
 	cancel context.CancelFunc
+	// sendMu is held while this check sends, so stop waits only for this
+	// Service's in-flight emit without holding serviceURLRetries.mu across I/O.
+	sendMu sync.Mutex
 }
 
 func serviceKey(obj *unstructured.Unstructured) string {
@@ -38,34 +41,57 @@ func serviceKey(obj *unstructured.Unstructured) string {
 // bring back old data, or a deleted Service.
 func (r *serviceURLRetries) stop(key string) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	if retry, ok := r.running[key]; ok {
+	retry, ok := r.running[key]
+	if ok {
 		retry.cancel()
 		delete(r.running, key)
 	}
+	r.mu.Unlock()
+	if ok {
+		// Wait for any in-flight emit for this key without blocking other Services.
+		retry.sendMu.Lock()
+		retry.sendMu.Unlock() //nolint:staticcheck // intentional barrier wait
+	}
 }
 
-func (r *serviceURLRetries) start(key string) (*serviceURLRetry, wait.Backoff) {
-	ctx, cancel := context.WithCancel(context.Background())
-	retry := &serviceURLRetry{ctx: ctx, cancel: cancel}
+func (r *serviceURLRetries) start(key string, stopChan <-chan struct{}) (*serviceURLRetry, wait.Backoff, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if stopChan != nil {
+		select {
+		case <-stopChan:
+			return nil, wait.Backoff{}, false
+		default:
+		}
+	}
 	if r.running == nil {
 		r.running = map[string]*serviceURLRetry{}
 	}
-	r.running[key] = retry
-	if r.backoff.Steps > 0 {
-		return retry, r.backoff
+	if prev, ok := r.running[key]; ok {
+		prev.cancel()
 	}
-	return retry, defaultServiceURLBackoff
+	ctx, cancel := context.WithCancel(context.Background())
+	retry := &serviceURLRetry{ctx: ctx, cancel: cancel}
+	r.running[key] = retry
+	if r.wg != nil {
+		r.wg.Add(1)
+	}
+	if r.backoff.Steps > 0 {
+		return retry, r.backoff, true
+	}
+	return retry, defaultServiceURLBackoff, true
 }
 
 func (r *serviceURLRetries) finish(key string, retry *serviceURLRetry) {
 	r.mu.Lock()
-	defer r.mu.Unlock()
 	retry.cancel()
 	if r.running[key] == retry {
 		delete(r.running, key)
+	}
+	wg := r.wg
+	r.mu.Unlock()
+	if wg != nil {
+		wg.Done()
 	}
 }
 
@@ -77,16 +103,22 @@ func (ri *RegisterInformer) retryServiceURLs(obj *unstructured.Unstructured, sen
 		return
 	}
 	key := serviceKey(obj)
-	retry, backoff := ri.urlRetries.start(key)
+	retry, backoff, ok := ri.urlRetries.start(key, ri.stopChan)
+	if !ok {
+		return
+	}
 	go func() {
 		defer ri.urlRetries.finish(key, retry)
 		for backoff.Steps > 0 && model.ExternalURLsMissing(obj, sent) {
+			timer := time.NewTimer(backoff.Step())
 			select {
 			case <-retry.ctx.Done():
+				timer.Stop()
 				return
 			case <-ri.stopChan:
+				timer.Stop()
 				return
-			case <-time.After(backoff.Step()):
+			case <-timer.C:
 			}
 			sent = ri.checkServiceURLs(retry, obj, sent)
 		}
@@ -108,8 +140,8 @@ func (ri *RegisterInformer) checkServiceURLs(retry *serviceURLRetry, obj *unstru
 // sendServiceURLs sends resource unless the check was stopped meanwhile. It
 // returns false if the output queue was full, so the next check tries again.
 func (ri *RegisterInformer) sendServiceURLs(retry *serviceURLRetry, resource model.KubernetesResource) bool {
-	ri.urlRetries.mu.Lock()
-	defer ri.urlRetries.mu.Unlock()
+	retry.sendMu.Lock()
+	defer retry.sendMu.Unlock()
 	select {
 	case <-retry.ctx.Done():
 		return false

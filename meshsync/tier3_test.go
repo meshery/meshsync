@@ -1364,3 +1364,33 @@ func TestTier3_RegisterStoresWarnsOnInvalidOrEmptyResultData(t *testing.T) {
 	assert.Contains(t, warnings[1], "empty store map")
 	assert.Empty(t, h.listStoreObjects())
 }
+
+func TestShutdownTier3PipelinesUsesIndependentURLRetryWaitGroup(t *testing.T) {
+	h, _ := newTier3TestHandler(t)
+
+	// Hold a Tier-1 retry in h.urlRetryWg: ShutdownTier3Pipelines must not wait on it.
+	h.urlRetryWg.Add(1)
+	defer h.urlRetryWg.Done()
+
+	// Hold a Tier-3 retry in h.tier3URLRetryWg: ShutdownTier3Pipelines must wait on it.
+	h.tier3URLRetryWg.Add(1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ShutdownTier3Pipelines()
+	}()
+
+	select {
+	case <-done:
+		h.tier3URLRetryWg.Done()
+		t.Fatal("ShutdownTier3Pipelines returned before tier3URLRetryWg finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	h.tier3URLRetryWg.Done()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ShutdownTier3Pipelines after tier3URLRetryWg.Done")
+	}
+}

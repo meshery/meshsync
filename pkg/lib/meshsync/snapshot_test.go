@@ -246,7 +246,7 @@ func TestRunExitAfterSyncRefusesAFileWithContent(t *testing.T) {
 // The reader of the pipe never drains it, so the write blocks once the pipe is
 // full. The deadline must end the run anyway.
 func TestRunExitAfterSyncDeadlineEndsABlockedWrite(t *testing.T) {
-	const timeout = 500 * time.Millisecond
+	const timeout = 2 * time.Second
 	fifo := filepath.Join(t.TempDir(), "snapshot.yaml")
 	require.NoError(t, syscall.Mkfifo(fifo, 0o600))
 	reader, err := os.OpenFile(fifo, os.O_RDWR, 0)

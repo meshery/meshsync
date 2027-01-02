@@ -13,6 +13,7 @@ import (
 	"github.com/meshery/meshkit/utils/kubernetes"
 	"github.com/meshery/meshsync/internal/channels"
 	"github.com/meshery/meshsync/internal/config"
+	"github.com/meshery/meshsync/internal/pipeline"
 	"github.com/meshery/meshsync/pkg/model"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -138,8 +139,9 @@ func (h *Handler) Run() {
 
 		h.ShutdownInformer()
 
-		// Drain and shut down the active QueuingWriter after all informers have
-		// stopped emitting, so workers flush pending events and exit before Run returns.
+		// Drain any remaining output queue items after informers and tracked
+		// Service URL retries have finished exiting (ShutdownInformer normally
+		// does this already; keeping it here covers mock/nil informer paths).
 		h.drainCurrentQueue()
 
 		h.logDebugf("Run: Waiting for active session goroutines to complete...")
@@ -226,19 +228,22 @@ func (h *Handler) restartDiscovery(stopCh <-chan struct{}) bool {
 	}
 
 	// Update informer before starting new discovery. If replacement fails, the
-	// previous informer factory may already be stopped, so drain the queue and
-	// leave discovery paused rather than restarting on a dead factory.
+	// previous informer factory may already be stopped, so wait for exiting
+	// Service URL retries, drain the queue, and leave discovery paused rather
+	// than restarting on a dead factory.
 	if err := h.updateInformer(); err != nil {
 		h.setLastDiscoveryError(discoveryErrInformerUpdate)
 		h.logError(ErrNewInformer(err))
+		h.urlRetryWg.Wait()
 		h.drainCurrentQueue()
 		return false
 	}
 	h.setLastDiscoveryError("")
-	// Drain the previous discovery run's output queue now that its informers
-	// have been shut down, then clear any resettable output cache (such as
-	// ContentDeduplicatorWriter) before starting a fresh discovery run so a
-	// resync republishes unchanged resources.
+	// Wait for the previous run's Service URL retries and drain its output
+	// queue now that its informers have been shut down, then clear any
+	// resettable output cache (such as ContentDeduplicatorWriter) before
+	// starting a fresh discovery run so a resync republishes unchanged resources.
+	h.urlRetryWg.Wait()
 	h.drainCurrentQueue()
 	if h.outputReset != nil {
 		h.outputReset()
@@ -267,6 +272,13 @@ func (h *Handler) UpdateInformer() error {
 	if err != nil {
 		return ErrNewInformer(err)
 	}
+	metadataClient, metaErr := newMetadataClient(&h.kubeClient.RestConfig)
+	if metaErr != nil {
+		// Not fatal, as in New: full-depth kinds keep working, and shallow kinds
+		// are skipped and reported until a later resync creates the client.
+		h.logWarn(ErrNewInformer(metaErr))
+		metadataClient = nil
+	}
 	listOptionsFunc, err := GetListOptionsFunc(h.Config)
 	if err != nil {
 		return ErrNewInformer(err)
@@ -277,17 +289,24 @@ func (h *Handler) UpdateInformer() error {
 		h.logDebugf("Shutting down existing informer before update.")
 		h.informer.Shutdown()
 	}
-	h.logDebugf("Creating new dynamic shared informer factory.")
+	if h.metadataInformer != nil {
+		h.logDebugf("Shutting down existing metadata informer before update.")
+		h.metadataInformer.Shutdown()
+	}
+	h.logDebugf("Creating new dynamic and metadata shared informer factories.")
 	h.informer = GetDynamicInformer(h.Config, dynamicClient, listOptionsFunc)
+	h.metadataInformer = GetMetadataInformer(h.Config, metadataClient, listOptionsFunc)
 	return nil
 }
 
 func (h *Handler) ShutdownInformer() {
 	h.lifecycleMu.Lock()
 	inf := h.informer
-	// Informer is nulled before shutdown so that the deferred ShutdownInformer call
+	metaInf := h.metadataInformer
+	// Informers are nulled before shutdown so that the deferred ShutdownInformer call
 	// in pkg/lib/meshsync/meshsync.go remains an idempotent safe no-op.
 	h.informer = nil
+	h.metadataInformer = nil
 	h.lifecycleMu.Unlock()
 
 	if inf != nil {
@@ -295,6 +314,15 @@ func (h *Handler) ShutdownInformer() {
 		inf.Shutdown()
 		h.logDebugf("Shutting down informer done.")
 	}
+	if metaInf != nil {
+		h.logDebugf("Shutting down metadata informer...")
+		metaInf.Shutdown()
+		h.logDebugf("Shutting down metadata informer done.")
+	}
+	// Wait for tracked Tier-1 Service URL retries while the output queue is
+	// still open so an emit that passed its stop-channel check does not hit
+	// ErrQueueClosed.
+	h.urlRetryWg.Wait()
 	h.drainCurrentQueue()
 }
 
@@ -689,7 +717,12 @@ func (h *Handler) publishMeshSyncMeta() {
 	}
 }
 
-func appendUniqueStore(stores []cache.Store, seen map[cache.Store]struct{}, store cache.Store) []cache.Store {
+type namedStore struct {
+	name  string
+	store cache.Store
+}
+
+func appendUniqueStore(stores []namedStore, seen map[cache.Store]struct{}, name string, store cache.Store) []namedStore {
 	if store == nil {
 		return stores
 	}
@@ -699,21 +732,21 @@ func appendUniqueStore(stores []cache.Store, seen map[cache.Store]struct{}, stor
 		}
 		seen[store] = struct{}{}
 	}
-	return append(stores, store)
+	return append(stores, namedStore{name: name, store: store})
 }
 
-func (h *Handler) collectSnapshotStores() []cache.Store {
+func (h *Handler) collectSnapshotStores() []namedStore {
 	h.storesMu.RLock()
 	defer h.storesMu.RUnlock()
 
-	stores := make([]cache.Store, 0, len(h.stores))
+	stores := make([]namedStore, 0, len(h.stores))
 	seenStores := make(map[cache.Store]struct{}, len(h.stores))
-	for _, v := range h.stores {
-		stores = appendUniqueStore(stores, seenStores, v)
+	for name, v := range h.stores {
+		stores = appendUniqueStore(stores, seenStores, name, v)
 	}
 	for _, infraStores := range h.tier3Stores {
-		for _, v := range infraStores {
-			stores = appendUniqueStore(stores, seenStores, v)
+		for name, v := range infraStores {
+			stores = appendUniqueStore(stores, seenStores, name, v)
 		}
 	}
 	return stores
@@ -725,42 +758,78 @@ func (h *Handler) listStoreObjects() []model.KubernetesResource {
 }
 
 func (h *Handler) listStoreObjectsWithStop(stopCh <-chan struct{}) ([]model.KubernetesResource, bool) {
-	objects := make([]interface{}, 0)
-	for _, v := range h.collectSnapshotStores() {
-		if stopChannelClosed(stopCh) {
-			return nil, false
-		}
-		objects = append(objects, v.List()...)
-	}
 	parsedObjects := make([]model.KubernetesResource, 0)
 	seenUIDs := make(map[string]struct{})
-	for _, obj := range objects {
+	for _, ns := range h.collectSnapshotStores() {
 		if stopChannelClosed(stopCh) {
 			return nil, false
 		}
-		resource, ok := obj.(*unstructured.Unstructured)
-		if !ok || resource == nil {
-			continue
-		}
-		if !h.outputFiltration.NamespaceSet.Allows(resource.GetNamespace()) {
-			continue
-		}
-		if uid := string(resource.GetUID()); uid != "" {
-			if _, exists := seenUIDs[uid]; exists {
-				continue
+		for _, obj := range ns.store.List() {
+			if stopChannelClosed(stopCh) {
+				return nil, false
 			}
-			seenUIDs[uid] = struct{}{}
+			if parsed, ok := h.convertStoreObject(ns.name, obj, seenUIDs); ok {
+				parsedObjects = append(parsedObjects, parsed)
+			}
 		}
-		parsedObjects = append(
-			parsedObjects,
-			model.ParseList(
-				*resource,
-				broker.Add,
-				h.clusterID,
-			),
-		)
 	}
 	return parsedObjects, true
+}
+
+func (h *Handler) convertStoreObject(
+	pipelineName string,
+	obj interface{},
+	seenUIDs map[string]struct{},
+) (model.KubernetesResource, bool) {
+	switch resource := obj.(type) {
+	case *unstructured.Unstructured:
+		if resource == nil || !h.allowSnapshotMeta(resource, seenUIDs) {
+			return model.KubernetesResource{}, false
+		}
+		return model.ParseList(*resource, broker.Add, h.clusterID), true
+	case *metav1.PartialObjectMetadata:
+		if resource == nil || !h.allowSnapshotMeta(resource, seenUIDs) {
+			return model.KubernetesResource{}, false
+		}
+		var gvk schema.GroupVersionKind
+		if resource.Kind == "" || resource.Kind == "PartialObjectMetadata" {
+			gvk = h.resolveKindForPipeline(pipelineName)
+		}
+		return model.ParsePartialObjectMetadata(resource, gvk, broker.Add, h.clusterID), true
+	default:
+		return model.KubernetesResource{}, false
+	}
+}
+
+func (h *Handler) allowSnapshotMeta(meta metav1.Object, seenUIDs map[string]struct{}) bool {
+	if !h.outputFiltration.NamespaceSet.Allows(meta.GetNamespace()) {
+		return false
+	}
+	if uid := string(meta.GetUID()); uid != "" {
+		if _, exists := seenUIDs[uid]; exists {
+			return false
+		}
+		seenUIDs[uid] = struct{}{}
+	}
+	return true
+}
+
+func (h *Handler) resolveKindForPipeline(pipelineName string) schema.GroupVersionKind {
+	gvr, _ := schema.ParseResourceArg(pipelineName)
+	if gvr == nil {
+		return schema.GroupVersionKind{}
+	}
+	h.lifecycleMu.Lock()
+	resolver := h.kindResolver
+	h.lifecycleMu.Unlock()
+	if resolver == nil {
+		resolver = pipeline.DefaultKindResolver()
+	}
+	gvk, ok := resolver(*gvr)
+	if !ok {
+		return schema.GroupVersionKind{}
+	}
+	return gvk
 }
 
 const (

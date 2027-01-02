@@ -665,6 +665,75 @@
         "Check the connection to the broker",
         "Run a resync to send the dropped resources again"
       ]
+    },
+    {
+      "code": "meshsync-1048",
+      "moniker": "ErrInvalidDiscoveryDepthCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1048",
+      "severity": "alert",
+      "shortDescription": "Invalid discovery depth in MeshSync watch-list configuration",
+      "probableCause": [
+        "An unsupported or missing depth value, a null or repeated depth object, a malformed or duplicate resource key, or a disallowed shallow kind (pods.v1., services.v1., customresourcedefinitions.v1.apiextensions.k8s.io, or a custom resource) was provided in tier-config depth"
+      ],
+      "suggestedRemediation": [
+        "Use full or shallow for MeshSync's built-in resource kinds only; pods.v1., services.v1., customresourcedefinitions.v1.apiextensions.k8s.io and custom resources must stay full. Set depth only once"
+      ]
+    },
+    {
+      "code": "meshsync-1049",
+      "moniker": "ErrNilMetadataInformerFactoryCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1049",
+      "severity": "alert",
+      "shortDescription": "Metadata informer factory is nil",
+      "longDescription": "Metadata shared informer factory is nil when registering a shallow discovery pipeline",
+      "probableCause": [
+        "A resource was configured with shallow discovery depth without an initialized metadata informer factory"
+      ],
+      "suggestedRemediation": [
+        "Ensure a non-nil metadatainformer.SharedInformerFactory is provided via pipeline.WithMetadataInformer"
+      ]
+    },
+    {
+      "code": "meshsync-1050",
+      "moniker": "ErrResolveResourceKindCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1050",
+      "severity": "alert",
+      "shortDescription": "Unable to resolve Kubernetes Kind for shallow resource",
+      "probableCause": [
+        "The resource GVR is unknown to both the built-in Kubernetes scheme and the cluster discovery API"
+      ],
+      "suggestedRemediation": [
+        "Verify the resource name in tier-config depth or watch it at full depth"
+      ]
+    },
+    {
+      "code": "meshsync-1051",
+      "moniker": "ErrSetMetadataTransformCode",
+      "component": {
+        "name": "meshsync",
+        "type": "controller"
+      },
+      "numericCode": "1051",
+      "severity": "alert",
+      "shortDescription": "Unable to set the cache transform for shallow resource",
+      "probableCause": [
+        "The metadata informer for this resource had already started, and client-go accepts a cache transform only before an informer starts"
+      ],
+      "suggestedRemediation": [
+        "Trigger a MeshSync resync so the resource gets a new metadata informer, or watch it at full depth"
+      ]
     }
   ],
   "schemaVersion": 2

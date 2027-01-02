@@ -220,6 +220,44 @@ func TestParseMeshsyncCR_MalformedTierConfigWithBlankListsIsNonFatal(t *testing.
 	assert.Equal(t, ErrInvalidTierConfigCode, meshkiterrors.GetCode(reported[0]))
 }
 
+func TestParseMeshsyncCR_DepthWithBlankLists(t *testing.T) {
+	cr := &unstructured.Unstructured{Object: map[string]interface{}{
+		testSpecKey: map[string]interface{}{
+			testWatchListKey: map[string]interface{}{
+				testDataKey: map[string]interface{}{
+					TierConfigKey: testShallowConfigMapsTier,
+				},
+			},
+		},
+	}}
+
+	cfg, err := ParseMeshsyncCR(cr)
+	require.NoError(t, err)
+	require.NotNil(t, cfg.Discovery)
+	cmDepth, ok := pipelineDepthByName(cfg, testConfigMapsPipeline)
+	require.True(t, ok)
+	assert.Equal(t, DiscoveryDepthShallow, cmDepth)
+	podDepth, ok := pipelineDepthByName(cfg, testPodsPipeline)
+	require.True(t, ok)
+	assert.Empty(t, podDepth)
+}
+
+func TestParseMeshsyncCRStrict_InvalidDepthWithBlankListsRejected(t *testing.T) {
+	cr := &unstructured.Unstructured{Object: map[string]interface{}{
+		testSpecKey: map[string]interface{}{
+			testWatchListKey: map[string]interface{}{
+				testDataKey: map[string]interface{}{
+					TierConfigKey: `{"mode":"whitelist-blacklist","depth":{"pods.v1.":"shallow"}}`,
+				},
+			},
+		},
+	}}
+
+	_, err := ParseMeshsyncCRStrict(cr)
+	require.Error(t, err)
+	assert.Equal(t, ErrInvalidDiscoveryDepthCode, meshkiterrors.GetCode(err))
+}
+
 // TestParseMeshsyncCR_ErrorDetailsAndNoDoubleWrap verifies that malformed or
 // conflicting watch-list configs surface the underlying cause in
 // LongDescription under ErrInitConfigCode without double-wrapping.
@@ -333,6 +371,31 @@ func TestSameWatchList(t *testing.T) {
 			if got := SameWatchList(tc.a, tc.b); got != tc.want {
 				t.Errorf("SameWatchList() = %v, want %v", got, tc.want)
 			}
+		})
+	}
+}
+
+func TestHasEmptyWatchList(t *testing.T) {
+	tests := []struct {
+		name string
+		cr   *unstructured.Unstructured
+		want bool
+	}{
+		{"empty list", meshsyncCR(`[]`, ""), true},
+		{"valid list", meshsyncCR(`[{"Resource":"pods.v1."}]`, ""), false},
+		{"broken JSON", meshsyncCR(`[`, ""), false},
+		{"empty list and broken JSON", meshsyncCR(`[]`, `[`), false},
+		{"both lists set", meshsyncCR(`[{"Resource":"pods.v1."}]`, `["secrets.v1."]`), false},
+		{"empty whitelist and valid blacklist", meshsyncCR(`[]`, `["secrets.v1."]`), false},
+		{"valid whitelist and empty blacklist", meshsyncCR(`[{"Resource":"pods.v1."}]`, `[]`), false},
+		{"both lists empty", meshsyncCR(`[]`, `[]`), true},
+		{"broken JSON and empty blacklist", meshsyncCR(`[`, `[]`), false},
+		{"invalid spec", &unstructured.Unstructured{Object: map[string]interface{}{testSpecKey: "invalid"}}, false},
+		{"nil", nil, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, HasEmptyWatchList(tt.cr))
 		})
 	}
 }

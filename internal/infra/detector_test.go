@@ -19,6 +19,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/client-go/tools/cache"
 )
@@ -248,4 +249,37 @@ func TestDetect_CRDDefinitionsWithoutInstances(t *testing.T) {
 	require.Len(t, legacyGot, 1)
 	assert.Equal(t, InfraIstio, legacyGot[0].Name)
 	assert.Equal(t, []string{testIstioVSGVR}, legacyGot[0].MatchedCRDs)
+}
+
+func TestDetect_ShallowPartialObjectMetadataNamespace(t *testing.T) {
+	nsStore := cache.NewStore(func(obj any) (string, error) {
+		switch typed := obj.(type) {
+		case *metav1.PartialObjectMetadata:
+			if typed == nil {
+				return "nil-pom", nil
+			}
+			return typed.GetName(), nil
+		default:
+			return "other", nil
+		}
+	})
+	var nilPOM *metav1.PartialObjectMetadata
+	require.NoError(t, nsStore.Add(nilPOM))
+	require.NoError(t, nsStore.Add(&metav1.PartialObjectMetadata{
+		TypeMeta: metav1.TypeMeta{APIVersion: "v1", Kind: "Namespace"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "prod",
+			Labels: map[string]string{testIstioLabelK: testIstioLabelV},
+		},
+	}))
+
+	sigs := []InfraSignature{{
+		Name:            InfraIstio,
+		IndicatorLabels: map[string]string{testIstioLabelK: testIstioLabelV},
+	}}
+	got := Detect(map[string]cache.Store{NamespacesStoreKey: nsStore}, sigs)
+	require.Len(t, got, 1)
+	assert.Equal(t, InfraIstio, got[0].Name)
+	assert.True(t, got[0].MatchedLabels)
+	assert.Equal(t, []string{testIstioLabelK + "=" + testIstioLabelV}, got[0].MatchedLabelPairs)
 }
