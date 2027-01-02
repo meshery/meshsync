@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -57,6 +58,45 @@ func TestSessionAwareDialerStaysOpenUntilStreamContextCancels(t *testing.T) {
 		t.Fatalf("listen on IPv4 localhost: %v", err)
 	}
 	t.Cleanup(func() { _ = listener.Close() })
+	assertSessionAwareDialerLifetime(t, listener, "tcp4", listener.Addr().String())
+}
+
+func TestSessionAwareDialerStaysOpenForDualStackLocalhost(t *testing.T) {
+	requireDualStackLocalhost(t)
+	listener, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen on IPv4 localhost: %v", err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+
+	target := net.JoinHostPort("localhost", strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))
+	assertSessionAwareDialerLifetime(t, listener, "tcp", target)
+}
+
+func requireDualStackLocalhost(t *testing.T) {
+	t.Helper()
+	lookupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	ips, err := net.DefaultResolver.LookupIP(lookupCtx, "ip", "localhost")
+	if err != nil {
+		t.Skipf("localhost lookup unavailable: %v", err)
+	}
+
+	var hasIPv4, hasIPv6 bool
+	for _, ip := range ips {
+		if ip.To4() != nil {
+			hasIPv4 = true
+		} else if ip.To16() != nil {
+			hasIPv6 = true
+		}
+	}
+	if !hasIPv4 || !hasIPv6 {
+		t.Skip("localhost does not resolve to both IPv4 and IPv6 addresses")
+	}
+}
+
+func assertSessionAwareDialerLifetime(t *testing.T, listener net.Listener, network, address string) {
+	t.Helper()
 	serverConnCh := acceptConnection(t, listener)
 
 	streamCtx, cancelStream := context.WithCancel(context.Background())
@@ -65,11 +105,11 @@ func TestSessionAwareDialerStaysOpenUntilStreamContextCancels(t *testing.T) {
 	defer cancelDial()
 	clientConn, err := sessionAwareDialer(streamCtx, nil).DialContext(
 		dialCtx,
-		"tcp4",
-		listener.Addr().String(),
+		network,
+		address,
 	)
 	if err != nil {
-		t.Fatalf("dial IPv4 localhost: %v", err)
+		t.Fatalf("dial localhost connection: %v", err)
 	}
 	t.Cleanup(func() { _ = clientConn.Close() })
 
