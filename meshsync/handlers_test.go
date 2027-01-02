@@ -1635,3 +1635,48 @@ func TestPublishMeshSyncMetaUsesConfigServerVersion(t *testing.T) {
 		})
 	}
 }
+
+func TestShutdownInformerWaitsForURLRetriesBeforeDrainingQueue(t *testing.T) {
+	h := &Handler{}
+	h.SetEmitFunc(func(model.DiscoveredResource, broker.EventType, config.PipelineConfig) error {
+		return nil
+	})
+	_ = h.prepareRunEmit()
+
+	h.urlRetryWg.Add(1)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.ShutdownInformer()
+	}()
+
+	select {
+	case <-done:
+		h.urlRetryWg.Done()
+		t.Fatal("ShutdownInformer returned before urlRetryWg finished")
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	h.lifecycleMu.Lock()
+	queueWhileWaiting := h.currentQueue
+	h.lifecycleMu.Unlock()
+	if queueWhileWaiting == nil {
+		h.urlRetryWg.Done()
+		<-done
+		t.Fatal("expected currentQueue to remain open until urlRetryWg finished")
+	}
+
+	h.urlRetryWg.Done()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for ShutdownInformer to finish after urlRetryWg.Done")
+	}
+
+	h.lifecycleMu.Lock()
+	drainedQueue := h.currentQueue
+	h.lifecycleMu.Unlock()
+	if drainedQueue != nil {
+		t.Fatal("expected currentQueue to be nil after ShutdownInformer drained it")
+	}
+}

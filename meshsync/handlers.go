@@ -137,11 +137,10 @@ func (h *Handler) Run() {
 		h.logDebugf("Run: Tier-3 pipelines shut down.")
 
 		h.ShutdownInformer()
-		h.urlRetryWg.Wait()
 
-		// Drain and shut down the active QueuingWriter after all informers and
-		// Service URL retry goroutines have stopped emitting, so workers flush
-		// pending events and exit before Run returns.
+		// Drain any remaining output queue items after informers and tracked
+		// Service URL retries have finished exiting (ShutdownInformer normally
+		// does this already; keeping it here covers mock/nil informer paths).
 		h.drainCurrentQueue()
 
 		h.logDebugf("Run: Waiting for active session goroutines to complete...")
@@ -300,6 +299,10 @@ func (h *Handler) ShutdownInformer() {
 		inf.Shutdown()
 		h.logDebugf("Shutting down informer done.")
 	}
+	// Wait for tracked Tier-1 Service URL retries while the output queue is
+	// still open so an emit that passed its stop-channel check does not hit
+	// ErrQueueClosed.
+	h.urlRetryWg.Wait()
 	h.drainCurrentQueue()
 }
 

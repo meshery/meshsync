@@ -769,7 +769,7 @@ func (h *Handler) runTier3Pipeline(name string, pipelineConfigs map[string]confi
 	pl := pipeline.New(
 		h.Log, inf, h.activeEmit(), pipelineConfigs, stopCh, h.clusterID, h.outputFiltration,
 		pipeline.WithSnapshot(h.Snapshot),
-		pipeline.WithServiceURLRetryWaitGroup(&h.urlRetryWg),
+		pipeline.WithServiceURLRetryWaitGroup(&h.tier3URLRetryWg),
 	)
 	result := pl.Run()
 	if result == nil {
@@ -837,4 +837,7 @@ func (h *Handler) ShutdownTier3Pipelines() {
 	h.tier3Mu.Unlock()
 
 	h.tier3Wg.Wait()
+	// Every Tier-3 manager's stopCh is closed above, so start(key, stopCh)
+	// refuses new retries before this wait completes.
+	h.tier3URLRetryWg.Wait()
 }
