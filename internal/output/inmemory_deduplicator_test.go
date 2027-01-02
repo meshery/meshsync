@@ -300,3 +300,30 @@ func TestInMemoryDeduplicatorWriter_FlushRetryPreservesNoUIDOrder(t *testing.T) 
 	assert.Equal(t, "ConfigMap", inner.written[0].Kind)
 	assert.Equal(t, "Secret", inner.written[1].Kind)
 }
+
+func TestInMemoryDeduplicatorWriter_NilAndZeroValueGuards(t *testing.T) {
+	cfg := config.PipelineConfig{}
+
+	var nilWriter *InMemoryDeduplicatorWriter
+	writeErr := nilWriter.Write(resourceWithUID(testUID1, "1"), broker.Add, cfg)
+	require.Error(t, writeErr)
+	assert.Equal(t, ErrNilOutputWriterCode, meshkiterrors.GetCode(writeErr))
+
+	flushErr := nilWriter.Flush()
+	require.Error(t, flushErr)
+	assert.Equal(t, ErrNilOutputWriterCode, meshkiterrors.GetCode(flushErr))
+
+	mock := &mockWriter{}
+	zeroWriter := &InMemoryDeduplicatorWriter{realWritter: mock}
+	require.NoError(t, zeroWriter.Write(resourceWithUID("uid-zero", "1"), broker.Add, cfg))
+	require.NoError(t, zeroWriter.Flush())
+	require.Len(t, mock.written, 1)
+
+	var typedNil *stubWriter
+	typedNilWrapper := NewInMemoryDeduplicatorWriter(typedNil)
+	require.NoError(t, typedNilWrapper.Write(resourceWithUID("uid-typed-nil", "1"), broker.Add, cfg))
+	err := typedNilWrapper.Flush()
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "nil underlying writer")
+	assert.Contains(t, typedNilWrapper.storage, "uid-typed-nil")
+}

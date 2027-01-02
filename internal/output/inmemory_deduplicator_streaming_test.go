@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/meshery/meshkit/broker"
+	meshkiterrors "github.com/meshery/meshkit/errors"
 	"github.com/meshery/meshsync/internal/config"
 	"github.com/meshery/meshsync/pkg/model"
 	"github.com/stretchr/testify/assert"
@@ -261,4 +262,100 @@ func TestInMemoryDeduplicatorStreamingWriter_ConcurrentSameUIDRetriesAfterFailur
 	require.Error(t, <-firstDone)
 	require.NoError(t, <-secondDone)
 	assert.Equal(t, int32(2), inner.calls.Load(), "waiting caller must retry after the in-flight write fails")
+}
+
+func TestInMemoryDeduplicatorStreamingWriter_NilAndTypedNilGuards(t *testing.T) {
+	cfg := config.PipelineConfig{}
+	var nilWriter *InMemoryDeduplicatorStreamingWriter
+	var typedNil *stubWriter
+
+	invalidWriters := []*InMemoryDeduplicatorStreamingWriter{
+		nilWriter,
+		{},
+		NewInMemoryDeduplicatorStreamingWriter(typedNil),
+	}
+	inputs := []model.KubernetesResource{
+		resourceWithUID("uid-nil-guard", "1"),
+		{},
+	}
+
+	for _, w := range invalidWriters {
+		for _, res := range inputs {
+			err := w.Write(res, broker.Add, cfg)
+			require.Error(t, err)
+			assert.Equal(t, ErrNilOutputWriterCode, meshkiterrors.GetCode(err))
+		}
+	}
+
+	mock := &mockWriter{}
+	zeroWriter := &InMemoryDeduplicatorStreamingWriter{realWriter: mock}
+	res := resourceWithUID("uid-zero-streaming", "1")
+	require.NoError(t, zeroWriter.Write(res, broker.Add, cfg))
+	require.NoError(t, zeroWriter.Write(res, broker.Update, cfg))
+	require.Len(t, mock.written, 1)
+}
+
+type panicOnceWriter struct {
+	calls   atomic.Int32
+	started chan struct{}
+	release chan struct{}
+}
+
+func (w *panicOnceWriter) Write(_ model.KubernetesResource, _ broker.EventType, _ config.PipelineConfig) error {
+	if w.calls.Add(1) == 1 {
+		close(w.started)
+		<-w.release
+		panic("simulated downstream panic")
+	}
+	return nil
+}
+
+func TestInMemoryDeduplicatorStreamingWriter_PanicReleasesInFlightWaiters(t *testing.T) {
+	inner := &panicOnceWriter{
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	writer := NewInMemoryDeduplicatorStreamingWriter(inner)
+	cfg := config.PipelineConfig{}
+	res := resourceWithUID("uid-panic-1", "100")
+
+	panicked := make(chan any, 1)
+	go func() {
+		defer func() {
+			panicked <- recover()
+		}()
+		_ = writer.Write(res, broker.Add, cfg)
+	}()
+
+	awaitSignal(t, inner.started, "timed out waiting for first Write to start")
+
+	secondDone := make(chan error, 1)
+	go func() {
+		secondDone <- writer.Write(res, broker.Add, cfg)
+	}()
+
+	select {
+	case err := <-secondDone:
+		close(inner.release)
+		t.Fatalf("second concurrent write for same UID returned early (err=%v) before first finished", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(inner.release)
+
+	select {
+	case recovered := <-panicked:
+		require.Equal(t, "simulated downstream panic", recovered)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for first Write panic")
+	}
+
+	select {
+	case err := <-secondDone:
+		require.NoError(t, err)
+	case <-time.After(2 * time.Second):
+		t.Fatal("concurrent waiter deadlocked after in-flight panic")
+	}
+
+	assert.Equal(t, int32(2), inner.calls.Load(), "waiter must retry after an in-flight panic")
 }

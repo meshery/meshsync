@@ -39,6 +39,10 @@ func (w *InMemoryDeduplicatorWriter) Write(
 	evtype broker.EventType,
 	config config.PipelineConfig,
 ) error {
+	if w == nil {
+		return ErrNilOutputWriter()
+	}
+
 	uid := ""
 	if obj.KubernetesResourceMeta != nil {
 		uid = obj.KubernetesResourceMeta.Uid
@@ -54,6 +58,9 @@ func (w *InMemoryDeduplicatorWriter) Write(
 	defer w.mu.Unlock()
 
 	if uid != "" {
+		if w.storage == nil {
+			w.storage = make(map[string]*inMemoryDeduplicatorContainer)
+		}
 		w.storage[uid] = entity
 	} else {
 		w.storageIfNoMetaUID = append(w.storageIfNoMetaUID, entity)
@@ -63,7 +70,10 @@ func (w *InMemoryDeduplicatorWriter) Write(
 }
 
 func (w *InMemoryDeduplicatorWriter) Flush() error {
-	if w.realWritter == nil {
+	if w == nil {
+		return ErrNilOutputWriter()
+	}
+	if isNil(w.realWritter) {
 		return errors.New("in-memory deduplicator writer: nil underlying writer")
 	}
 
@@ -123,6 +133,9 @@ func (w *InMemoryDeduplicatorWriter) requeueFailed(
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	if len(failedStorage) > 0 && w.storage == nil {
+		w.storage = make(map[string]*inMemoryDeduplicatorContainer)
+	}
 	for uid, v := range failedStorage {
 		// Preserve any newer Write for this UID that arrived while Flush was in flight.
 		if _, newerExists := w.storage[uid]; !newerExists {
