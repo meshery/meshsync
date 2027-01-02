@@ -160,8 +160,9 @@ func (h *Handler) applyWatchList(newCfg *config.MeshsyncConfig) (changed bool, e
 		resources[key] = slices.Clone(pipelines)
 	}
 	global := resources[config.GlobalResourceKey]
+	local := resources[config.LocalResourceKey]
 	for _, name := range slices.Sorted(maps.Keys(h.knownCRDs)) {
-		if global.Contains(name) || isBlacklisted(newCfg.BlackList, name) || h.isTier3ManagedCRD(newCfg.Discovery, name) {
+		if h.shouldSkipKnownCRD(newCfg, name, global, local) {
 			continue
 		}
 		global = global.Add(crdPipelineConfigFor(newCfg, name))
@@ -176,6 +177,18 @@ func (h *Handler) applyWatchList(newCfg *config.MeshsyncConfig) (changed bool, e
 	h.BlackList = newCfg.BlackList
 	h.watchList = newCfg
 	return true, nil
+}
+
+func (h *Handler) shouldSkipKnownCRD(
+	newCfg *config.MeshsyncConfig,
+	name string,
+	global config.PipelineConfigs,
+	local config.PipelineConfigs,
+) bool {
+	return global.Contains(name) ||
+		local.Contains(name) ||
+		isBlacklisted(newCfg.BlackList, name) ||
+		h.isTier3ManagedCRD(newCfg.Discovery, name)
 }
 
 // persistWatchListLocked writes DiscoveryKey before ResourcesKey and restores

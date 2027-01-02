@@ -985,12 +985,13 @@ func (h *Handler) updatePipelineConfig(
 	}
 
 	pipelines := existing[config.GlobalResourceKey]
+	local := existing[config.LocalResourceKey]
 	discoveryCfg := h.loadDiscoveryConfigLocked()
 	blacklisted := isBlacklisted(h.BlackList, name)
 	_, wasKnown := h.knownCRDs[name]
-	alreadyInTier1 := pipelines.Contains(name) || existing[config.LocalResourceKey].Contains(name)
+	alreadyInTier1 := pipelines.Contains(name) || local.Contains(name)
 
-	pipelines, changed = h.applyCRDToPipelinesLocked(eventType, name, pipelines)
+	pipelines, changed = h.applyCRDToPipelinesLocked(eventType, name, pipelines, local)
 	if changed {
 		existing[config.GlobalResourceKey] = pipelines
 		if err := h.Config.SetObject(config.ResourcesKey, existing); err != nil {
@@ -1009,6 +1010,7 @@ func (h *Handler) applyCRDToPipelinesLocked(
 	eventType watch.EventType,
 	name string,
 	pipelines config.PipelineConfigs,
+	local config.PipelineConfigs,
 ) (config.PipelineConfigs, bool) {
 	switch eventType {
 	case watch.Added:
@@ -1019,15 +1021,18 @@ func (h *Handler) applyCRDToPipelinesLocked(
 		// existing CRD as ADDED, so registering unconditionally would accumulate
 		// duplicate pipeline configs - which in turn register duplicate informer
 		// event handlers and double-publish every resource. Only register (and
-		// resync for) resources we are not already watching. A CRD named in the
-		// watch-list blacklist or managed by Tier-3 in tiered mode is not
-		// registered in Tier-1 global pipelines.
-		if pipelines.Contains(name) || isBlacklisted(h.BlackList, name) || h.isTier3ManagedCRD(h.loadDiscoveryConfigLocked(), name) {
+		// resync for) resources we are not already watching in global or local.
+		// A CRD named in the watch-list blacklist or managed by Tier-3 in tiered
+		// mode is not registered in Tier-1 global pipelines.
+		if pipelines.Contains(name) || local.Contains(name) || isBlacklisted(h.BlackList, name) || h.isTier3ManagedCRD(h.loadDiscoveryConfigLocked(), name) {
 			return pipelines, false
 		}
 		return pipelines.Add(crdPipelineConfigFor(h.watchList, name)), true
 	case watch.Deleted:
 		delete(h.knownCRDs, name)
+		// Leave local entries intact: they may carry user-configured PublishTo
+		// or Events that would be lost and replaced with global defaults if the
+		// CRD is reinstalled later.
 		if !pipelines.Contains(name) {
 			return pipelines, false
 		}

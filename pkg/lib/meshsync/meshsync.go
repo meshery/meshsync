@@ -195,7 +195,9 @@ func runWithPlatformRegistry(
 		// amount of memory for reduced broker/DB churn enable it explicitly.
 		if brokerContentDedupEnabled() {
 			logInfo(log, "meshsync: broker content deduplication enabled")
-			brokerWriter = output.NewContentDeduplicatorWriter(brokerWriter)
+			dedupWriter := output.NewContentDeduplicatorWriter(brokerWriter)
+			health.setDedupProvider(dedupWriter.Stats)
+			brokerWriter = dedupWriter
 		}
 		outputProcessor.SetOutput(brokerWriter)
 	}
