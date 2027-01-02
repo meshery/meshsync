@@ -467,19 +467,32 @@ func isDepthField(field string) bool {
 }
 
 func decodeTierConfig(trimmed string) (DiscoveryConfig, error) {
-	var cfg DiscoveryConfig
+	var cfg *DiscoveryConfig
 	decoder := json.NewDecoder(strings.NewReader(trimmed))
 	decoder.DisallowUnknownFields()
 	if err := decoder.Decode(&cfg); err != nil {
 		var typeErr *json.UnmarshalTypeError
 		if stderrors.As(err, &typeErr) && isDepthField(typeErr.Field) {
-			return cfg, ErrInvalidDiscoveryDepth(err.Error())
+			return DiscoveryConfig{}, ErrInvalidDiscoveryDepth(err.Error())
 		}
-		return cfg, ErrInvalidTierConfig(err)
+		return DiscoveryConfig{}, ErrInvalidTierConfig(err)
+	}
+	// Go's JSON decoder accepts a literal null for a struct target without an
+	// error and leaves it at its zero value, which would silently select the
+	// default tiered configuration. Require an actual JSON object instead.
+	if cfg == nil {
+		return DiscoveryConfig{}, ErrInvalidTierConfig(errors.New(
+			ErrInvalidTierConfigCode,
+			errors.Alert,
+			[]string{"tier-config must be a JSON object"},
+			[]string{"The tier-config value decoded to null instead of a JSON object"},
+			[]string{"A literal null was provided as the tier-config value"},
+			[]string{"Replace the null value with a JSON object such as {}, or remove the tier-config key"},
+		))
 	}
 	if err := decoder.Decode(&struct{}{}); !stderrors.Is(err, io.EOF) {
 		if err == nil {
-			return cfg, ErrInvalidTierConfig(errors.New(
+			return DiscoveryConfig{}, ErrInvalidTierConfig(errors.New(
 				ErrInvalidTierConfigCode,
 				errors.Alert,
 				[]string{"Unexpected trailing data after tier-config JSON object"},
@@ -488,12 +501,12 @@ func decodeTierConfig(trimmed string) (DiscoveryConfig, error) {
 				[]string{"Remove any trailing data after the JSON object in spec.watch-list"},
 			))
 		}
-		return cfg, ErrInvalidTierConfig(err)
+		return DiscoveryConfig{}, ErrInvalidTierConfig(err)
 	}
 	if err := validateDepthMembers(depthMembers(trimmed)); err != nil {
-		return cfg, err
+		return DiscoveryConfig{}, err
 	}
-	return cfg, nil
+	return *cfg, nil
 }
 
 // depthMembers returns the raw value of every top-level depth member in the

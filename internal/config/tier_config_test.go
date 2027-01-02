@@ -73,6 +73,13 @@ func TestPopulateConfigsFromMap_TierConfig(t *testing.T) {
 			},
 		},
 		{
+			name:       "empty object defaults to tiered",
+			tierConfig: `{}`,
+			wantDiscovery: &DiscoveryConfig{
+				Mode: DiscoveryModeTiered,
+			},
+		},
+		{
 			name:       "explicit whitelist-blacklist mode",
 			tierConfig: `{"mode":"whitelist-blacklist"}`,
 			wantDiscovery: &DiscoveryConfig{
@@ -123,6 +130,8 @@ func TestPopulateConfigsFromMap_MalformedTierConfigIsNonFatal(t *testing.T) {
 		{name: "blank disabledInfra entry", tierConfig: `{"disabledInfra":[""]}`},
 		{name: "duplicate enabledInfra entry", tierConfig: `{"enabledInfra":["istio"," istio "]}`},
 		{name: "duplicate disabledInfra entry", tierConfig: `{"disabledInfra":["linkerd","linkerd"]}`},
+		{name: "null JSON root", tierConfig: "null"},
+		{name: "padded null JSON root", tierConfig: "  null  "},
 	}
 
 	for _, tc := range cases {
@@ -174,6 +183,8 @@ func TestParseMeshsyncCRStrict_RejectsMalformedTierConfig(t *testing.T) {
 		{name: "unknown mode", tierConfig: `{"mode":"tierd"}`},
 		{name: "duplicate infra name", tierConfig: `{"enabledInfra":["istio"," istio "]}`},
 		{name: "trailing data", tierConfig: `{"mode":"tiered"} extra`},
+		{name: "null JSON root", tierConfig: "null"},
+		{name: "padded null JSON root", tierConfig: "  null  "},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
