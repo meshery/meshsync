@@ -153,6 +153,10 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 		return
 	}
 
+	if stopChannelClosed(pipelineCh) {
+		return
+	}
+
 	if result.Data == nil {
 		// No informer was registered: the watch-list (or the output resource
 		// filter) selects nothing. Replace the previous snapshot so stores of
@@ -175,16 +179,22 @@ func (h *Handler) startDiscovery(pipelineCh chan struct{}) {
 	h.setLastDiscoveryError("")
 	h.sendInventories(pipelineCh, data)
 	if discoveryCfg := h.loadDiscoveryConfig(); discoveryCfg != nil {
-		detectionStores, ok := h.infraDetectionStores(pipelineCh, discoveryCfg, data)
-		if !ok {
-			return
-		}
-		h.runInfraDetectionAndTier3(discoveryCfg, detectionStores)
-		h.waitForSnapshotTier3()
+		h.detectInfra(pipelineCh, discoveryCfg, data)
 		return
 	}
 	h.reconcileDelegatedInfra(nil)
 	h.ShutdownTier3Pipelines()
+}
+
+// detectInfra runs infrastructure detection on the stores of a finished pass,
+// and starts the Tier-3 pipelines that follow from it.
+func (h *Handler) detectInfra(pipelineCh chan struct{}, discoveryCfg *config.DiscoveryConfig, data map[string]cache.Store) {
+	detectionStores, ok := h.infraDetectionStores(pipelineCh, discoveryCfg, data)
+	if !ok {
+		return
+	}
+	h.runInfraDetectionAndTier3WithStop(pipelineCh, discoveryCfg, detectionStores)
+	h.waitForSnapshotTier3()
 }
 
 // failDiscovery logs an error that ended a discovery run and reports it to the

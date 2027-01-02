@@ -61,8 +61,9 @@ func (h *Handler) startAndTrackDiscoveryLocked() {
 func (h *Handler) runDiscovery(pipelineCh chan struct{}) {
 	defer h.Snapshot.Finish()
 	// If discovery exits before Tier-3 detection, release any pending adds
-	// so a failed or empty initial run cannot suppress future installs.
-	defer h.finishInitialTier3Adds(nil)
+	// so a failed or empty initial run cannot suppress future installs; skip
+	// requesting another resync when this pass was already stopped.
+	defer h.finishInitialTier3Adds(pipelineCh, nil)
 	if h.DiscoveryStarter != nil {
 		h.DiscoveryStarter(pipelineCh)
 		return
