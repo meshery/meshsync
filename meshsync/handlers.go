@@ -60,6 +60,9 @@ func (h *Handler) startAndTrackDiscoveryLocked() {
 
 func (h *Handler) runDiscovery(pipelineCh chan struct{}) {
 	defer h.Snapshot.Finish()
+	// If discovery exits before Tier-3 detection, release any pending adds
+	// so a failed or empty initial run cannot suppress future installs.
+	defer h.finishInitialTier3Adds(nil)
 	if h.DiscoveryStarter != nil {
 		h.DiscoveryStarter(pipelineCh)
 		return
@@ -948,13 +951,16 @@ func parseCRDEvent(event watch.Event) (*kubernetes.CRDItem, []byte, error) {
 }
 
 // updatePipelineConfig reflects a CRD watch event in the discovery pipeline
-// config. It returns changed=true only when the set of watched resources was
-// actually mutated (a resource registered or removed), so callers can skip the
-// expensive informer resync for events that leave discovery untouched - notably
-// MODIFIED events, which controllers such as cert-manager's cainjector emit
-// continuously as they rewrite unrelated CRD fields (e.g. the conversion webhook
-// caBundle). The GVR is derived solely from group/version/plural, none of which
-// a MODIFIED event alters, so such events never change what we watch.
+// config and reports whether an informer resync is needed. It returns
+// changed=true when Tier-1 watched resources were mutated (a resource
+// registered or removed), or when a Tier-3 indicator CRD in tiered mode was
+// added or deleted in a way that requires Tier-3 reconciliation. Callers can
+// skip the expensive informer resync for events that leave discovery untouched
+// - notably MODIFIED events, which controllers such as cert-manager's
+// cainjector emit continuously as they rewrite unrelated CRD fields (e.g. the
+// conversion webhook caBundle). The GVR is derived solely from
+// group/version/plural, none of which a MODIFIED event alters, so such events
+// never change what we watch.
 func (h *Handler) updatePipelineConfig(
 	eventType watch.EventType,
 	gvr *schema.GroupVersionResource,
@@ -965,30 +971,37 @@ func (h *Handler) updatePipelineConfig(
 	if h.Config == nil {
 		return false, ErrGetObject(ErrNilConfig())
 	}
+	name := fmt.Sprintf("%s.%s.%s", gvr.Resource, gvr.Version, gvr.Group)
+
 	// The MeshSync CR watch rewrites the same config (see applyWatchList), so
 	// the whole read-modify-write runs under configMu; otherwise one writer
 	// could overwrite the other's change.
 	h.configMu.Lock()
-	defer h.configMu.Unlock()
-
 	existing := make(map[string]config.PipelineConfigs)
 	if err := h.Config.GetObject(config.ResourcesKey, &existing); err != nil {
+		h.configMu.Unlock()
 		return false, err
 	}
 
 	pipelines := existing[config.GlobalResourceKey]
-	name := fmt.Sprintf("%s.%s.%s", gvr.Resource, gvr.Version, gvr.Group)
+	discoveryCfg := h.loadDiscoveryConfigLocked()
+	blacklisted := isBlacklisted(h.BlackList, name)
+	_, wasKnown := h.knownCRDs[name]
+	alreadyInTier1 := pipelines.Contains(name) || existing[config.LocalResourceKey].Contains(name)
 
 	pipelines, changed = h.applyCRDToPipelinesLocked(eventType, name, pipelines)
-	if !changed {
-		return false, nil
+	if changed {
+		existing[config.GlobalResourceKey] = pipelines
+		if err := h.Config.SetObject(config.ResourcesKey, existing); err != nil {
+			h.configMu.Unlock()
+			return false, err
+		}
+		h.configMu.Unlock()
+		return true, nil
 	}
+	h.configMu.Unlock()
 
-	existing[config.GlobalResourceKey] = pipelines
-	if err := h.Config.SetObject(config.ResourcesKey, existing); err != nil {
-		return false, err
-	}
-	return true, nil
+	return h.shouldResyncForTier3CRD(eventType, discoveryCfg, name, wasKnown, alreadyInTier1, blacklisted), nil
 }
 
 func (h *Handler) applyCRDToPipelinesLocked(
