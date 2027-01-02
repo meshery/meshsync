@@ -83,6 +83,7 @@ type Handler struct {
 	currentQueueDeactivate func()
 	currentEmit            discovery.EmitFunc
 	discoveryWg            sync.WaitGroup
+	urlRetryWg             sync.WaitGroup
 	stopped                bool
 	statusMu               sync.Mutex
 	lastResyncAt           time.Time
